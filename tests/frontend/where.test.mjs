@@ -296,6 +296,9 @@ test("glance: a person's own room in their words, and a spot without what its ro
   assert.equal(spotIn("Eilee Bedside Table", "Eilee's Room"), "Bedside Table");
   assert.equal(spotIn("Office Chair", "Morning Room"), "Office Chair");
   assert.equal(spotIn("Kitchen", "Kitchen"), null);
+  assert.equal(spotIn("Room Divider", "Great Room"), "Room Divider");
+  assert.equal(spotIn("Kitchen Island", "Kitchen"), "Island");
+  assert.equal(ownRoom("O’Neil’s Room", "O'Neil", "they"), "Their Room");
   assert.equal(spotIn("Couch", null), "Couch");
   assert.equal(spotIn(null, "Kitchen"), null);
 });

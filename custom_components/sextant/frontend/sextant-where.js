@@ -141,18 +141,19 @@ export function whereRows(states, entries, now) {
  *  her entry's `pronouns: she`. Without pronouns, or another's room, the room as it is. */
 export function ownRoom(room, name, pronouns) {
   const poss = PRONOUNS[pronouns]?.poss;
-  const m = poss && room && name && room.match(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['’]s? (.+)$`, "i"));
+  const straight = (x) => x.replace(/’/g, "'");  // "O’Neil’s Room" is O'Neil's
+  const m = poss && room && name && straight(room).match(new RegExp(`^${straight(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'s? (.+)$`, "i"));
   return m ? `${poss[0].toUpperCase()}${poss.slice(1)} ${m[1]}` : room;
 }
 
-/** A spot without the leading words its room already says: "Eilee Bedside Table" in "Eilee's Room" is
- *  "Bedside Table"; a spot that says only what the room does ("Kitchen" in "Kitchen") is null. */
+/** A spot without the room's name at its start: "Eilee Bedside Table" in "Eilee's Room" is "Bedside Table",
+ *  "Room Divider" in the Great Room stays; a spot that says only what the room does ("Kitchen") is null. */
 export function spotIn(spot, room) {
   if (!spot || !room) return spot || null;
   const bare = (w) => w.toLowerCase().replace(/['’]s?$/, "");
-  const said = new Set(room.split(/\s+/).map(bare)), words = spot.split(/\s+/);
+  const said = room.split(/\s+/).map(bare), words = spot.split(/\s+/);
   let i = 0;
-  while (i < words.length && said.has(bare(words[i]))) i++;
+  while (i < words.length && i < said.length && bare(words[i]) === said[i]) i++;
   return words.slice(i).join(" ") || null;
 }
 
