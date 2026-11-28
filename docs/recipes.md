@@ -344,9 +344,17 @@ Sextant is (green confident, amber likely, red unsure). The ring reads the
 sensor's `settled_conf` when it has one, so a long stay while heard lifts it a
 little (it closes at most half the gap to 100%). The badge on the photo
 is the device that placed them (phone, watch, collar tag). Tap anyone for the
-location sensor's details. Add the resource `/sextant/sextant-where-card.js`
-(JavaScript module) first. The card has a visual editor; a person or pet picked
-there brings their photo and name.
+location sensor's details. Add the resource
+`/sextant/v/<version>/sextant-where-card.js` (JavaScript module) first, with
+the installed Sextant version in place of `<version>`. After each update, edit
+the resource (do not add a second one) to the new version, the same version for
+every Sextant card, and reload the dashboard. The version in the path only
+names the files; Sextant always serves the installed ones. Home Assistant's
+service worker can hand out a cached copy of a file before it checks for a new
+one, so with the plain `/sextant/sextant-where-card.js` the first load after an
+update can mix old and new files and show an error card until the next reload;
+a new path means nothing old matches. The card has a visual editor; a person or pet picked there
+brings their photo and name.
 
 ```yaml
 type: custom:sextant-where-card
@@ -430,8 +438,9 @@ it three times) to the room's own.
 The chip: faces of who is in the room, how long it has been on, and the
 mode's icon. A pet whose collar has motion slots gets a small moon or
 runner on its face, read from its `*_sextant_pet_location` sensor. An empty room shows how long it has been empty and who was in
-it last (from the recorder). Add the resource `/sextant/sextant-room-chip.js`
-(JavaScript module) once. The chip has a visual editor.
+it last (from the recorder). Add the resource
+`/sextant/v/<version>/sextant-room-chip.js` (JavaScript module), and change the
+version after each update as for the where card. The chip has a visual editor.
 
 ```yaml
 type: custom:sextant-room-chip
@@ -645,9 +654,10 @@ card:
 The Sextant conditional card shows another card only while the person
 viewing the dashboard is in one of some rooms or on one of some floors, so
 one dashboard can show the kitchen's cards in the kitchen and the theater's
-in the theater. Add the resource `/sextant/sextant-conditional-card.js`
-(JavaScript module) once; it has a visual editor like Home Assistant's own
-conditional card.
+in the theater. Add the resource
+`/sextant/v/<version>/sextant-conditional-card.js` (JavaScript module), and
+change the version after each update as for the where card; it has a visual
+editor like Home Assistant's own conditional card.
 
 ```yaml
 type: custom:sextant-conditional-card
