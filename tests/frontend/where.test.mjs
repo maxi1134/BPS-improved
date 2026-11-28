@@ -1,7 +1,7 @@
 // The "where is everyone" card's model, on the shapes Sextant's sensors really have.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { confLevel, fmtStay, whereRows, groupRooms, roomMode, stripChips, withPerson, preciseWhere, petCompany, joinNames, dropState, fmtDistance } from "../../custom_components/sextant/frontend/sextant-where.js";
+import { confLevel, fmtStay, whereRows, groupRooms, roomMode, stripChips, withPerson, preciseWhere, petCompany, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "../../custom_components/sextant/frontend/sextant-where.js";
 import { entityOptions } from "../../custom_components/sextant/frontend/sextant-ha-editors.js";
 
 const NOW = 1795775000;
@@ -255,4 +255,24 @@ test("a ring shows the mode of the room its person is in, on that floor", () => 
   assert.deepEqual(rows.map((r) => roomMode(r, rooms)), ["TV", "Cooking", null]);
   assert.equal(roomMode(rows[1], [kitchen("Basement")]), null);   // the same name on another floor
   assert.equal(roomMode(rows[1]), null);
+});
+
+test("glance and faces: a tag's battery when it reads, and the editor picks the sensor up", () => {
+  const st = { ...states, "sensor.fry_sextant_battery": loc("12", {}), "sensor.meg_sextant_battery": loc("unavailable", {}), "sensor.leela_sextant_battery": loc("12 hours", {}) };
+  assert.deepEqual(withPerson(st, "sensor.fry_sextant_pet_location"), { entity: "sensor.fry_sextant_pet_location", battery: "sensor.fry_sextant_battery" });
+  const [f, m, l] = whereRows(st, [{ entity: "sensor.fry_sextant_pet_location", battery: "sensor.fry_sextant_battery" },
+    { entity: "sensor.meg_sextant_pet_location", battery: "sensor.meg_sextant_battery" }, { entity: "sensor.leela_sextant_pet_location", battery: "sensor.leela_sextant_battery" }], NOW);
+  assert.deepEqual([f.battery, m.battery, l.battery], [12, null, null]);
+});
+
+test("faces: the fewest rows the column limit allows, spread as evenly as they go", () => {
+  assert.deepEqual([0, 1, 3, 4, 5, 6, 7, 10].map((n) => balancedCols(n, 3)), [1, 1, 3, 2, 3, 3, 3, 3]);
+  assert.deepEqual([4, 5, 6].map((n) => balancedCols(n, 4)), [4, 3, 3]);
+});
+
+test("faces: a floor's colour from floor_colors, else the same pick for the same name", () => {
+  assert.equal(floorColor("Basement", { Basement: "#ffa726" }), "#ffa726");
+  assert.equal(floorColor(null), null);
+  assert.match(floorColor("Ground Floor"), /^#[0-9a-f]{6}$/);
+  assert.equal(floorColor("Ground Floor"), floorColor("Ground Floor", { Basement: "#000" }));
 });

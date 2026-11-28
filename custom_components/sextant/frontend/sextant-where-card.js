@@ -2,8 +2,11 @@
  * Sextant "where is everyone" card for Lovelace.
  *
  *   type: custom:sextant-where-card
- *   layout: tiles                # tiles | rooms | strip | rings | pets
- *   columns: 2                   # tiles (2), rings (4) and pets' tiles (2)
+ *   layout: tiles                # tiles | rooms | strip | rings | pets | glance | faces
+ *   columns: 2                   # tiles (2), rings (4), pets' tiles (2), glance's pets (2), faces at most (3)
+ *   height: calc(100vh - 24px)   # optional (glance, faces): fill this height, as a dashboard column
+ *   floor_colors:                # optional (glance, faces): a floor's dot and ring; else one picked by its name
+ *     Basement: "#ffa726"
  *   show_floor: true             # optional: the floor when there is no spot (tiles, rings, rooms)
  *   precise: true                # optional: one line, the spot, else room, else floor, else Home (tiles, rings, strip)
  *   entities:
@@ -12,6 +15,7 @@
  *       name: David                    # optional
  *       activity: sensor.davids_iphone_activity           # optional: "Driving near …" when away
  *       place: sensor.davids_iphone_geocoded_location     # optional: the town when away
+ *       battery: sensor.meg_sextant_battery               # optional (glance, faces): a badge when 20% or less
  *       # either key may instead name a Life360 tracker (device_tracker.*): its driving flag, its place or address
  *     - sensor.meg_sextant_pet_location
  *   # pets: the pets only; each dog gets a card of its own (inside, outside or away). People listed
@@ -29,13 +33,17 @@
  */
 import { LitElement, html, css, nothing } from "./lit.js";
 import { classIcon } from "./sextant-ui.js";
-import { whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPerson, preciseWhere, petCompany, joinNames, dropState, fmtDistance } from "./sextant-where.js";
+import { whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPerson, preciseWhere, petCompany, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "./sextant-where.js";
 import { forwardHaContext, loadHaEditors, entityOptions } from "./sextant-ha-editors.js";
 
 const MODE_ICONS = { sleep: "mdi:sleep", tv: "mdi:television", cooking: "mdi:chef-hat", gaming: "mdi:controller" };
 const modeIcon = (mode) => MODE_ICONS[String(mode).toLowerCase()] || "mdi:home-variant-outline";
 const SOURCE_ICONS = { ble: "mdi:bluetooth", wifi: "mdi:wifi", gps: "mdi:map-marker-radius" };
-const LAYOUTS = ["tiles", "rooms", "strip", "rings", "pets"];
+const LAYOUTS = ["tiles", "rooms", "strip", "rings", "pets", "glance", "faces"];
+const LOW_BATTERY = 20;
+const colsOf = (c, d) => Math.max(1, Math.floor(Number(c)) || d);
+// Glance and faces: people and dogs get the big place; the other pets the small one.
+const big = (r) => !r.pet || r.roams;
 
 class SextantWhereCard extends LitElement {
   static properties = { hass: { attribute: false }, _config: { state: true }, _tick: { state: true } };
@@ -51,6 +59,7 @@ class SextantWhereCard extends LitElement {
     if (!Array.isArray(config?.entities) || !config.entities.length) throw new Error("entities: list the Sextant location sensors to show");
     if (config.layout && !LAYOUTS.includes(config.layout)) throw new Error(`layout: one of ${LAYOUTS.join(", ")}`);
     this._config = { layout: "tiles", ...config };
+    this.style.height = ["glance", "faces"].includes(this._config.layout) && this._config.height ? String(this._config.height) : "";
   }
 
   getCardSize() {
@@ -60,7 +69,7 @@ class SextantWhereCard extends LitElement {
       const dogs = rows.filter((r) => r.roams).length;
       return dogs * 2 + Math.ceil((this.hass ? rows.length - dogs : n) / (this._config.columns || 2)) * 1.3;
     }
-    return { tiles: Math.ceil(n / (this._config.columns || 2)) * 1.4, rooms: n, strip: 1, rings: 3 }[this._config?.layout] || 3;
+    return { tiles: Math.ceil(n / (this._config.columns || 2)) * 1.4, rooms: n, strip: 1, rings: 3, glance: n * 1.5, faces: this._faceLines() * 2.5 }[this._config?.layout] || 3;
   }
 
   // Stays are drawn as "42m": redraw each minute even when no state changes.
@@ -69,7 +78,7 @@ class SextantWhereCard extends LitElement {
   // Rings: a room line too long for its cell shrinks to fit, down to 10px, before it ends in "…".
   // shortcut: refits on the next render (a state change or the minute tick), not on a resize.
   updated() {
-    for (const el of this.renderRoot.querySelectorAll(".cell .room")) {
+    for (const el of this.renderRoot.querySelectorAll(".cell .room, .fcell .room")) {
       if (!el.clientWidth) continue;  // hidden (another tab, a closed popup): the minute tick fits it once shown
       el.style.fontSize = "";
       for (let px = 11.5; px >= 10 && el.scrollWidth > el.clientWidth; px -= 0.5) el.style.fontSize = `${px}px`;
@@ -190,12 +199,65 @@ class SextantWhereCard extends LitElement {
           <span class="rline"><span class="room ${r.away ? "two" : ""}" title=${this._where(r, false)}>${where(r)}</span>${fmtStay(r.stay, true) ? html`<span class="stay">· ${fmtStay(r.stay, true)}</span>` : nothing}</span>${withChip(r)}</span></button>`)}</div>` : nothing}`;
   }
 
+  // Glance and faces: the photo with only what a glance needs on it, a moon while a collar rests and the
+  // battery when low; the ring (faces) is the floor's colour, grey away.
+  _gface(r, ring = false) {
+    const fc = r.away ? "var(--disabled-text-color, #bdbdbd)" : floorColor(r.floor, this._config.floor_colors);
+    const fallback = r.pet ? html`<ha-icon icon=${classIcon(r.via) || "mdi:paw"}></ha-icon>` : r.name[0];
+    const low = r.battery != null && r.battery <= LOW_BATTERY;
+    return html`<span class="gf ${ring ? "ring-f" : ""}" style=${ring && fc ? `--fc:${fc}` : ""}>
+      <span class="av">${r.picture ? html`<img src=${r.picture} alt="">` : fallback}</span>
+      ${r.activity?.key === "still" ? html`<span class="gb rest" title=${r.activity.label}><ha-icon icon=${r.activity.icon}></ha-icon></span>` : nothing}
+      ${low ? html`<span class="gb low" title="Battery ${Math.round(r.battery)}%">${Math.round(r.battery)}%</span>` : nothing}</span>`;
+  }
+
+  // Where, for a glance: the room (spot with precise), or away the zone or town.
+  _gwhere(r) { return r.away ? (r.place && !r.zone ? dropState(r.place) : r.where) : this._config.precise ? preciseWhere(r) : r.where; }
+  _dot(r) { const c = !r.away && floorColor(r.floor, this._config.floor_colors); return c ? html`<span class="fdot" style="background:${c}" title=${r.floor}></span>` : nothing; }
+
+  // Glance: a tile per person (and dog), the room large with its floor's dot and the time there (away: the distance);
+  // the other pets as smaller tiles, two across. With height, the tiles share it, a person's 3 to a pet row's 2.
+  _glance(rows) {
+    const people = rows.filter(big), pets = rows.filter((r) => !big(r));
+    const cols = colsOf(this._config.columns, 2), petRows = Math.ceil(pets.length / cols);
+    const fill = this._config.height ? `grid-template-rows:${[people.length && `repeat(${people.length}, 3fr)`, petRows && `repeat(${petRows}, 2fr)`].filter(Boolean).join(" ")}` : "";
+    const tile = (r, cls) => html`<button class="gt ${cls} ${r.away ? "away" : ""}" @click=${() => this._more(r.id)}>${this._gface(r)}
+      <span class="txt">${cls === "big" ? html`<span class="nm">${r.name}</span>` : nothing}
+        <span class="room" title=${this._where(r, false)}>${this._dot(r)}${this._gwhere(r)}</span>
+        ${cls === "big" ? nothing : html`<span class="nm">${r.name}${fmtStay(r.stay, true) ? ` · ${fmtStay(r.stay, true)}` : ""}</span>`}</span>
+      ${cls === "big" ? html`<span class="stay">${r.away ? fmtDistance(r.distance) : fmtStay(r.stay, true)}</span>` : nothing}</button>`;
+    return html`<div class="glance ${fill ? "fill" : ""}" style="--cols:${cols};${fill}">${people.map((r) => tile(r, "big"))}${pets.map((r) => tile(r, "small"))}</div>`;
+  }
+
+  // Faces: photos ringed in their floor's colour, the room under each and the name under that; people (and
+  // dogs) above the line, pets below. Each part takes the fewest rows the column limit allows, spread as
+  // evenly as they go (5 is 3 + 2, not 3 + 1 + 1), the short row centred; with height, the faces grow to fill it.
+  _faces(rows) {
+    const max = colsOf(this._config.columns, 3);
+    const part = (rs, cls) => {
+      const cols = balancedCols(rs.length, max), lines = Math.ceil(rs.length / cols);
+      return html`<div class="fpart ${cls}" style="--cols:${cols};--lines:${lines}">${rs.map((r) => html`
+        <button class="fcell ${r.away ? "away" : ""}" @click=${() => this._more(r.id)}><span class="fbox">${this._gface(r, true)}</span>
+          <span class="room" title=${this._where(r, false)}>${this._gwhere(r)}</span><span class="nm">${r.name}</span></button>`)}</div>`;
+    };
+    const people = rows.filter(big), pets = rows.filter((r) => !big(r));
+    return html`<div class="faces ${this._config.height ? "fill" : ""}">${people.length ? part(people, "big") : nothing}
+      ${people.length && pets.length ? html`<hr>` : nothing}${pets.length ? part(pets, "small") : nothing}</div>`;
+  }
+
+  _faceLines() {
+    const rows = this.hass ? whereRows(this.hass.states, this._config.entities, Date.now() / 1000) : [];
+    const max = colsOf(this._config.columns, 3), lines = (k) => Math.ceil(k / balancedCols(k, max));
+    const people = rows.filter(big).length;
+    return this.hass ? lines(people) + lines(rows.length - people) : Math.ceil((this._config.entities?.length || 0) / max);
+  }
+
   render() {
     if (!this._config || !this.hass) return nothing;
     const rows = whereRows(this.hass.states, this._config.entities, Date.now() / 1000);
-    const body = { tiles: this._tiles, rooms: this._rooms, strip: this._strip, rings: this._rings, pets: this._pets }[this._config.layout].call(this, rows);
-    // tiles and strip sit straight on the dashboard like the tile and chips cards; the others get a card.
-    return ["tiles", "strip"].includes(this._config.layout) ? body : html`<ha-card>${body}</ha-card>`;
+    const body = { tiles: this._tiles, rooms: this._rooms, strip: this._strip, rings: this._rings, pets: this._pets, glance: this._glance, faces: this._faces }[this._config.layout].call(this, rows);
+    // tiles, strip and glance sit straight on the dashboard like the tile and chips cards; the others get a card.
+    return ["tiles", "strip", "glance"].includes(this._config.layout) ? body : html`<ha-card class=${this._config.layout === "faces" && this._config.height ? "fill" : ""}>${body}</ha-card>`;
   }
 
   static styles = css`
@@ -290,6 +352,55 @@ class SextantWhereCard extends LitElement {
     .dog .act { --mdc-icon-size: 17px; vertical-align: -2px; }
     .tile .act, .ptile .act, .chip .act { margin-left: 0; } /* the row's gap already spaces it */
 
+    /* Glance and faces */
+    .gf { position: relative; flex: none; display: inline-grid; width: var(--s); height: var(--s); }
+    .gf .av { width: 100%; height: 100%; box-sizing: border-box; border: 0; font-size: calc(var(--s) * .4); }
+    .gf.ring-f .av { border: max(2px, calc(var(--s) * .05)) solid var(--fc, var(--divider-color)); }
+    .gb { position: absolute; display: grid; place-items: center; border-radius: 999px; color: #fff; border: 2px solid var(--card-background-color, var(--ha-card-background)); }
+    .gb.rest { right: -2px; bottom: -2px; width: max(16px, calc(var(--s) * .3)); height: max(16px, calc(var(--s) * .3)); box-sizing: border-box;
+      background: var(--indigo-color, #3f51b5); --mdc-icon-size: max(10px, calc(var(--s) * .18)); }
+    .gb.rest ha-icon { display: flex; }
+    .gb.low { right: -6px; top: -4px; padding: 0 4px; font-size: 10px; font-weight: 700; line-height: 14px; background: var(--red-color, #f44336); }
+    .fdot { display: inline-block; flex: none; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+    .away .room { color: var(--secondary-text-color); }
+
+    .glance { display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); grid-auto-rows: auto; gap: 8px; }
+    .glance.fill { height: 100%; }
+    .gt { display: flex; gap: 12px; align-items: center; min-width: 0; min-height: 60px; overflow: hidden; box-sizing: border-box; padding: 8px 12px;
+      border-radius: var(--ha-card-border-radius, 12px); background: var(--ha-card-background, var(--card-background-color));
+      border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--divider-color)); box-shadow: var(--ha-card-box-shadow, none); }
+    .gt.big { grid-column: 1 / -1; min-height: 84px; --s: 64px; } .gt.small { gap: 10px; padding: 6px 10px; --s: 44px; }
+    .gt .txt { display: flex; flex-direction: column; min-width: 0; flex: 1; line-height: 1.25; }
+    .gt .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .gt.big .nm { font-size: 14px; color: var(--secondary-text-color); }
+    .gt.big .room { font-size: 20px; font-weight: 500; }
+    .gt.small .room { font-size: 15px; font-weight: 500; } .gt.small .nm { font-size: 12px; color: var(--secondary-text-color); }
+    .gt .stay { flex: none; align-self: center; font-size: 13px; color: var(--secondary-text-color); }
+
+    .faces { display: flex; flex-direction: column; gap: 10px; }
+    .faces.fill { height: 100%; box-sizing: border-box; }
+    ha-card.fill { height: 100%; box-sizing: border-box; }
+    .faces hr { width: 100%; margin: 0; border: 0; border-top: 1px solid var(--divider-color); }
+    .fpart { display: flex; flex-wrap: wrap; justify-content: center; align-content: space-around; row-gap: 10px; }
+    .faces.fill .fpart.big { flex: calc(var(--lines) * 3) 1 0; min-height: 0; } .faces.fill .fpart.small { flex: calc(var(--lines) * 2.6) 1 0; min-height: 0; }
+    .fcell { flex: 0 0 calc(100% / var(--cols)); display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; text-align: center; box-sizing: border-box; padding: 0 3px; }
+    /* Without height the photo fills a fixed box; with it the cell is the container and the photo takes what
+       the cell has left after two lines of text, pets a little smaller than people. */
+    .fbox { container-type: size; width: 100%; height: 72px; display: grid; place-items: center; }
+    .small .fbox { height: 56px; }
+    .fbox .gf { --s: 64px; } .small .fbox .gf { --s: 50px; }
+    .faces.fill .fcell { height: calc((100% - (var(--lines) - 1) * 10px) / var(--lines)); }
+    @supports (width: 1cqw) {
+    .fbox .gf, .small .fbox .gf { --s: min(100cqw, 100cqh); }
+    .faces.fill .fcell { container-type: size; }
+    .faces.fill .fbox { container-type: normal; height: auto; }
+    .faces.fill .big .gf { --s: max(32px, min(100cqw - 4px, 100cqh - 50px)); } .faces.fill .small .gf { --s: max(28px, min(88cqw, 100cqh - 44px)); }
+    }
+    .faces.fill .big .room { font-size: 17px; } .faces.fill .big .nm { font-size: 13px; } .faces.fill .small .room { font-size: 15px; }
+    .fcell .room { font-size: 15px; font-weight: 500; max-width: 100%; margin-top: 4px; }
+    .fcell .nm { font-size: 12px; color: var(--secondary-text-color); max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .small .fcell .room { font-size: 14px; }
+
     /* No color-mix (Safari before 16.4): plain rings and chips. */
     @supports not (color: color-mix(in srgb, red, blue)) { .ring { background: var(--c); } .with { background: var(--secondary-background-color); color: var(--primary-text-color); } .fact { background: var(--secondary-background-color); color: var(--primary-text-color); } }
   `;
@@ -303,6 +414,7 @@ const WHERE_LABELS = {
   precise: "Only the most precise place (spot, room, floor, home)",
   mode_in_pill: "Mode icon in the time pill (off: a badge under the device badge)",
   hide_time: "Hide the time in the room",
+  height: "Height to fill (CSS, e.g. calc(100vh - 24px); blank: as tall as it needs)",
 };
 
 class SextantWhereCardEditor extends LitElement {
@@ -323,7 +435,7 @@ class SextantWhereCardEditor extends LitElement {
     for (const x of this._config.entities || []) { const id = normEntry(x).entity; had.set(id, [...(had.get(id) || []), x]); }
     const entities = (v.entities || []).flatMap((id) => had.get(id)?.splice(0) ?? [withPerson(this.hass.states, id, this.hass.entities)]);
     const config = { ...this._config, layout: v.layout || "tiles", entities };
-    for (const k of ["columns", "rooms", "show_floor", "precise", "mode_in_pill", "hide_time"]) { if (v[k] == null || v[k] === false || (Array.isArray(v[k]) && !v[k].length)) delete config[k]; else config[k] = v[k]; }
+    for (const k of ["columns", "rooms", "show_floor", "precise", "mode_in_pill", "hide_time", "height"]) { if (v[k] == null || v[k] === false || (Array.isArray(v[k]) && !v[k].length)) delete config[k]; else config[k] = v[k]; }
     this._config = config;
     this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
   }
@@ -336,14 +448,15 @@ class SextantWhereCardEditor extends LitElement {
     const schema = [
       { name: "layout", selector: { select: { mode: "dropdown", options: LAYOUTS.map((l) => ({ value: l, label: l[0].toUpperCase() + l.slice(1) })) } } },
       { name: "entities", selector: { select: { multiple: true, reorder: true, mode: "dropdown", options: entityOptions(states, (id) => /^sensor\..+_sextant_(person|pet)_location$/.test(id), (id, s) => (s.attributes.friendly_name || id).replace(/ Location$/, ""), ids) } } },
-      ...(["tiles", "rings", "pets"].includes(layout) ? [{ name: "columns", selector: { number: { min: 1, max: 6, mode: "box" } } }] : []),
+      ...(["tiles", "rings", "pets", "glance", "faces"].includes(layout) ? [{ name: "columns", selector: { number: { min: 1, max: 6, mode: "box" } } }] : []),
+      ...(["glance", "faces"].includes(layout) ? [{ name: "height", selector: { text: {} } }] : []),
       ...(layout === "rooms" || layout === "pets" ? [] : [{ name: "precise", selector: { boolean: {} } }]),
-      ...(layout === "strip" || layout === "pets" || (c.precise && layout !== "rooms") ? [] : [{ name: "show_floor", selector: { boolean: {} } }]),
+      ...(["strip", "pets", "glance", "faces"].includes(layout) || (c.precise && layout !== "rooms") ? [] : [{ name: "show_floor", selector: { boolean: {} } }]),
       ...(layout === "rooms" || layout === "rings" ? [{ name: "rooms", selector: { select: { multiple: true, mode: "dropdown", options: entityOptions(states, (id) => /^binary_sensor\..+_sextant_occupancy$/.test(id), (id, s) => [s.attributes.room || id, s.attributes.floor].filter(Boolean).join(" · "), c.rooms || []) } } }] : []),
       ...(layout === "rings" ? [{ name: "mode_in_pill", selector: { boolean: {} } }, { name: "hide_time", selector: { boolean: {} } }] : []),
     ];
-    const data = { layout, entities: ids, columns: c.columns, rooms: c.rooms || [], show_floor: !!c.show_floor, precise: !!c.precise, mode_in_pill: !!c.mode_in_pill, hide_time: !!c.hide_time };
-    return html`<ha-form .hass=${this.hass} .data=${data} .schema=${schema} .computeLabel=${(s) => s.name === "columns" ? `Columns (blank: ${layout === "rings" ? 4 : 2})` : WHERE_LABELS[s.name] || s.name} @value-changed=${this._changed}></ha-form>
+    const data = { layout, entities: ids, columns: c.columns, rooms: c.rooms || [], show_floor: !!c.show_floor, precise: !!c.precise, mode_in_pill: !!c.mode_in_pill, hide_time: !!c.hide_time, height: c.height || "" };
+    return html`<ha-form .hass=${this.hass} .data=${data} .schema=${schema} .computeLabel=${(s) => s.name === "columns" ? (layout === "faces" ? "Columns at most (blank: 3)" : `Columns (blank: ${layout === "rings" ? 4 : 2})`) : WHERE_LABELS[s.name] || s.name} @value-changed=${this._changed}></ha-form>
       ${layout === "pets" ? html`<p class="hint">Pets layout: people listed here are not drawn; a pet placed confidently (green ring) in the same room as one shows "with" them.</p>` : nothing}
       <p class="hint">Names and photos come from each person; set <code>name</code> or <code>person</code> on an entry in YAML to change them.</p>`;
   }
