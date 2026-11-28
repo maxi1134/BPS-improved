@@ -1,7 +1,7 @@
 // The "where is everyone" card's model, on the shapes Sextant's sensors really have.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { confLevel, fmtStay, whereRows, groupRooms, roomMode, stripChips, withPerson, preciseWhere, petCompany, roomCompany, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "../../custom_components/sextant/frontend/sextant-where.js";
+import { confLevel, fmtStay, whereRows, groupRooms, roomMode, stripChips, withPerson, preciseWhere, petCompany, roomCompany, ownRoom, spotIn, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "../../custom_components/sextant/frontend/sextant-where.js";
 import { entityOptions } from "../../custom_components/sextant/frontend/sextant-ha-editors.js";
 
 const NOW = 1795775000;
@@ -285,4 +285,17 @@ test("faces: a floor's colour from floor_colors, else the same pick for the same
   assert.equal(floorColor(null), null);
   assert.match(floorColor("Ground Floor"), /^#[0-9a-f]{6}$/);
   assert.equal(floorColor("Ground Floor"), floorColor("Ground Floor", { Basement: "#000" }));
+});
+
+test("glance: a person's own room in their words, and a spot without what its room says", () => {
+  assert.equal(ownRoom("Eilee's Room", "Eilee", "she"), "Her Room");
+  assert.equal(ownRoom("eilee’s bedroom", "Eilee", "he"), "His bedroom");
+  assert.equal(ownRoom("Eilee's Room", "Eilee", null), "Eilee's Room");  // no guess without pronouns
+  assert.equal(ownRoom("Eilee's Room", "Jack", "he"), "Eilee's Room");
+  assert.equal(ownRoom("Kitchen", "Eilee", "she"), "Kitchen");
+  assert.equal(spotIn("Eilee Bedside Table", "Eilee's Room"), "Bedside Table");
+  assert.equal(spotIn("Office Chair", "Morning Room"), "Office Chair");
+  assert.equal(spotIn("Kitchen", "Kitchen"), null);
+  assert.equal(spotIn("Couch", null), "Couch");
+  assert.equal(spotIn(null, "Kitchen"), null);
 });

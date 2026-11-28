@@ -16,6 +16,7 @@
  *       activity: sensor.davids_iphone_activity           # optional: "Driving near …" when away
  *       place: sensor.davids_iphone_geocoded_location     # optional: the town when away
  *       battery: sensor.meg_sextant_battery               # optional (glance, faces): a badge when 20% or less
+ *       pronouns: she                                     # optional (glance, faces): he | she | they; "Eilee's Room" is "Her Room" on her own tile
  *       # either key may instead name a Life360 tracker (device_tracker.*): its driving flag, its place or address
  *     - sensor.meg_sextant_pet_location
  *   # pets: the pets only; each dog gets a card of its own (inside, outside or away). People listed
@@ -33,7 +34,7 @@
  */
 import { LitElement, html, css, nothing } from "./lit.js";
 import { classIcon } from "./sextant-ui.js";
-import { whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPerson, preciseWhere, petCompany, roomCompany, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "./sextant-where.js";
+import { whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPerson, preciseWhere, petCompany, roomCompany, ownRoom, spotIn, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "./sextant-where.js";
 import { forwardHaContext, loadHaEditors, entityOptions } from "./sextant-ha-editors.js";
 
 const MODE_ICONS = { sleep: "mdi:sleep", tv: "mdi:television", cooking: "mdi:chef-hat", gaming: "mdi:controller" };
@@ -214,7 +215,7 @@ class SextantWhereCard extends LitElement {
   }
 
   // Where, for a glance: the room (spot with precise), or away the zone or town.
-  _gwhere(r) { return r.away ? (r.place && !r.zone ? dropState(r.place) : r.where) : this._config.precise ? preciseWhere(r) : r.where; }
+  _gwhere(r) { return r.away ? (r.place && !r.zone ? dropState(r.place) : r.where) : this._config.precise ? preciseWhere(r) : ownRoom(r.where, r.name, r.pronouns); }
   // Glance: a tile per person (and dog), a square photo along its left edge, the name, the room large, and under it
   // the time there, the spot and who else is in the room (away: the distance and what the phone is doing); the other
   // pets as smaller tiles, two across, the room on up to two lines. With height, the tiles share it, a person's 3 to a pet row's 2.
@@ -225,7 +226,7 @@ class SextantWhereCard extends LitElement {
     const line3 = (r) => {
       const w = company.get(r.id) || [];
       return (r.away ? [fmtDistance(r.distance), r.place && r.moving?.label]  // the room line is the town then, so "Driving" goes here
-        : [fmtStay(r.stay, true), !this._config.precise && r.spot, w.length && `with ${joinNames(w.map((x) => x.name))}`]).filter(Boolean).join(" · ");
+        : [fmtStay(r.stay, true), !this._config.precise && spotIn(r.spot, r.room), w.length && `with ${joinNames(w.map((x) => x.name))}`]).filter(Boolean).join(" · ");
     };
     const tile = (r, cls) => html`<button class="gt ${cls} ${r.away ? "away" : ""}" @click=${() => this._more(r.id)}>${this._gface(r)}
       <span class="txt">${cls === "big" ? html`<span class="nm">${r.name}</span>` : nothing}

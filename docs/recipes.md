@@ -363,6 +363,7 @@ entities:
   - entity: sensor.socks_sextant_pet_location
     person: person.socks
     battery: sensor.socks_sextant_battery   # optional, glance and faces: a red badge at 20% or less
+    pronouns: she                           # optional, glance and faces: he, she or they; a room named after them ("Eilee's Room") reads "Her Room" on their own tile
 rooms:                 # optional, rooms and rings layouts: shows each room's mode
   - binary_sensor.great_room_sextant_occupancy
 mode_in_pill: true     # optional, rings: the mode icon in the time pill, not a badge
@@ -398,7 +399,8 @@ hide_time: true        # optional, rings: no time under each face (with mode_in_
 - `glance`: for a wall panel, read from across the room. People and dogs get
   a wide tile each, with a square photo the tile's height along its left edge,
   then the name, the room large, and a line under it with the time there, the
-  spot, and the other people and dogs (pets with a tracker) in the room ("2h · Office Chair · with
+  spot (without the words the room already says: "Eilee Bedside Table" in
+  "Eilee's Room" is "Bedside Table"), and the other people and dogs (pets with a tracker) in the room ("2h · Office Chair · with
   Michelle"); away, that line is the distance and, beside a town, what the phone is doing ("Driving"). The
   other pets are smaller tiles, `columns` across, their room on up to two
   lines. No confidence ring and no device badge. With `height`, the tiles

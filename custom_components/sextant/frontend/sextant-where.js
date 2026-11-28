@@ -9,6 +9,7 @@
  * entity ids written in its config.
  */
 import { activityOf } from "./sextant-occupancy-data.js";
+import { PRONOUNS } from "./sextant-pronouns.js";
 
 // Confidence bands, as on the Occupancy page.
 export function confLevel(conf) {
@@ -116,7 +117,7 @@ export function whereRows(states, entries, now) {
     // position, so its stay is no fresh evidence and only its own conf counts.
     const shown = typeof a.settled_conf === "number" && a.source !== "held" ? a.settled_conf : a.conf;
     rows.push({
-      id: e.entity, name, pet, away, outside, zone: !!zone, moving, place: zone ? null : place,
+      id: e.entity, name, pronouns: e.pronouns || null, pet, away, outside, zone: !!zone, moving, place: zone ? null : place,
       picture: person?.attributes?.entity_picture || null,
       where, room: away || !st || st.state === "unavailable" ? null : outside ? "Outside" : room, spot: away || !st || st.state === "unavailable" ? null : (a.spot || null),
       floor: away ? null : floor,
@@ -134,6 +135,25 @@ export function whereRows(states, entries, now) {
     });
   }
   return rows;
+}
+
+/** A room named after the row's own person in their words: "Eilee's Room" is "Her Room" on Eilee's tile, given
+ *  her entry's `pronouns: she`. Without pronouns, or another's room, the room as it is. */
+export function ownRoom(room, name, pronouns) {
+  const poss = PRONOUNS[pronouns]?.poss;
+  const m = poss && room && name && room.match(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['’]s? (.+)$`, "i"));
+  return m ? `${poss[0].toUpperCase()}${poss.slice(1)} ${m[1]}` : room;
+}
+
+/** A spot without the leading words its room already says: "Eilee Bedside Table" in "Eilee's Room" is
+ *  "Bedside Table"; a spot that says only what the room does ("Kitchen" in "Kitchen") is null. */
+export function spotIn(spot, room) {
+  if (!spot || !room) return spot || null;
+  const bare = (w) => w.toLowerCase().replace(/['’]s?$/, "");
+  const said = new Set(room.split(/\s+/).map(bare)), words = spot.split(/\s+/);
+  let i = 0;
+  while (i < words.length && said.has(bare(words[i]))) i++;
+  return words.slice(i).join(" ") || null;
 }
 
 /** The one most precise place for a row: its spot, room, floor, else "Home"; away keeps its away line. */
