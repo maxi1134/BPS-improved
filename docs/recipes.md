@@ -350,14 +350,19 @@ there brings their photo and name.
 
 ```yaml
 type: custom:sextant-where-card
-layout: tiles          # tiles | rooms | strip | rings | pets
-columns: 2             # tiles and pets (default 2), rings (default 4)
+layout: tiles          # tiles | rooms | strip | rings | pets | glance | faces
+columns: 2             # tiles and pets (default 2), rings (default 4), glance (default 2), faces (at most, default 3)
+height: 100%           # optional, glance and faces: fill this height (e.g. calc(100vh - 24px))
+floor_colors:          # optional, glance and faces: a floor's dot and ring colour (else picked from the name)
+  Ground Floor: "#26a69a"
+  Second Floor: "#9575cd"
 show_floor: true       # optional: the floor under the room when there is no spot
 entities:
   - entity: sensor.alex_smith_sextant_person_location
     person: person.alex_smith      # photo and name
   - entity: sensor.socks_sextant_pet_location
     person: person.socks
+    battery: sensor.socks_sextant_battery   # optional, glance and faces: a red badge at 20% or less
 rooms:                 # optional, rooms and rings layouts: shows each room's mode
   - binary_sensor.great_room_sextant_occupancy
 mode_in_pill: true     # optional, rings: the mode icon in the time pill, not a badge
@@ -390,6 +395,18 @@ hide_time: true        # optional, rings: no time under each face (with mode_in_
   drawn; a pet in the same room as one, both placed at least Likely (an amber
   or green ring, a live fix), shows their face on its photo (up to two, overlapping, the right-hand one in
   front) and "with David and Michelle" under it.
+- `glance`: for a wall panel, read from across the room. People and dogs get
+  a wide tile each: the name, then the room large with a dot in its floor's
+  colour, and the time there (or the distance, away). The other pets are
+  smaller tiles, `columns` across. No confidence ring and no device badge.
+  With `height`, the tiles share it (people's rows taller than pets').
+- `faces`: photos ringed in their floor's colour (grey away), the room under
+  each and the name under that; people and dogs above a line, pets below. Each
+  group takes the fewest rows `columns` allows, spread evenly (five is 3 + 2),
+  the short row centred. With `height`, the photos grow to fill it.
+- In `glance` and `faces` a still pet gets a moon on its photo, and a tag at
+  20% or less a red badge with the percentage. Picking a person or pet in the
+  editor brings its `sensor.<name>_sextant_battery` when there is one.
 - A pet whose collar has motion slots (its sensor's `activity`) gets an icon
   after its name in every layout: a moon while resting, a runner while
   moving; hover for the word. None while away, or while the collar is not

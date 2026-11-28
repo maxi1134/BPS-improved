@@ -64,7 +64,9 @@ export function withPerson(states, id, entities = {}) {
   const l360 = "driving" in (states?.[tracker]?.attributes || {}) ? tracker : undefined;
   // A phone's geocoder, else a pet collar's address sensor (Tractive/TryFi: *_current_place_address).
   const place = mine.find((x) => /^sensor\..+_geocoded_location$/.test(x)) || mine.find((x) => /^sensor\..+_place_address$/.test(x)) || l360;
-  const entry = { entity: id, ...(person && { person }), ...((activity || l360) && { activity: activity || l360 }), ...(place && { place }) };
+  // A Sextant tag's battery (a collar's): named so Strimmer forwards it; the glance and faces layouts flag it when low.
+  const battery = m && states?.[`sensor.${m[1]}_sextant_battery`] ? `sensor.${m[1]}_sextant_battery` : null;
+  const entry = { entity: id, ...(person && { person }), ...((activity || l360) && { activity: activity || l360 }), ...(place && { place }), ...(battery && { battery }) };
   return Object.keys(entry).length > 1 ? entry : id;
 }
 
@@ -128,6 +130,7 @@ export function whereRows(states, entries, now) {
       distance: away && typeof a.distance_m === "number" ? a.distance_m : null,
       // A motion collar's resting / moving ({label, icon}); none away, where the collar is not heard.
       activity: away || !st || st.state === "unavailable" ? null : activityOf(a),
+      battery: e.battery && Number.isFinite(parseFloat(states?.[e.battery]?.state)) ? parseFloat(states[e.battery].state) : null,
     });
   }
   return rows;
@@ -200,4 +203,19 @@ export function dropState(place) {
 export function fmtDistance(m) {
   if (typeof m !== "number" || !(m >= 0)) return "";
   return m < 1000 ? `${Math.round(m / 10) * 10} m` : m < 10000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m / 1000)} km`;
+}
+
+/** Columns for n faces at most max across, so every row is full or one short: 5 at 3 → 3 (3 + 2), 6 at 4 → 3 (3 + 3). */
+export function balancedCols(n, max) {
+  return n > 0 ? Math.ceil(n / Math.ceil(n / Math.max(1, max))) : 1;
+}
+
+const FLOOR_PALETTE = ["#26a69a", "#9575cd", "#ffa726", "#42a5f5", "#ec407a", "#9ccc65", "#8d6e63", "#78909c"];
+/** A floor's colour: the card's floor_colors entry, else one picked by its name, so every card agrees. */
+export function floorColor(floor, colors = {}) {
+  if (!floor) return null;
+  if (colors?.[floor]) return colors[floor];
+  let h = 0;
+  for (const c of String(floor)) h = (h * 31 + c.codePointAt(0)) >>> 0;
+  return FLOOR_PALETTE[h % FLOOR_PALETTE.length];
 }
