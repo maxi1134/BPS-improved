@@ -34,7 +34,7 @@
  */
 import { LitElement, html, css, nothing } from "./lit.js";
 import { classIcon } from "./sextant-ui.js";
-import { whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPerson, preciseWhere, petCompany, roomCompany, ownRoom, spotIn, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "./sextant-where.js";
+import { whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPerson, preciseWhere, petCompany, roomCompany, ownRoom, confHue, spotIn, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "./sextant-where.js";
 import { forwardHaContext, loadHaEditors, entityOptions } from "./sextant-ha-editors.js";
 
 const MODE_ICONS = { sleep: "mdi:sleep", tv: "mdi:television", cooking: "mdi:chef-hat", gaming: "mdi:controller" };
@@ -228,7 +228,7 @@ class SextantWhereCard extends LitElement {
       return (r.away ? [fmtDistance(r.distance), r.place && r.moving?.label]  // the room line is the town then, so "Driving" goes here
         : [fmtStay(r.stay, true), !this._config.precise && spotIn(r.spot, r.room), w.length && `with ${joinNames(w.map((x) => x.name))}`]).filter(Boolean).join(" · ");
     };
-    const tile = (r, cls) => html`<button class="gt ${cls} ${r.away ? "away" : ""}" @click=${() => this._more(r.id)}>${this._gface(r)}
+    const tile = (r, cls) => html`<button class="gt ${cls} ${r.away ? "away" : ""} ${r.level ? "conf" : ""}" style=${r.level ? `--h:${confHue(r.conf)}` : ""} @click=${() => this._more(r.id)}>${this._gface(r)}
       <span class="txt">${cls === "big" ? html`<span class="nm">${r.name}</span>` : nothing}
         <span class="room" title=${this._where(r, false)}>${this._gwhere(r)}</span>
         ${cls === "big" ? (line3(r) ? html`<span class="l3" title=${line3(r)}>${line3(r)}</span>` : nothing)
@@ -375,6 +375,8 @@ class SextantWhereCard extends LitElement {
     .gt { display: flex; gap: 14px; align-items: stretch; min-width: 0; min-height: 60px; overflow: hidden; box-sizing: border-box; padding: 0 12px 0 0;
       border-radius: var(--ha-card-border-radius, 12px); background: var(--ha-card-background, var(--card-background-color));
       border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--divider-color)); box-shadow: var(--ha-card-box-shadow, none); }
+    /* The right fifth fades to the confidence's hue (confHue: red at 10%, green at 80%). */
+    .gt.conf { background-image: linear-gradient(to right, transparent 80%, hsl(var(--h) 70% 48% / 0.35)); }
     .gt.big { grid-column: 1 / -1; min-height: 84px; --s: 64px; } .gt.small { gap: 10px; padding-right: 8px; --s: 44px; }
     /* The photo is a square the tile's full height, flush with its left edge (the tile's corners round it). */
     .gt .gf { width: auto; height: auto; aspect-ratio: 1; max-width: 40%; } .gt .gf .av { border-radius: 0; }
