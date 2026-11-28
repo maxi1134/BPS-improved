@@ -41,6 +41,7 @@ const modeIcon = (mode) => MODE_ICONS[String(mode).toLowerCase()] || "mdi:home-v
 const SOURCE_ICONS = { ble: "mdi:bluetooth", wifi: "mdi:wifi", gps: "mdi:map-marker-radius" };
 const LAYOUTS = ["tiles", "rooms", "strip", "rings", "pets", "glance", "faces"];
 const LOW_BATTERY = 20;
+const colsOf = (c, d) => Math.max(1, Math.floor(Number(c)) || d);
 // Glance and faces: people and dogs get the big place; the other pets the small one.
 const big = (r) => !r.pet || r.roams;
 
@@ -68,7 +69,7 @@ class SextantWhereCard extends LitElement {
       const dogs = rows.filter((r) => r.roams).length;
       return dogs * 2 + Math.ceil((this.hass ? rows.length - dogs : n) / (this._config.columns || 2)) * 1.3;
     }
-    return { tiles: Math.ceil(n / (this._config.columns || 2)) * 1.4, rooms: n, strip: 1, rings: 3, glance: n * 1.5, faces: Math.ceil(n / 3) * 2.5 }[this._config?.layout] || 3;
+    return { tiles: Math.ceil(n / (this._config.columns || 2)) * 1.4, rooms: n, strip: 1, rings: 3, glance: n * 1.5, faces: this._faceLines() * 2.5 }[this._config?.layout] || 3;
   }
 
   // Stays are drawn as "42m": redraw each minute even when no state changes.
@@ -218,7 +219,7 @@ class SextantWhereCard extends LitElement {
   // the other pets as smaller tiles, two across. With height, the tiles share it, a person's 3 to a pet row's 2.
   _glance(rows) {
     const people = rows.filter(big), pets = rows.filter((r) => !big(r));
-    const cols = this._config.columns || 2, petRows = Math.ceil(pets.length / cols);
+    const cols = colsOf(this._config.columns, 2), petRows = Math.ceil(pets.length / cols);
     const fill = this._config.height ? `grid-template-rows:${[people.length && `repeat(${people.length}, 3fr)`, petRows && `repeat(${petRows}, 2fr)`].filter(Boolean).join(" ")}` : "";
     const tile = (r, cls) => html`<button class="gt ${cls} ${r.away ? "away" : ""}" @click=${() => this._more(r.id)}>${this._gface(r)}
       <span class="txt">${cls === "big" ? html`<span class="nm">${r.name}</span>` : nothing}
@@ -232,7 +233,7 @@ class SextantWhereCard extends LitElement {
   // dogs) above the line, pets below. Each part takes the fewest rows the column limit allows, spread as
   // evenly as they go (5 is 3 + 2, not 3 + 1 + 1), the short row centred; with height, the faces grow to fill it.
   _faces(rows) {
-    const max = this._config.columns || 3;
+    const max = colsOf(this._config.columns, 3);
     const part = (rs, cls) => {
       const cols = balancedCols(rs.length, max), lines = Math.ceil(rs.length / cols);
       return html`<div class="fpart ${cls}" style="--cols:${cols};--lines:${lines}">${rs.map((r) => html`
@@ -242,6 +243,13 @@ class SextantWhereCard extends LitElement {
     const people = rows.filter(big), pets = rows.filter((r) => !big(r));
     return html`<div class="faces ${this._config.height ? "fill" : ""}">${people.length ? part(people, "big") : nothing}
       ${people.length && pets.length ? html`<hr>` : nothing}${pets.length ? part(pets, "small") : nothing}</div>`;
+  }
+
+  _faceLines() {
+    const rows = this.hass ? whereRows(this.hass.states, this._config.entities, Date.now() / 1000) : [];
+    const max = colsOf(this._config.columns, 3), lines = (k) => Math.ceil(k / balancedCols(k, max));
+    const people = rows.filter(big).length;
+    return this.hass ? lines(people) + lines(rows.length - people) : Math.ceil((this._config.entities?.length || 0) / max);
   }
 
   render() {
@@ -380,10 +388,14 @@ class SextantWhereCard extends LitElement {
        the cell has left after two lines of text, pets a little smaller than people. */
     .fbox { container-type: size; width: 100%; height: 72px; display: grid; place-items: center; }
     .small .fbox { height: 56px; }
-    .fbox .gf { --s: min(100cqw, 100cqh); }
-    .faces.fill .fcell { container-type: size; height: calc((100% - (var(--lines) - 1) * 10px) / var(--lines)); }
+    .fbox .gf { --s: 64px; } .small .fbox .gf { --s: 50px; }
+    .faces.fill .fcell { height: calc((100% - (var(--lines) - 1) * 10px) / var(--lines)); }
+    @supports (width: 1cqw) {
+    .fbox .gf, .small .fbox .gf { --s: min(100cqw, 100cqh); }
+    .faces.fill .fcell { container-type: size; }
     .faces.fill .fbox { container-type: normal; height: auto; }
     .faces.fill .big .gf { --s: max(32px, min(100cqw - 4px, 100cqh - 50px)); } .faces.fill .small .gf { --s: max(28px, min(88cqw, 100cqh - 44px)); }
+    }
     .faces.fill .big .room { font-size: 17px; } .faces.fill .big .nm { font-size: 13px; } .faces.fill .small .room { font-size: 15px; }
     .fcell .room { font-size: 15px; font-weight: 500; max-width: 100%; margin-top: 4px; }
     .fcell .nm { font-size: 12px; color: var(--secondary-text-color); max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

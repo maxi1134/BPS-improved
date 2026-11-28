@@ -402,14 +402,14 @@ hide_time: true        # optional, rings: no time under each face (with mode_in_
   With `height`, the tiles share it (people's rows taller than pets').
 - `faces`: photos ringed in their floor's colour (grey away), the room under
   each and the name under that; people and dogs above a line, pets below. Each
-  group takes the fewest rows `columns` allows, spread evenly (five is 3 + 2),
-  the short row centred. With `height`, the photos grow to fill it.
+  group takes the fewest rows `columns` allows and as few columns as fill
+  them (five is 3 + 2, not 3 + 1 + 1), the short row centred. With `height`, the photos grow to fill it.
 - In `glance` and `faces` a still pet gets a moon on its photo, and a tag at
   20% or less a red badge with the percentage. Picking a person or pet in the
   editor brings its `sensor.<name>_sextant_battery` when there is one.
 - A pet whose collar has motion slots (its sensor's `activity`) gets an icon
-  after its name in every layout: a moon while resting, a runner while
-  moving; hover for the word. None while away, or while the collar is not
+  after its name: a moon while resting, a runner while moving (in `glance`
+  and `faces`, only the moon, on its photo); hover for the word. None while away, or while the collar is not
   heard.
 
 The card reads only the entities its config names, so it works on

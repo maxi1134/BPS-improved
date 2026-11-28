@@ -258,10 +258,10 @@ test("a ring shows the mode of the room its person is in, on that floor", () => 
 });
 
 test("glance and faces: a tag's battery when it reads, and the editor picks the sensor up", () => {
-  const st = { ...states, "sensor.fry_sextant_battery": loc("12", {}), "sensor.meg_sextant_battery": loc("unavailable", {}) };
+  const st = { ...states, "sensor.fry_sextant_battery": loc("12", {}), "sensor.meg_sextant_battery": loc("unavailable", {}), "sensor.leela_sextant_battery": loc("12 hours", {}) };
   assert.deepEqual(withPerson(st, "sensor.fry_sextant_pet_location"), { entity: "sensor.fry_sextant_pet_location", battery: "sensor.fry_sextant_battery" });
   const [f, m, l] = whereRows(st, [{ entity: "sensor.fry_sextant_pet_location", battery: "sensor.fry_sextant_battery" },
-    { entity: "sensor.meg_sextant_pet_location", battery: "sensor.meg_sextant_battery" }, "sensor.leela_sextant_pet_location"], NOW);
+    { entity: "sensor.meg_sextant_pet_location", battery: "sensor.meg_sextant_battery" }, { entity: "sensor.leela_sextant_pet_location", battery: "sensor.leela_sextant_battery" }], NOW);
   assert.deepEqual([f.battery, m.battery, l.battery], [12, null, null]);
 });
 

@@ -130,7 +130,7 @@ export function whereRows(states, entries, now) {
       distance: away && typeof a.distance_m === "number" ? a.distance_m : null,
       // A motion collar's resting / moving ({label, icon}); none away, where the collar is not heard.
       activity: away || !st || st.state === "unavailable" ? null : activityOf(a),
-      battery: e.battery && Number.isFinite(parseFloat(states?.[e.battery]?.state)) ? parseFloat(states[e.battery].state) : null,
+      battery: e.battery && /^\d+(\.\d+)?$/.test(states?.[e.battery]?.state ?? "") ? Number(states[e.battery].state) : null,
     });
   }
   return rows;
