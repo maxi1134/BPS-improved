@@ -12,8 +12,13 @@ import { activityOf } from "./sextant-occupancy-data.js";
 import { PRONOUNS } from "./sextant-pronouns.js";
 
 // Confidence bands, as on the Occupancy page.
+/** A hue for a confidence: 10% or less is red (0), 80% or more green (120), and the hue slides between. */
+export function confHue(conf) {
+  return Number.isFinite(conf) ? Math.round(Math.min(1, Math.max(0, (conf - 0.1) / 0.7)) * 120) : null;
+}
+
 export function confLevel(conf) {
-  if (typeof conf !== "number") return null;
+  if (!Number.isFinite(conf)) return null;
   if (conf >= 0.7) return { key: "confident", icon: "mdi:crosshairs-gps", color: "var(--green-color, #4caf50)", label: "Confident" };
   if (conf >= 0.4) return { key: "likely", icon: "mdi:crosshairs", color: "var(--amber-color, #ffc107)", label: "Likely" };
   return { key: "unsure", icon: "mdi:crosshairs-question", color: "var(--red-color, #f44336)", label: "Unsure" };

@@ -411,8 +411,10 @@ hide_time: true        # optional, rings: no time under each face (with mode_in_
   "Eilee's Room" is "Bedside Table"), and the other people and dogs (pets with a tracker) in the room ("2h · Office Chair · with
   Michelle"); away, that line is the distance and, beside a town, what the phone is doing ("Driving"). The
   other pets are smaller tiles, `columns` across, their room on up to two
-  lines. No confidence ring and no device badge. With `height`, the tiles
-  share it (people's rows taller than pets').
+  lines. No confidence ring and no device badge: instead the right fifth of
+  each tile with a Sextant confidence fades to the confidence's colour, a hue that slides from red at 10%
+  to green at 80% (none away). With `height`, the tiles share it (people's rows
+  taller than pets').
 - `faces`: photos ringed in their floor's colour (grey away), the room under
   each and the name under that; people and dogs above a line, pets below. Each
   group takes the fewest rows `columns` allows and as few columns as fill

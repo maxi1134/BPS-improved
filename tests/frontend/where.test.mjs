@@ -1,7 +1,7 @@
 // The "where is everyone" card's model, on the shapes Sextant's sensors really have.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { confLevel, fmtStay, whereRows, groupRooms, roomMode, stripChips, withPerson, preciseWhere, petCompany, roomCompany, ownRoom, spotIn, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "../../custom_components/sextant/frontend/sextant-where.js";
+import { confLevel, confHue, fmtStay, whereRows, groupRooms, roomMode, stripChips, withPerson, preciseWhere, petCompany, roomCompany, ownRoom, spotIn, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "../../custom_components/sextant/frontend/sextant-where.js";
 import { entityOptions } from "../../custom_components/sextant/frontend/sextant-ha-editors.js";
 
 const NOW = 1795775000;
@@ -21,6 +21,17 @@ test("confidence bands match the Occupancy page", () => {
   assert.equal(confLevel(0.4).key, "likely");
   assert.equal(confLevel(0.39).key, "unsure");
   assert.equal(confLevel(undefined), null);
+});
+
+test("glance: the confidence hue slides from red at 10% to green at 80%", () => {
+  assert.equal(confHue(0.05), 0);
+  assert.equal(confHue(0.1), 0);
+  assert.equal(confHue(0.45), 60);
+  assert.equal(confHue(0.8), 120);
+  assert.equal(confHue(1), 120);
+  assert.equal(confHue(null), null);
+  assert.equal(confHue(NaN), null);
+  assert.equal(confLevel(NaN), null);
 });
 
 test("stays read short", () => {
