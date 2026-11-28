@@ -346,12 +346,14 @@ little (it closes at most half the gap to 100%). The badge on the photo
 is the device that placed them (phone, watch, collar tag). Tap anyone for the
 location sensor's details. Add the resource
 `/sextant/v/<version>/sextant-where-card.js` (JavaScript module) first, with
-the installed Sextant version in place of `<version>`, and change the version
-in the URL after each update. Home Assistant's service worker keeps a copy of
-every file a card loads and hands out that copy first, so with the plain
-`/sextant/sextant-where-card.js` the first load after an update can mix old and
-new files and show an error card until the next reload; a new path makes it
-fetch them all. The card has a visual editor; a person or pet picked there
+the installed Sextant version in place of `<version>`. After each update, edit
+the resource (do not add a second one) to the new version, the same version for
+every Sextant card, and reload the dashboard. The version in the path only
+names the files; Sextant always serves the installed ones. Home Assistant's
+service worker can hand out a cached copy of a file before it checks for a new
+one, so with the plain `/sextant/sextant-where-card.js` the first load after an
+update can mix old and new files and show an error card until the next reload;
+a new path means nothing old matches. The card has a visual editor; a person or pet picked there
 brings their photo and name.
 
 ```yaml

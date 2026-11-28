@@ -8986,8 +8986,8 @@ class SextantFrontendView(HomeAssistantView):
     # The panel is registered under a per-release path (see the panel
     # registration) so that every module URL changes on update; the version
     # segment is ignored here. Card resources should use it too: Home
-    # Assistant's service worker serves cached copies of these files first, so
-    # only a new path keeps a card's unversioned sibling imports in step. The
+    # Assistant's service worker can serve cached copies of these files first,
+    # so only a new path keeps a card's relative sibling imports in step. The
     # unversioned path stays for resources registered before that.
     extra_urls = ["/sextant/v/{version}/{file_name}"]
     name = "sextant:frontend"
