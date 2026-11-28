@@ -5,7 +5,7 @@
  *   layout: tiles                # tiles | rooms | strip | rings | pets | glance | faces
  *   columns: 2                   # tiles (2), rings (4), pets' tiles (2), glance's pets (2), faces at most (3)
  *   height: calc(100vh - 24px)   # optional (glance, faces): fill this height, as a dashboard column
- *   floor_colors:                # optional (glance, faces): a floor's dot and ring; else one picked by its name
+ *   floor_colors:                # optional (faces): a floor's ring; else one picked by its name
  *     Basement: "#ffa726"
  *   show_floor: true             # optional: the floor when there is no spot (tiles, rings, rooms)
  *   precise: true                # optional: one line, the spot, else room, else floor, else Home (tiles, rings, strip)
@@ -33,7 +33,7 @@
  */
 import { LitElement, html, css, nothing } from "./lit.js";
 import { classIcon } from "./sextant-ui.js";
-import { whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPerson, preciseWhere, petCompany, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "./sextant-where.js";
+import { whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPerson, preciseWhere, petCompany, roomCompany, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "./sextant-where.js";
 import { forwardHaContext, loadHaEditors, entityOptions } from "./sextant-ha-editors.js";
 
 const MODE_ICONS = { sleep: "mdi:sleep", tv: "mdi:television", cooking: "mdi:chef-hat", gaming: "mdi:controller" };
@@ -75,13 +75,15 @@ class SextantWhereCard extends LitElement {
   // Stays are drawn as "42m": redraw each minute even when no state changes.
   connectedCallback() { super.connectedCallback(); this._timer = setInterval(() => { this._tick = Date.now(); }, 60000); }
   disconnectedCallback() { super.disconnectedCallback(); clearInterval(this._timer); }
-  // Rings: a room line too long for its cell shrinks to fit, down to 10px, before it ends in "…".
+  // Rings and faces: a room line too long for its cell shrinks from its own size in half-pixel steps, down
+  // to 10px, before it ends in "…".
   // shortcut: refits on the next render (a state change or the minute tick), not on a resize.
   updated() {
     for (const el of this.renderRoot.querySelectorAll(".cell .room, .fcell .room")) {
       if (!el.clientWidth) continue;  // hidden (another tab, a closed popup): the minute tick fits it once shown
       el.style.fontSize = "";
-      for (let px = 11.5; px >= 10 && el.scrollWidth > el.clientWidth; px -= 0.5) el.style.fontSize = `${px}px`;
+      const base = parseFloat(getComputedStyle(el).fontSize);
+      for (let px = base - 0.5; px >= 10 && el.scrollWidth > el.clientWidth; px -= 0.5) el.style.fontSize = `${px}px`;
     }
   }
 
@@ -213,19 +215,23 @@ class SextantWhereCard extends LitElement {
 
   // Where, for a glance: the room (spot with precise), or away the zone or town.
   _gwhere(r) { return r.away ? (r.place && !r.zone ? dropState(r.place) : r.where) : this._config.precise ? preciseWhere(r) : r.where; }
-  _dot(r) { const c = !r.away && floorColor(r.floor, this._config.floor_colors); return c ? html`<span class="fdot" style="background:${c}" title=${r.floor}></span>` : nothing; }
-
-  // Glance: a tile per person (and dog), the room large with its floor's dot and the time there (away: the distance);
-  // the other pets as smaller tiles, two across. With height, the tiles share it, a person's 3 to a pet row's 2.
+  // Glance: a tile per person (and dog), a square photo along its left edge, the name, the room large, and under it
+  // the time there, the spot and who else is in the room (away: the distance and what the phone is doing); the other
+  // pets as smaller tiles, two across, the room on up to two lines. With height, the tiles share it, a person's 3 to a pet row's 2.
   _glance(rows) {
-    const people = rows.filter(big), pets = rows.filter((r) => !big(r));
+    const people = rows.filter(big), pets = rows.filter((r) => !big(r)), company = roomCompany(rows);
     const cols = colsOf(this._config.columns, 2), petRows = Math.ceil(pets.length / cols);
     const fill = this._config.height ? `grid-template-rows:${[people.length && `repeat(${people.length}, 3fr)`, petRows && `repeat(${petRows}, 2fr)`].filter(Boolean).join(" ")}` : "";
+    const line3 = (r) => {
+      const w = company.get(r.id) || [];
+      return (r.away ? [fmtDistance(r.distance), r.place && r.moving?.label]  // the room line is the town then, so "Driving" goes here
+        : [fmtStay(r.stay, true), !this._config.precise && r.spot, w.length && `with ${joinNames(w.map((x) => x.name))}`]).filter(Boolean).join(" · ");
+    };
     const tile = (r, cls) => html`<button class="gt ${cls} ${r.away ? "away" : ""}" @click=${() => this._more(r.id)}>${this._gface(r)}
       <span class="txt">${cls === "big" ? html`<span class="nm">${r.name}</span>` : nothing}
-        <span class="room" title=${this._where(r, false)}>${this._dot(r)}${this._gwhere(r)}</span>
-        ${cls === "big" ? nothing : html`<span class="nm">${r.name}${fmtStay(r.stay, true) ? ` · ${fmtStay(r.stay, true)}` : ""}</span>`}</span>
-      ${cls === "big" ? html`<span class="stay">${r.away ? fmtDistance(r.distance) : fmtStay(r.stay, true)}</span>` : nothing}</button>`;
+        <span class="room" title=${this._where(r, false)}>${this._gwhere(r)}</span>
+        ${cls === "big" ? (line3(r) ? html`<span class="l3" title=${line3(r)}>${line3(r)}</span>` : nothing)
+          : html`<span class="nm">${r.name}${fmtStay(r.stay, true) ? ` · ${fmtStay(r.stay, true)}` : ""}</span>`}</span></button>`;
     return html`<div class="glance ${fill ? "fill" : ""}" style="--cols:${cols};${fill}">${people.map((r) => tile(r, "big"))}${pets.map((r) => tile(r, "small"))}</div>`;
   }
 
@@ -361,21 +367,25 @@ class SextantWhereCard extends LitElement {
       background: var(--indigo-color, #3f51b5); --mdc-icon-size: max(10px, calc(var(--s) * .18)); }
     .gb.rest ha-icon { display: flex; }
     .gb.low { right: -6px; top: -4px; padding: 0 4px; font-size: 10px; font-weight: 700; line-height: 14px; background: var(--red-color, #f44336); }
-    .fdot { display: inline-block; flex: none; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
     .away .room { color: var(--secondary-text-color); }
 
     .glance { display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); grid-auto-rows: auto; gap: 8px; }
     .glance.fill { height: 100%; }
-    .gt { display: flex; gap: 12px; align-items: center; min-width: 0; min-height: 60px; overflow: hidden; box-sizing: border-box; padding: 8px 12px;
+    .gt { display: flex; gap: 14px; align-items: stretch; min-width: 0; min-height: 60px; overflow: hidden; box-sizing: border-box; padding: 0 12px 0 0;
       border-radius: var(--ha-card-border-radius, 12px); background: var(--ha-card-background, var(--card-background-color));
       border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--divider-color)); box-shadow: var(--ha-card-box-shadow, none); }
-    .gt.big { grid-column: 1 / -1; min-height: 84px; --s: 64px; } .gt.small { gap: 10px; padding: 6px 10px; --s: 44px; }
-    .gt .txt { display: flex; flex-direction: column; min-width: 0; flex: 1; line-height: 1.25; }
-    .gt .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .gt.big { grid-column: 1 / -1; min-height: 84px; --s: 64px; } .gt.small { gap: 10px; padding-right: 8px; --s: 44px; }
+    /* The photo is a square the tile's full height, flush with its left edge (the tile's corners round it). */
+    .gt .gf { width: auto; height: auto; aspect-ratio: 1; max-width: 40%; } .gt .gf .av { border-radius: 0; }
+    .gt .gb.rest { right: 4px; bottom: 4px; } .gt .gb.low { right: 4px; top: 4px; }
+    .gt .txt { display: flex; flex-direction: column; justify-content: center; min-width: 0; flex: 1; line-height: 1.25; text-align: left; }
+    .gt .nm, .gt .l3 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .gt.big .nm { font-size: 14px; color: var(--secondary-text-color); }
-    .gt.big .room { font-size: 20px; font-weight: 500; }
-    .gt.small .room { font-size: 15px; font-weight: 500; } .gt.small .nm { font-size: 12px; color: var(--secondary-text-color); }
-    .gt .stay { flex: none; align-self: center; font-size: 13px; color: var(--secondary-text-color); }
+    .gt.big .room { font-size: 22px; font-weight: 500; }
+    .gt .l3 { font-size: 13px; color: var(--secondary-text-color); margin-top: 2px; }
+    /* A pet's room wraps to a second line before it ends in "…". */
+    .gt.small .room { font-size: 15px; font-weight: 500; line-height: 1.15; white-space: normal; overflow-wrap: break-word; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+    .gt.small .nm { font-size: 12px; color: var(--secondary-text-color); }
 
     .faces { display: flex; flex-direction: column; gap: 10px; }
     .faces.fill { height: 100%; box-sizing: border-box; }

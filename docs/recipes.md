@@ -353,7 +353,7 @@ type: custom:sextant-where-card
 layout: tiles          # tiles | rooms | strip | rings | pets | glance | faces
 columns: 2             # tiles and pets (default 2), rings (default 4), glance (default 2), faces (at most, default 3)
 height: 100%           # optional, glance and faces: fill this height (e.g. calc(100vh - 24px))
-floor_colors:          # optional, glance and faces: a floor's dot and ring colour (else picked from the name)
+floor_colors:          # optional, faces: a floor's ring colour (else picked from the name)
   Ground Floor: "#26a69a"
   Second Floor: "#9575cd"
 show_floor: true       # optional: the floor under the room when there is no spot
@@ -396,10 +396,13 @@ hide_time: true        # optional, rings: no time under each face (with mode_in_
   or green ring, a live fix), shows their face on its photo (up to two, overlapping, the right-hand one in
   front) and "with David and Michelle" under it.
 - `glance`: for a wall panel, read from across the room. People and dogs get
-  a wide tile each: the name, then the room large with a dot in its floor's
-  colour, and the time there (or the distance, away). The other pets are
-  smaller tiles, `columns` across. No confidence ring and no device badge.
-  With `height`, the tiles share it (people's rows taller than pets').
+  a wide tile each, with a square photo the tile's height along its left edge,
+  then the name, the room large, and a line under it with the time there, the
+  spot, and the other people and dogs (pets with a tracker) in the room ("2h · Office Chair · with
+  Michelle"); away, that line is the distance and, beside a town, what the phone is doing ("Driving"). The
+  other pets are smaller tiles, `columns` across, their room on up to two
+  lines. No confidence ring and no device badge. With `height`, the tiles
+  share it (people's rows taller than pets').
 - `faces`: photos ringed in their floor's colour (grey away), the room under
   each and the name under that; people and dogs above a line, pets below. Each
   group takes the fewest rows `columns` allows and as few columns as fill

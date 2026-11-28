@@ -1,7 +1,7 @@
 // The "where is everyone" card's model, on the shapes Sextant's sensors really have.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { confLevel, fmtStay, whereRows, groupRooms, roomMode, stripChips, withPerson, preciseWhere, petCompany, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "../../custom_components/sextant/frontend/sextant-where.js";
+import { confLevel, fmtStay, whereRows, groupRooms, roomMode, stripChips, withPerson, preciseWhere, petCompany, roomCompany, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "../../custom_components/sextant/frontend/sextant-where.js";
 import { entityOptions } from "../../custom_components/sextant/frontend/sextant-ha-editors.js";
 
 const NOW = 1795775000;
@@ -240,6 +240,16 @@ test("pets: company is the people in the pet's room, never other pets or anyone 
   Object.assign(fry, { outside: true, room: "Outside" });
   rows.find((r) => r.name === "David").room = "Outside";
   assert.deepEqual(petCompany(rows).get("sensor.fry_sextant_pet_location"), []);
+  // Glance's company: people and dogs only, never themselves, and the same bar (a red, held or outside row has none).
+  const grp = [{ id: "d", name: "David", room: "Kitchen", floor: "G", level: { key: "confident" } },
+    { id: "m", name: "Michelle", room: "Kitchen", floor: "G", level: { key: "likely" } },
+    { id: "p", name: "Primrose", pet: true, roams: true, room: "Kitchen", floor: "G", level: { key: "confident" } },
+    { id: "c", name: "Socks", pet: true, room: "Kitchen", floor: "G", level: { key: "confident" } },
+    { id: "j", name: "Jack", room: "Kitchen", floor: "G", level: { key: "unsure" } }];
+  const rc = roomCompany(grp);
+  assert.deepEqual([...rc.keys()], ["d", "m", "p", "j"]);
+  assert.deepEqual(rc.get("d").map((r) => r.name), ["Michelle", "Primrose"]);
+  assert.deepEqual(rc.get("j"), []);
   assert.equal(rows.find((r) => r.id === "sensor.meg_sextant_pet_location").roams, false);
   assert.deepEqual([joinNames(["David"]), joinNames(["David", "Michelle"]), joinNames(["David", "Michelle", "Eilee", "Jack"])], ["David", "David and Michelle", "David, Michelle, Eilee and Jack"]);
   // Only a trailing US state goes: a town after a street, or a named place's own comma, stays.
