@@ -375,8 +375,8 @@ class SextantWhereCard extends LitElement {
     .gt { display: flex; gap: 14px; align-items: stretch; min-width: 0; min-height: 60px; overflow: hidden; box-sizing: border-box; padding: 0 12px 0 0;
       border-radius: var(--ha-card-border-radius, 12px); background: var(--ha-card-background, var(--card-background-color));
       border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--divider-color)); box-shadow: var(--ha-card-box-shadow, none); }
-    /* The right fifth fades to the confidence's hue (confHue: red at 10%, green at 80%). */
-    .gt.conf { background-image: linear-gradient(to right, transparent 80%, hsl(var(--h) 70% 48% / 0.35)); }
+    /* The right fifth fades to the confidence's hue (confHue: red at 10%, green at 80%), layered over the theme's own background. */
+    .gt.conf { background: linear-gradient(to right, transparent 80%, hsl(var(--h) 70% 48% / 0.35)), var(--ha-card-background, var(--card-background-color)); }
     .gt.big { grid-column: 1 / -1; min-height: 84px; --s: 64px; } .gt.small { gap: 10px; padding-right: 8px; --s: 44px; }
     /* The photo is a square the tile's full height, flush with its left edge (the tile's corners round it). */
     .gt .gf { width: auto; height: auto; aspect-ratio: 1; max-width: 40%; } .gt .gf .av { border-radius: 0; }

@@ -412,7 +412,7 @@ hide_time: true        # optional, rings: no time under each face (with mode_in_
   Michelle"); away, that line is the distance and, beside a town, what the phone is doing ("Driving"). The
   other pets are smaller tiles, `columns` across, their room on up to two
   lines. No confidence ring and no device badge: instead the right fifth of
-  each tile fades to the confidence's colour, a hue that slides from red at 10%
+  each tile with a Sextant confidence fades to the confidence's colour, a hue that slides from red at 10%
   to green at 80% (none away). With `height`, the tiles share it (people's rows
   taller than pets').
 - `faces`: photos ringed in their floor's colour (grey away), the room under

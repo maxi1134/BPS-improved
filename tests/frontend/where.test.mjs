@@ -30,6 +30,8 @@ test("glance: the confidence hue slides from red at 10% to green at 80%", () => 
   assert.equal(confHue(0.8), 120);
   assert.equal(confHue(1), 120);
   assert.equal(confHue(null), null);
+  assert.equal(confHue(NaN), null);
+  assert.equal(confLevel(NaN), null);
 });
 
 test("stays read short", () => {
