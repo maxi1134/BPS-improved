@@ -10,5 +10,5 @@
     "iot_class": "calculated",
     "issue_tracker": "https://github.com/davidcoulson/sextant/issues",
     "requirements": ["aiofiles>=23.1.0", "numpy>=1.26.4", "shapely>=2.0.2"],
-    "version": "2026.11.28.11"
+    "version": "2026.11.28.12"
 }
