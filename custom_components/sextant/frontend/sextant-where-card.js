@@ -30,7 +30,7 @@
  * hass.states only (no websocket calls, no registries), so it works behind
  * Strimmer, which forwards a dashboard just the entity ids its config names.
  *
- * Resource: /sextant/sextant-where-card.js (module).
+ * Resource: /sextant/v/<version>/sextant-where-card.js (module); see docs/recipes.md.
  */
 import { LitElement, html, css, nothing } from "./lit.js";
 import { classIcon } from "./sextant-ui.js";

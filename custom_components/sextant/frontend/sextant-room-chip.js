@@ -6,7 +6,7 @@
  *   entity: binary_sensor.kitchen_sextant_occupancy
  *   max: 3                      # faces before "+N"
  *
- * Resource: /sextant/sextant-room-chip.js (module).
+ * Resource: /sextant/v/<version>/sextant-room-chip.js (module); see docs/recipes.md.
  *
  * Reads the room sensor named in `entity` (and its recorder history, for who was last there) and each
  * occupant's person.<slug> for the picture, and each pet's sensor.<slug>_sextant_pet_location for a motion

@@ -15,7 +15,7 @@
  * The viewer's person is the person.* whose user_id is the viewing user; their place is
  * sensor.<person>_sextant_person_location's room and floor. Away matches no room or floor.
  *
- * Resource: /sextant/sextant-conditional-card.js (module).
+ * Resource: /sextant/v/<version>/sextant-conditional-card.js (module); see docs/recipes.md.
  *
  * Behind Strimmer the person and location entities are not in the card's config, so the card
  * asks for them.
