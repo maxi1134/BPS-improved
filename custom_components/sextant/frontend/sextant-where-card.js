@@ -224,7 +224,7 @@ class SextantWhereCard extends LitElement {
     const fill = this._config.height ? `grid-template-rows:${[people.length && `repeat(${people.length}, 3fr)`, petRows && `repeat(${petRows}, 2fr)`].filter(Boolean).join(" ")}` : "";
     const line3 = (r) => {
       const w = company.get(r.id) || [];
-      return (r.away ? [fmtDistance(r.distance), r.activity?.label]
+      return (r.away ? [fmtDistance(r.distance), r.place && r.moving?.label]  // the room line is the town then, so "Driving" goes here
         : [fmtStay(r.stay, true), !this._config.precise && r.spot, w.length && `with ${joinNames(w.map((x) => x.name))}`]).filter(Boolean).join(" · ");
     };
     const tile = (r, cls) => html`<button class="gt ${cls} ${r.away ? "away" : ""}" @click=${() => this._more(r.id)}>${this._gface(r)}
@@ -376,7 +376,7 @@ class SextantWhereCard extends LitElement {
       border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--divider-color)); box-shadow: var(--ha-card-box-shadow, none); }
     .gt.big { grid-column: 1 / -1; min-height: 84px; --s: 64px; } .gt.small { gap: 10px; padding-right: 8px; --s: 44px; }
     /* The photo is a square the tile's full height, flush with its left edge (the tile's corners round it). */
-    .gt .gf { width: auto; height: auto; aspect-ratio: 1; } .gt .gf .av { border-radius: 0; }
+    .gt .gf { width: auto; height: auto; aspect-ratio: 1; max-width: 40%; } .gt .gf .av { border-radius: 0; }
     .gt .gb.rest { right: 4px; bottom: 4px; } .gt .gb.low { right: 4px; top: 4px; }
     .gt .txt { display: flex; flex-direction: column; justify-content: center; min-width: 0; flex: 1; line-height: 1.25; text-align: left; }
     .gt .nm, .gt .l3 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

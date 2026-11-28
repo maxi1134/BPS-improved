@@ -398,8 +398,8 @@ hide_time: true        # optional, rings: no time under each face (with mode_in_
 - `glance`: for a wall panel, read from across the room. People and dogs get
   a wide tile each, with a square photo the tile's height along its left edge,
   then the name, the room large, and a line under it with the time there, the
-  spot, and the other people and dogs in the room ("2h · Office Chair · with
-  Michelle"); away, that line is the distance and what the phone is doing. The
+  spot, and the other people and dogs (pets with a tracker) in the room ("2h · Office Chair · with
+  Michelle"); away, that line is the distance and, beside a town, what the phone is doing ("Driving"). The
   other pets are smaller tiles, `columns` across, their room on up to two
   lines. No confidence ring and no device badge. With `height`, the tiles
   share it (people's rows taller than pets').

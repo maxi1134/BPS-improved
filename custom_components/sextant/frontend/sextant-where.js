@@ -188,10 +188,10 @@ export function petCompany(rows) {
 const placed = (r) => !r.away && !r.outside && r.room && r.source !== "held" && (r.level?.key === "confident" || r.level?.key === "likely");
 
 /** For each person and dog, the other people and dogs in the same room and floor, by the same bar as petCompany,
- *  by row id: glance's "with Michelle". Cats are left out; they have tiles of their own under the people. */
+ *  by row id: glance's "with Michelle". Pets that don't roam are left out; they have tiles of their own under the people. */
 export function roomCompany(rows) {
   const big = rows.filter((r) => (!r.pet || r.roams) && placed(r));
-  return new Map(rows.filter((r) => !r.pet || r.roams).map((p) => [p.id, placed(p) ? big.filter((r) => r !== p && r.room === p.room && r.floor === p.floor) : []]));
+  return new Map(rows.filter((r) => !r.pet || r.roams).map((p) => [p.id, placed(p) ? big.filter((r) => r.id !== p.id && r.room === p.room && r.floor === p.floor) : []]));
 }
 
 /** "David", "David and Michelle", "David, Michelle +1". */
