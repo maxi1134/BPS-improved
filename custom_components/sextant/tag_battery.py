@@ -149,7 +149,8 @@ LOG_HOURS = 48.0
 _COMPANY = 0xFFFF   # Holy-IoT sends its iBeacon frames under 0xFFFF
 SEEN_FRESH_S = 30.0  # the cached frame counts as heard this cycle only while its advert is this recent
 FRESH: dict = {}     # address (upper case) -> ((major, minor), monotonic time) of its newest frame from any receiver
-HOLY: set = set()    # addresses (upper case) whose scan response has shown the Holy-IoT layout
+HOLY: set = set()    # addresses (upper case) whose scan response has shown the Holy-IoT layout; never cleared,
+                     # a fact about the MAC: a cycle without it read Leela's Shake as plain moving (2026-11-28)
 _SUBS: dict = {}     # address (upper case) -> cancel, for the per-address callbacks below
 _ON_ADVERT = [None]  # the frame log's callback for every receiver's adverts, while it runs
 
@@ -178,7 +179,6 @@ def watch(devices) -> None:
         del SEEN[gone]
     for gone in FRESH.keys() - COLLARS.keys():
         del FRESH[gone]
-    HOLY.intersection_update(COLLARS)
     for gone in _SUBS.keys() - COLLARS.keys():
         if cancel := _SUBS.pop(gone):
             cancel()
@@ -255,7 +255,6 @@ def setup_frame_log(hass):
         _SUBS.clear()
         FRESH.clear()
         SEEN.clear()
-        HOLY.clear()
         if timer[0]:
             timer[0].cancel()
         flush()

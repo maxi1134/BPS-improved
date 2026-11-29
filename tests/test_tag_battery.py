@@ -168,7 +168,7 @@ def test_a_holy_iot_collar_is_marked_and_stays_marked(monkeypatch):
     # Another tag's 0x180A without the MAC in it is not Holy-IoT's.
     assert not tb.is_holy_iot({HOLY: bytes.fromhex("01aabbccddeeff0464")}, leela)
     tb.watch({})
-    assert tb.HOLY == set()
+    assert leela in tb.HOLY   # kept: losing it for a cycle shows a Shake as plain moving
 
 
 def test_a_collar_no_longer_tracked_stops_being_heard(monkeypatch):
