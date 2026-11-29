@@ -428,7 +428,7 @@ reduce motion keeps it still. Away has no glow.
   each and the name under that; people and dogs above a line, pets below. Each
   group takes the fewest rows `columns` allows and as few columns as fill
   them (five is 3 + 2, not 3 + 1 + 1), the short row centred. With `height`, the photos grow to fill it.
-- In `glance` and `faces` a still pet gets a moon on its photo, and a tag at
+- In `glance` and `faces` a still pet gets a moon (on glance in the tile's corner, on faces on its photo), and a tag at
   20% or less a red badge with the percentage. Picking a person or pet in the
   editor brings its `sensor.<name>_sextant_battery` when there is one.
 - A pet whose collar has motion slots (its sensor's `activity`) gets an icon

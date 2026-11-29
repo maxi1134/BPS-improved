@@ -412,14 +412,14 @@ class SextantWhereCard extends LitElement {
     .gt .gf { width: auto; height: auto; aspect-ratio: 1; max-width: 40%; } .gt .gf .av { border-radius: 0; }
     /* Glance: the confidence as a bar down the photo's left edge, always full height, in the level's colour (grey
        away); lit, it glows over the photo, and after a room change (pulse_minutes) the glow pulses. */
-    .gt .gf.bar { --bw: 5px; padding-inline-start: var(--bw); box-sizing: border-box; background: var(--c); } .gt.small .gf.bar { --bw: 4px; }
+    .gt .gf.bar { --bw: 5px; padding-inline-start: var(--bw); box-sizing: content-box; background: var(--c); } .gt.small .gf.bar { --bw: 4px; }
     .gf .gb { z-index: 2; }
     .gt .gf.bar.lit::before { content: ""; position: absolute; inset-block: 0; inset-inline-start: var(--bw); width: 1px; z-index: 1; pointer-events: none;
       background: var(--c); box-shadow: 0 0 calc(var(--s) * .22) calc(var(--s) * .05) color-mix(in srgb, var(--c) 75%, transparent); }
     @keyframes bar { 50% { opacity: .3; } }
     .gt .gf.bar.moved::before { animation: bar 2.4s ease-in-out infinite; }
     @media (prefers-reduced-motion: reduce) { .gt .gf.bar.moved::before { animation: none; } }
-    .gt { position: relative; } .gt .gb.low { right: 4px; top: 4px; }
+    .gt { position: relative; } .gt .gb.low { right: auto; inset-inline-end: 4px; top: 4px; }
     /* The moon sits in the tile's top-right corner, off the photo; the text keeps clear of it. */
     .gt > .gb.rest { top: 6px; right: auto; inset-inline-end: 6px; bottom: auto; width: 24px; height: 24px; --mdc-icon-size: 15px; }
     .gt.big > .gb.rest { width: 28px; height: 28px; --mdc-icon-size: 18px; }
