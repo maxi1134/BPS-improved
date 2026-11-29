@@ -402,7 +402,7 @@ class SextantWhereCard extends LitElement {
     .ptile .rline { display: flex; gap: 4px; min-width: 0; overflow: hidden; } .ptile .rline .stay { flex: none; } /* as the dog's "Room · 1h"; the room gives way, the time stays */
 
     .act { display: inline-flex; flex: none; align-self: center; margin-left: 3px; --mdc-icon-size: 14px; }
-    .act.still { color: var(--indigo-color, #3f51b5); } .act.moving { color: var(--teal-color, #009688); }
+    .act.still { color: var(--indigo-color, #3f51b5); } .act.moving, .act.shake { color: var(--teal-color, #009688); } .act.fall { color: var(--orange-color, #ff9800); }
     .dog .act { --mdc-icon-size: 17px; vertical-align: -2px; }
     .tile .act, .ptile .act, .chip .act { margin-left: 0; } /* the row's gap already spaces it */
 

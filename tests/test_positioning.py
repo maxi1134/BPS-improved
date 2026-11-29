@@ -3123,6 +3123,25 @@ def test_activity_needs_a_second_minor_and_reads_the_resting_one():
     assert sextant._activity("c", {"seen": [3]}) == "moving"
 
 
+def test_a_holy_iot_collar_says_which_slot_fired():
+    """Leela's collar sends major 10770: minor 1 at rest, 2 for Shake, 3 for Fall. Another major
+    (Holy-IoT's default beacon, 10011/19641, that one collar also sends) means nothing here."""
+    sextant._minor_counts.clear()
+    holy = lambda *slots: {"seen": sorted({m for _, m in slots}), "slots": [list(f) for f in slots], "holy": True}
+    assert sextant._activity("c", holy((10770, 1))) == "still"          # no learning needed
+    assert sextant._activity("c", holy((10770, 1), (10770, 2))) == "shake"
+    assert sextant._activity("c", holy((10770, 2), (10770, 3))) == "fall"   # Fall wins
+    assert sextant._activity("c", holy((10011, 19641), (10770, 1))) == "still"
+    # Not shown to be Holy-IoT, or a major not in the table: learned still / moving.
+    assert sextant._activity("d", {"seen": [2], "slots": [[10770, 2]]}) is None
+    assert sextant._activity("e", holy((44133, 1), (44133, 2))) == "moving"
+    sextant._last_moving.clear()
+    layout = {"tuning": {}}
+    assert not sextant._still_hold("c", "fall", 0.0, layout)
+    assert not sextant._still_hold("c", "still", 30.0, layout)   # a Fall counts as moving: still settling
+    assert sextant._still_hold("c", "still", 60.0, layout)
+
+
 def test_the_shown_activity_outlasts_a_quiet_cycle_but_not_a_quiet_collar():
     sextant._shown_activity.clear()
     sextant._activity_at.clear()
