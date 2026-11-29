@@ -28,7 +28,7 @@
  *   ring_style: arc              # optional: the confidence ring's glow: arc (the filled part glows), comet (a lit
  *                                # tip at the confidence), scaled (surer glows brighter) or plain (no glow, no pulse)
  *   pulse_minutes: 5             # optional: the glow pulses this long after a room change; 0 never pulses
- *                                # (ring_style and pulse_minutes: tiles, rooms, strip, rings, pets; glance and faces have no confidence ring)
+ *                                # (ring_style and pulse_minutes: every layout but faces, whose ring is the floor's; glance frames its square photo)
  *
  * Every entity the card reads is named in its config and read from
  * hass.states only (no websocket calls, no registries), so it works behind
@@ -101,17 +101,26 @@ class SextantWhereCard extends LitElement {
   // A motion collar's activity: one icon after the name, the word in its tooltip.
   _act(r) { return r.activity ? html`<ha-icon class="act ${r.activity.key}" icon=${r.activity.icon} title=${r.activity.label}></ha-icon>` : nothing; }
 
+  // The confidence ring: its colour and fill, and its classes, lit (a confidence to glow) and moved (in this room
+  // for less than pulse_minutes, default 5, 0 is off). Away has no Sextant confidence (GPS placed them, or nothing
+  // did): a full grey ring.
+  _conf(r) {
+    const pulse = this._config.pulse_minutes ?? 5;
+    const moved = r.level && pulse > 0 && r.stay != null && r.stay < pulse * 60;
+    return {
+      style: r.level ? `--c:${r.level.color};--p:${Math.round(r.conf * 100)}` : r.away ? "--c:var(--disabled-text-color, #bdbdbd);--p:100" : "--c:var(--divider-color);--p:0",
+      cls: `ring ${r.level ? "lit" : ""} ${moved ? "moved" : ""}`,
+      title: r.level ? `${r.level.label} ${Math.round(r.conf * 100)}%` : "",
+    };
+  }
+
   _avatar(r, size = "", badge = false, mode = null) {
     const fallback = r.pet ? html`<ha-icon icon=${classIcon(r.via) || "mdi:paw"}></ha-icon>` : r.name[0];
     const badgeIcon = typeof badge === "string" ? badge : r.moving?.icon || (r.away ? SOURCE_ICONS[r.source] || "mdi:home-export-outline" : classIcon(r.via));
     // As on the house's Mushroom person cards: green home, blue in a named zone, orange on the move, red away.
     const bc = !r.away ? "" : r.zone ? "var(--blue-color, #2196f3)" : r.moving ? "var(--orange-color, #ff9800)" : "var(--red-color, #f44336)";
-    // Away has no Sextant confidence (GPS placed them, or nothing did): a full grey ring, the badge keeps its colour.
-    const ring = r.level ? `--c:${r.level.color};--p:${Math.round(r.conf * 100)}` : bc ? "--c:var(--disabled-text-color, #bdbdbd);--p:100" : "--c:var(--divider-color);--p:0";
-    // lit: a confidence to glow; moved: in this room for less than pulse_minutes (default 5, 0 is off).
-    const pulse = this._config.pulse_minutes ?? 5;
-    const moved = r.level && pulse > 0 && r.stay != null && r.stay < pulse * 60;
-    return html`<span class="ring ${size} ${r.level ? "lit" : ""} ${moved ? "moved" : ""}" style=${ring} title=${r.level ? `${r.level.label} ${Math.round(r.conf * 100)}%` : ""}>
+    const k = this._conf(r);
+    return html`<span class="${k.cls} ${size}" style=${k.style} title=${k.title}>
       <span class="av">${r.picture ? html`<img src=${r.picture} alt="">` : fallback}</span>
       ${badge && badgeIcon ? html`<span class="badge" style=${bc ? `background:${bc}` : ""}><ha-icon icon=${badgeIcon}></ha-icon></span>` : nothing}
       ${mode ? html`<span class="badge mode" title=${mode}><ha-icon icon=${modeIcon(mode)}></ha-icon></span>` : nothing}</span>`;
@@ -188,7 +197,7 @@ class SextantWhereCard extends LitElement {
     const withChip = (r) => {
       const w = company.get(r.id) || [];
       const text = `with ${joinNames(w.map((x) => x.name))}`;
-      return w.length ? html`<span class="with" title=${text}>${text}</span>` : nothing;  // the title when it ends in "…"
+      return w.length ? html`<span class="with">${text}</span>` : nothing;
     };
     const where = (r) => r.away ? this._where(r) : r.spot || r.where;
     const dog = (r) => {
@@ -207,12 +216,14 @@ class SextantWhereCard extends LitElement {
   }
 
   // Glance and faces: the photo with only what a glance needs on it, a moon while a collar rests and the
-  // battery when low; the ring (faces) is the floor's colour, grey away. Glance puts the moon in the tile's corner instead.
-  _gface(r, ring = false, rest = true) {
+  // battery when low; the ring (faces) is the floor's colour, grey away. Glance puts the moon in the tile's corner instead,
+  // and frames the square photo with the confidence ring (conf).
+  _gface(r, ring = false, rest = true, conf = false) {
     const fc = r.away ? "var(--disabled-text-color, #bdbdbd)" : floorColor(r.floor, this._config.floor_colors);
     const fallback = r.pet ? html`<ha-icon icon=${classIcon(r.via) || "mdi:paw"}></ha-icon>` : r.name[0];
     const low = r.battery != null && r.battery <= LOW_BATTERY;
-    return html`<span class="gf ${ring ? "ring-f" : ""}" style=${ring && fc ? `--fc:${fc}` : ""}>
+    const k = conf ? this._conf(r) : null;
+    return html`<span class="gf ${ring ? "ring-f" : ""} ${k ? k.cls : ""}" style=${k ? k.style : ring && fc ? `--fc:${fc}` : ""} title=${k ? k.title : ""}>
       <span class="av">${r.picture ? html`<img src=${r.picture} alt="">` : fallback}</span>
       ${rest ? this._rest(r) : nothing}
       ${low ? html`<span class="gb low" title="Battery ${Math.round(r.battery)}%">${Math.round(r.battery)}%</span>` : nothing}</span>`;
@@ -234,7 +245,7 @@ class SextantWhereCard extends LitElement {
       return (r.away ? [fmtDistance(r.distance), r.place && r.moving?.label]  // the room line is the town then, so "Driving" goes here
         : [fmtStay(r.stay, true), !this._config.precise && spotIn(r.spot, r.room), w.length && `with ${joinNames(w.map((x) => x.name))}`]).filter(Boolean).join(" · ");
     };
-    const tile = (r, cls) => html`<button class="gt ${cls} ${r.away ? "away" : ""} ${r.activity?.key === "still" ? "resting" : ""}" @click=${() => this._more(r.id)}>${this._gface(r, false, false)}${this._rest(r)}
+    const tile = (r, cls) => html`<button class="gt ${cls} ${r.away ? "away" : ""} ${r.activity?.key === "still" ? "resting" : ""}" @click=${() => this._more(r.id)}>${this._gface(r, false, false, true)}${this._rest(r)}
       <span class="txt">${cls === "big" ? html`<span class="nm">${r.name}</span>` : nothing}
         <span class="room" title=${this._where(r, false)}>${this._gwhere(r)}</span>
         ${cls === "big" ? (line3(r) ? html`<span class="l3" title=${line3(r)}>${line3(r)}</span>` : nothing)
@@ -356,7 +367,7 @@ class SextantWhereCard extends LitElement {
 
     .ring.xl { --s: 76px; } /* the pets layout: every pet as big as the dog, to read a face */
     @supports (width: 1cqw) { .ptile .ring.xl { --s: min(76px, 36cqw); } } /* a narrow tile (two across a phone) keeps room for the name; without cqw it stays 76px */
-    .with { box-sizing: border-box; align-self: flex-start; margin-top: 3px; padding: 1px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+    .with { box-sizing: border-box; align-self: flex-start; margin-top: 3px; padding: 1px 8px; border-radius: 10px; font-size: 12px; max-width: 100%; overflow-wrap: break-word; /* wraps: every name readable */
       color: color-mix(in srgb, var(--blue-color, #2196f3) 45%, var(--primary-text-color)); background: color-mix(in srgb, var(--blue-color, #2196f3) 15%, transparent); }
     .dog { display: flex; gap: 14px; align-items: center; width: 100%; min-width: 0; }
     .dog + .dog { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--divider-color); }
@@ -399,6 +410,17 @@ class SextantWhereCard extends LitElement {
     .gt.big { grid-column: 1 / -1; min-height: 84px; --s: 64px; } .gt.small { gap: 10px; padding-inline-end: 8px; --s: 44px; }
     /* The photo is a square the tile's full height, flush with its left edge (the tile's corners round it). */
     .gt .gf { width: auto; height: auto; aspect-ratio: 1; max-width: 40%; } .gt .gf .av { border-radius: 0; }
+    /* The confidence ring as a square frame, filling clockwise from the top. The tile clips outside it, so the
+       glow falls inward over the photo: an inset shadow, masked to the filled arc (arc, comet) or not (scaled). */
+    .gt .gf.ring { --s: inherit; --pad: 4px; padding: var(--pad); border-radius: 0; } .gt.small .gf.ring { --pad: 3px; }
+    .gf .gb { z-index: 2; }
+    :host([ring]) .gt .gf.ring.lit::before { inset: var(--pad); z-index: 1; pointer-events: none; border-radius: 0; background: none; filter: none; opacity: 1;
+      box-shadow: inset 0 0 calc(var(--s) * .25) calc(var(--s) * .03) var(--c); }
+    :host([ring="arc"]) .gt .gf.ring.lit::before { -webkit-mask: conic-gradient(#000 calc(var(--p) * 1%), transparent 0); mask: conic-gradient(#000 calc(var(--p) * 1%), transparent 0); }
+    :host([ring="comet"]) .gt .gf.ring.lit::before { -webkit-mask: conic-gradient(transparent, #000 calc(var(--p) * 1%), transparent 0); mask: conic-gradient(transparent, #000 calc(var(--p) * 1%), transparent 0); }
+    :host([ring="comet"]) .gt .gf.ring.lit::after, :host([ring="plain"]) .gt .gf.ring.lit::before { content: none; } /* the tip rides a circle */
+    :host([ring="scaled"]) .gt .gf.ring.lit::before {
+      box-shadow: inset 0 0 calc(var(--s) * var(--p) * .003) calc(var(--s) * var(--p) * .0004) color-mix(in srgb, var(--c) calc(var(--p) * .8%), transparent); }
     .gt { position: relative; } .gt .gb.low { right: 4px; top: 4px; }
     /* The moon sits in the tile's top-right corner, off the photo; the text keeps clear of it. */
     .gt > .gb.rest { top: 6px; right: auto; inset-inline-end: 6px; bottom: auto; width: 24px; height: 24px; --mdc-icon-size: 15px; }
@@ -492,7 +514,7 @@ class SextantWhereCardEditor extends LitElement {
       ...(["strip", "pets", "glance", "faces"].includes(layout) || (c.precise && layout !== "rooms") ? [] : [{ name: "show_floor", selector: { boolean: {} } }]),
       ...(layout === "rooms" || layout === "rings" ? [{ name: "rooms", selector: { select: { multiple: true, mode: "dropdown", options: entityOptions(states, (id) => /^binary_sensor\..+_sextant_occupancy$/.test(id), (id, s) => [s.attributes.room || id, s.attributes.floor].filter(Boolean).join(" · "), c.rooms || []) } } }] : []),
       ...(layout === "rings" ? [{ name: "mode_in_pill", selector: { boolean: {} } }, { name: "hide_time", selector: { boolean: {} } }] : []),
-      ...(["glance", "faces"].includes(layout) ? [] : [
+      ...(layout === "faces" ? [] : [
         { name: "ring_style", selector: { select: { mode: "dropdown", options: [["arc", "Arc: the filled part glows"], ["comet", "Comet: a lit tip at the confidence"], ["scaled", "Scaled: surer glows brighter"], ["plain", "Plain: no glow"]].map(([value, label]) => ({ value, label })) } } },
         { name: "pulse_minutes", selector: { number: { min: 0, max: 120, mode: "box", unit_of_measurement: "min" } } }]),
     ];
