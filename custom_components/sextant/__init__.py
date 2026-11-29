@@ -11,6 +11,7 @@ from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.frontend import async_remove_panel
 from homeassistant.components import panel_custom
+from homeassistant.components import persistent_notification
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.components import websocket_api
@@ -8498,15 +8499,7 @@ def _register_calibration_services(hass) -> None:
     )
 
     async def _reload_code(call: ServiceCall) -> None:
-        # One at a time: a second call would see the entries already unloaded
-        # and purge under the first one's setup.
-        if hass.data.get("sextant_reloading"):
-            raise HomeAssistantError("Sextant is already reloading its code")
-        hass.data["sextant_reloading"] = True
-        try:
-            await _reload_code_once(hass)
-        finally:
-            hass.data.pop("sextant_reloading", None)
+        await reload_code(hass)
 
     async_register_admin_service(hass, DOMAIN, "reload_code", _reload_code, schema=vol.Schema({}))
 
@@ -8555,6 +8548,29 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
             hass.data.pop(key, None)
         hass.data.pop(DOMAIN, None)
         return _forget_code(hass, __name__, DOMAIN) if forget else []
+
+
+RELOAD_NOTICE = "sextant_reload_code"
+
+
+async def reload_code(hass) -> None:
+    """sextant.reload_code. A failure also goes to Home Assistant's notifications: the caller (an
+    automation, a script, a call that did not wait) may never show its error."""
+    # One at a time: a second call would see the entries already unloaded
+    # and purge under the first one's setup.
+    if hass.data.get("sextant_reloading"):
+        raise HomeAssistantError("Sextant is already reloading its code")
+    hass.data["sextant_reloading"] = True
+    try:
+        await _reload_code_once(hass)
+    except Exception as err:
+        persistent_notification.async_create(hass, str(err), title="Sextant's code reload failed",
+                                             notification_id=RELOAD_NOTICE)
+        raise
+    else:
+        persistent_notification.async_dismiss(hass, RELOAD_NOTICE)
+    finally:
+        hass.data.pop("sextant_reloading", None)
 
 
 async def _reload_code_once(hass) -> None:
@@ -8608,7 +8624,8 @@ async def _reload_code_once(hass) -> None:
     if broken := [entry.title for entry in entries if entry.state is ConfigEntryState.SETUP_ERROR]:
         await roll_back()
         raise HomeAssistantError(f"Sextant's new code did not set up {broken}, so the previous code is running "
-                                 "again; see the log")
+                                 "again; see the log. A version that adds a platform (a new file such as "
+                                 "button.py) loads only when Home Assistant restarts")
     if waiting := [entry.title for entry in entries if entry.state is not ConfigEntryState.LOADED]:
         raise HomeAssistantError(f"Sextant is not set up yet for {waiting}; see the log")
 

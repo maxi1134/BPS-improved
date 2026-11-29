@@ -303,4 +303,6 @@ test("glance: a person's own room in their words, and a spot without what its ro
   assert.equal(ownRoom("O’Neil’s Room", "O'Neil", "they"), "Their Room");
   assert.equal(spotIn("Couch", null), "Couch");
   assert.equal(spotIn(null, "Kitchen"), null);
+  // the glance line drops the person's name too, as the rings do
+  assert.equal(spotIn(spotIn("David Bedside Table", "Master Bedroom"), "David"), "Bedside Table");
 });

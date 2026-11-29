@@ -258,7 +258,7 @@ class SextantWhereCard extends LitElement {
     const line3 = (r) => {
       const w = company.get(r.id) || [];
       return (r.away ? [fmtDistance(r.distance), r.place && r.moving?.label]  // the room line is the town then, so "Driving" goes here
-        : [fmtStay(r.stay, true), !this._config.precise && spotIn(r.spot, r.room), w.length && `with ${joinNames(w.map((x) => x.name))}`]).filter(Boolean).join(" · ");
+        : [fmtStay(r.stay, true), !this._config.precise && spotIn(spotIn(r.spot, r.room), r.name), w.length && `with ${joinNames(w.map((x) => x.name))}`]).filter(Boolean).join(" · ");
     };
     const tile = (r, cls, m = modeOf(r)) => html`<button class="gt ${cls} ${r.away ? "away" : ""} ${r.activity?.key === "still" ? "resting" : ""} ${m && ms === "badge" ? "moded" : ""}" @click=${() => this._more(r.id)}>${this._gface(r, false, false, true)}${this._rest(r)}
       ${m && ms === "badge" ? html`<span class="mb" title=${m}><ha-icon icon=${modeIcon(m)}></ha-icon></span>` : nothing}
