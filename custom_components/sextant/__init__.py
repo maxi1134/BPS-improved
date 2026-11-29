@@ -3440,6 +3440,8 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
                 "outside_m": None if outside_m is None else round(outside_m, 2),
                 "outside_raw_m": None if outside_raw_m is None else round(outside_raw_m, 2),
                 "zone_locked": zone_locked,
+                # Shut in its room behind a closed door (_shut_in): the floor holds against a lead.
+                "shut_in": _floor_held_by_door(entity, lowest_floor_name),
                 # A motion collar's "still" / "moving" this cycle (_activity), else None.
                 "activity": activity,
                 # When this room and this spot were entered: kept across a
@@ -3704,6 +3706,19 @@ def _forget_thing_state(ent, keep_sighting=False):
         table.pop(ent, None)
     getattr(update_trilateration_and_zone, "last_floor", {}).pop(ent, None)
     getattr(update_trilateration_and_zone, "last_r_values", {}).pop(ent, None)
+
+
+def release_thing(hass, ent):
+    """Let a thing go from a room or floor it is wrongly held in - a stationary lock, or shut in
+    behind a door whose opening no cycle saw - so the next cycle elects both afresh. Its sighting,
+    history and settings stay. False for a thing Sextant has no sensors for. The Live page's
+    Release, the sextant.release action and each thing's Release button all come here."""
+    ent = str(ent or "").strip()
+    if not ent or f"sensor.{ent}_sextant_room" not in (hass.data.get("sextant_sensors") or {}):
+        return False
+    _forget_thing_state(ent, keep_sighting=True)
+    _LOGGER.info("Released %s: its room and floor are elected afresh", ent)
+    return True
 
 
 async def prune_stale_positions(hass):
@@ -8479,6 +8494,12 @@ def _register_calibration_services(hass) -> None:
 
     async_register_admin_service(hass, DOMAIN, "reload_code", _reload_code, schema=vol.Schema({}))
 
+    async def _release(call: ServiceCall) -> None:
+        if not release_thing(hass, call.data["thing"]):
+            raise HomeAssistantError(f"sextant.release: Sextant does not track a thing called {call.data['thing']!r}")
+
+    async_register_admin_service(hass, DOMAIN, "release", _release, schema=vol.Schema({vol.Required("thing"): cv.string}))
+
 
 def _syntax_error() -> str | None:
     """The first .py file of the package that does not compile, as "file line N: message" (blocking)."""
@@ -8619,7 +8640,7 @@ def _import_code(package: str) -> None:
             importlib.import_module(f"{package}.{name}")
 
 
-_PLATFORMS = ("sensor", "binary_sensor", "switch", "device_tracker")
+_PLATFORMS = ("sensor", "binary_sensor", "switch", "device_tracker", "button")
 
 def _forget_code(hass, package: str, domain: str) -> list:
     """Drop a package's modules so the next setup imports them from disk again.
@@ -8894,7 +8915,7 @@ async def async_unload_entry(hass: HomeAssistant, entry):
     # settings (area, name, disabled) and rewrote the whole registry twice.
 
     try: # Attempt to unload platforms
-        unload_ok = await hass.config_entries.async_unload_platforms(entry, ["sensor", "binary_sensor", "switch", "device_tracker"])
+        unload_ok = await hass.config_entries.async_unload_platforms(entry, list(_PLATFORMS))
     except Exception as e:
         _LOGGER.error(f"Error during offloading of platforms for entry {entry.entry_id}: {e}")
         return False
@@ -8928,7 +8949,7 @@ async def async_unload_entry(hass: HomeAssistant, entry):
     hass.data.pop("sextant_initialized", None)
     hass.data.pop("sextant_sensors", None)
     hass.data.pop("sextant_add_entities", None)
-    for key in ("sextant_room_sensors", "sextant_room_people", "sextant_aggregate_sensors", "sextant_room_switches", "sextant_switch_add", "sextant_room_add", "sextant_room_keys", "sextant_room_unlinked"):
+    for key in ("sextant_room_sensors", "sextant_room_people", "sextant_aggregate_sensors", "sextant_room_switches", "sextant_switch_add", "sextant_buttons", "sextant_button_add", "sextant_room_add", "sextant_room_keys", "sextant_room_unlinked"):
         hass.data.pop(key, None)
 
     return True

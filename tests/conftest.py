@@ -305,6 +305,7 @@ def _install_homeassistant_stubs():
     _module("homeassistant.components.binary_sensor", BinarySensorEntity=type("BinarySensorEntity", (), {}),
             BinarySensorDeviceClass=types.SimpleNamespace(OCCUPANCY="occupancy"))
     _module("homeassistant.components.switch", SwitchEntity=type("SwitchEntity", (), {}))
+    _module("homeassistant.components.button", ButtonEntity=type("ButtonEntity", (), {}))
     _module("homeassistant.helpers.entity", DeviceInfo=dict)
 
     class _RestoreEntity:

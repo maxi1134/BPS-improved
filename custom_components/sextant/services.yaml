@@ -346,3 +346,21 @@ reload_code:
     restarting Home Assistant. Reload open Sextant pages afterwards. The
     /api/sextant HTTP endpoints, the config flow and manifest changes
     (version, requirements) still need a restart.
+
+release:
+  name: Release a thing
+  description: >-
+    Let a thing go from a room or floor it is wrongly held in: a stationary
+    room lock, or shut in behind a door whose opening Sextant never saw. The
+    next update places it afresh. Its last sighting, history and settings
+    stay. Each thing's device also has a Release button that does the same.
+  fields:
+    thing:
+      name: Thing
+      description: >-
+        The thing's name as Sextant knows it, the part before _sextant_room in
+        its sensors (for example willow for sensor.willow_sextant_room).
+      required: true
+      example: willow
+      selector:
+        text:

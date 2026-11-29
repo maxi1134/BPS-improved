@@ -119,12 +119,21 @@ def ensure_sensors_for_entity(hass, entity, sensors_cache, new_sensors):
         new_sensors.append(sensor)
 
 
+def things_with_sensors(hass):
+    """The things that have their per-thing sensors now."""
+    suffix = "_" + SENSOR_KINDS[0][0]
+    return [eid[len("sensor."):-len(suffix)] for eid in (hass.data.get("sextant_sensors") or {})
+            if eid.startswith("sensor.") and eid.endswith(suffix)]
+
+
 def thing_of_unique_id(unique_id):
     """The thing slug behind a per-thing Sextant unique_id, else None."""
     # A room's occupancy sensor is sextant_room_occupancy_<floor>_<room>: read
     # as a sextant_room sensor, the prune took 21 rooms for untracked things.
     if not unique_id or unique_id.startswith(("sextant_room_occupancy_", "sextant_room_people_")):
         return None
+    if unique_id.startswith("sextant_release_"):    # its Release button (button.py)
+        return unique_id[len("sextant_release_"):] or None
     for suffix, _label in (*SENSOR_KINDS, BATTERY_KIND):
         if unique_id.startswith(suffix + "_"):
             return unique_id[len(suffix) + 1:]
@@ -188,6 +197,12 @@ def remove_sensors_for_things(hass, things, reason="untracked"):
                 removed += 1
             if getattr(states, "get", None) is not None and states.get(entity_id) is not None:
                 states.async_remove(entity_id)
+        # Its Release button (button.py) goes with it.
+        (hass.data.get("sextant_buttons") or {}).pop(thing, None)
+        button_id = f"button.{thing}_sextant_release"
+        if ent_reg.async_get(button_id) is not None:
+            ent_reg.async_remove(button_id)
+            removed += 1
         _remove_sextant_device(hass, thing)
     _LOGGER.info("Removed the Sextant sensors of %d %s thing(s): %s", len(things), reason, ", ".join(things))
     return removed
@@ -548,6 +563,8 @@ def ensure_sensors_for_things(hass, things):
     new_sensors = []
     for entity in things:
         ensure_sensors_for_entity(hass, entity, sensors_cache, new_sensors)
+    from .button import ensure_release_buttons  # noqa: PLC0415
+    ensure_release_buttons(hass, things)
     if new_sensors:
         _LOGGER.info("Creating Sextant sensors for %d thing(s) added since setup", len(new_sensors) // len(SENSOR_KINDS) or 1)
         add_entities(new_sensors, update_before_add=True)
@@ -711,6 +728,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     for entity in entities:
         for suffix, _label in (*SENSOR_KINDS, BATTERY_KIND):
             expected_entity_ids.add(f"sensor.{entity}_{suffix}")
+        expected_entity_ids.add(f"button.{entity}_sextant_release")
 
     # Remove stale Sextant registry entries that are no longer expected.
     # A person's sensors are not a thing's and are pruned by

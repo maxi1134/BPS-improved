@@ -1878,6 +1878,19 @@ async def ws_thing_forget(hass, connection, msg):
     connection.send_result(msg["id"], {"entity": ent, "tracked": tracked, "history_removed": removed_points, "settings_dropped": dropped})
 
 
+@websocket_api.websocket_command({
+    vol.Required("type"): "sextant/thing/release",
+    vol.Required("entity"): str,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_thing_release(hass, connection, msg):
+    """The Live page's Release: see release_thing."""
+    if not _core().release_thing(hass, msg["entity"]):
+        return _error(connection, msg, f"Sextant does not track {msg['entity']!r}")
+    connection.send_result(msg["id"], {"entity": str(msg["entity"]).strip()})
+
+
 MAX_PERSON_TRACKERS = 20
 
 
@@ -2355,7 +2368,7 @@ async def ws_robot_remove(hass, connection, msg):
 
 COMMANDS = (
     ws_advice,
-    ws_snapshots_list, ws_snapshots_restore, ws_thing_forget, ws_person_trackers_set, ws_person_wifi_set,
+    ws_snapshots_list, ws_snapshots_restore, ws_thing_forget, ws_thing_release, ws_person_trackers_set, ws_person_wifi_set,
     ws_wifi_heat, ws_wifi_heat_clear, ws_property, ws_site_set,
     ws_robot_list, ws_robot_align, ws_robot_dock, ws_robot_remove, ws_election_log_clear, ws_election_log_usage, ws_receiver_report, ws_interval_set,
     ws_radar_devices, ws_radar_targets,
