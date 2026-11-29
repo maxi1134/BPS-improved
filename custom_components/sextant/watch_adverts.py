@@ -15,7 +15,8 @@ on 0x07, recent use 0x0B, call 0x0E, idle 0x03, driving 0x0D, per furiousMAC's
 continuity notes); on watches it does not.
 The flags byte's 0x80 bit is set while the watch is on a wrist and unlocked,
 and clear when it is locked: off a wrist, on a table or its charger (tested on
-two watches 2026-11-25). ``worn_now`` reads it for persons.pick.
+two watches 2026-11-25). ``worn_now`` reads it for persons.pick, and ``in_use_now`` an
+iPhone's in-use bit (status 0x4).
 shortcut: the log (setup) has no switch, watches are found by entity name and old
 files are pruned only when a line is written; remove the log once the bit has
 held for a few days, keeping the parsers and worn_now."""
@@ -60,10 +61,20 @@ def worn(data: bytes):
     return None if ni is None else bool(ni[2] & WORN)
 
 
-def worn_now(hass, ent: str, max_age: float):
-    """Whether the watch ``device_tracker.<ent>`` is worn and unlocked, from the latest
-    advert at the address Private BLE Device says it uses now; None when unknown
-    (no such tracker, no advert in max_age seconds, no Nearby Info)."""
+IN_USE = 0x4   # status nibble (the first byte's 0x40): 7 while an iPhone is in use, 3 locked
+
+
+def in_use(data: bytes):
+    """True when an iPhone's advert says it is in use (unlocked, screen on), False when not,
+    None without Nearby Info. Proven by locking and unlocking David's phone 2026-11-29: the
+    unlock shows at once, the lock up to a minute late (it comes with an address change)."""
+    ni = nearby_info(data)
+    return None if ni is None else bool(ni[0] & IN_USE)
+
+
+def _latest(hass, ent: str, max_age: float):
+    """Apple manufacturer data from the latest advert at the address Private BLE Device says
+    ``device_tracker.<ent>`` uses now, or None (no such tracker, nothing in max_age seconds)."""
     st = hass.states.get(f"device_tracker.{ent}")
     addr = st.attributes.get("current_address") if st else None
     if not addr:
@@ -77,7 +88,19 @@ def worn_now(hass, ent: str, max_age: float):
     if info is None or not isinstance(getattr(info, "time", None), (int, float)) or time.monotonic() - info.time > max_age:
         return None
     data = (info.manufacturer_data or {}).get(APPLE)
-    return None if data is None else worn(bytes(data))
+    return None if data is None else bytes(data)
+
+
+def worn_now(hass, ent: str, max_age: float):
+    """Whether the watch ``device_tracker.<ent>`` is worn and unlocked; None when unknown."""
+    data = _latest(hass, ent, max_age)
+    return None if data is None else worn(data)
+
+
+def in_use_now(hass, ent: str, max_age: float):
+    """Whether the iPhone ``device_tracker.<ent>`` is in use; None when unknown."""
+    data = _latest(hass, ent, max_age)
+    return None if data is None else in_use(data)
 
 
 def since(track: dict, worn_by_ent: dict, now: float, before=None) -> dict:

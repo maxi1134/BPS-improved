@@ -129,7 +129,8 @@ class SextantWhereCard extends LitElement {
     const fallback = r.pet ? html`<ha-icon icon=${classIcon(r.via) || "mdi:paw"}></ha-icon>` : r.name[0];
     const badgeIcon = typeof badge === "string" ? badge : r.moving?.icon || (r.away ? SOURCE_ICONS[r.source] || "mdi:home-export-outline" : classIcon(r.via));
     // As on the house's Mushroom person cards: green home, blue in a named zone, orange on the move, red away.
-    const bc = !r.away ? "" : r.zone ? "var(--blue-color, #2196f3)" : r.moving ? "var(--orange-color, #ff9800)" : "var(--red-color, #f44336)";
+    // Home on a phone that says it is locked: blue, green only while it is in use.
+    const bc = !r.away ? (r.in_use === false && !r.moving ? "var(--blue-color, #2196f3)" : "") : r.zone ? "var(--blue-color, #2196f3)" : r.moving ? "var(--orange-color, #ff9800)" : "var(--red-color, #f44336)";
     const k = this._conf(r);
     return html`<span class="ring ${k.cls} ${size}" style=${k.style} title=${k.title}>
       <span class="av">${r.picture ? html`<img src=${r.picture} alt="">` : fallback}</span>
@@ -148,8 +149,16 @@ class SextantWhereCard extends LitElement {
   // The spot without the room's or the person's name: "David Bedside Table" is "Bedside Table".
   _sub(r) {
     if (r.away || this._config.precise) return "";
+    return this._spot(r) || (this._config.show_floor ? r.floor : null) || "";
+  }
+  // The spot in the room's and the row's own words ("Socks Basket" is "Basket" for Socks, not for David); null when it only repeats the room.
+  _spot(r) {
     const spot = r.spot && spotInRoom(r.spot, r.where, r.name);
-    return (spot && spot !== r.where ? spot : null) || (this._config.show_floor ? r.floor : null) || "";
+    return spot && spot !== r.where ? spot : null;
+  }
+  // One line for a row: its spot, else its room, each in its own words; away, where it is.
+  _place(r) {
+    return r.away ? r.where : this._config.precise ? preciseWhere(r) : this._spot(r) || ownRoom(r.where, r.name, r.pronouns);
   }
 
   _tiles(rows) {
@@ -174,13 +183,13 @@ class SextantWhereCard extends LitElement {
       <span class="stack">${this._roomFaces(g.rows)}</span>
       <span class="rbody"><span class="rtitle">${g.room}<span class="fl">${this._config.show_floor ? g.floor || "" : ""}</span>
         ${g.mode ? html`<span class="fact"><ha-icon icon=${modeIcon(g.mode)}></ha-icon>${g.mode}</span>` : nothing}</span>
-      <span class="who">${g.rows.map((r) => html`<button class="link" @click=${() => this._more(r.id)}><b>${r.name}</b>${this._act(r)}${r.spot ? ` at ${r.spot}` : ""} ${fmtStay(r.stay, true)}</button>`)}</span></span></div>`)}</div>`;
+      <span class="who">${g.rows.map((r) => html`<button class="link" @click=${() => this._more(r.id)}><b>${r.name}</b>${this._act(r)}${this._spot(r) ? ` at ${this._spot(r)}` : ""} ${fmtStay(r.stay, true)}</button>`)}</span></span></div>`)}</div>`;
   }
 
   _strip(rows) {
     return html`<div class="strip">${stripChips(rows).map((c) => c.kind === "one"
-      ? html`<button class="chip" @click=${() => this._more(c.row.id)}>${this._avatar(c.row, "xs")}${c.row.name}${this._act(c.row)} · ${this._where(c.row, false)}<span class="stay">${fmtStay(c.row.stay, true)}</span></button>`
-      : html`<span class="chip" title=${c.rows.map((r) => `${r.name}: ${r.spot || r.where}`).join("\n")}><span class="stack">${c.rows.map((r) => this._avatar(r, "xs"))}</span>${c.rows.length} ${c.cls}s · ${c.floor || "?"}</span>`)}</div>`;
+      ? html`<button class="chip" @click=${() => this._more(c.row.id)}>${this._avatar(c.row, "xs")}${c.row.name}${this._act(c.row)} · ${c.row.away ? this._where(c.row, false) : this._where(c.row)}<span class="stay">${fmtStay(c.row.stay, true)}</span></button>`
+      : html`<span class="chip" title=${c.rows.map((r) => `${r.name}: ${this._place(r)}`).join("\n")}><span class="stack">${c.rows.map((r) => this._avatar(r, "xs"))}</span>${c.rows.length} ${c.cls}s · ${c.floor || "?"}</span>`)}</div>`;
   }
 
   // A person's face with the time there; the room's mode is a badge under the device badge, or in the pill.
@@ -199,7 +208,7 @@ class SextantWhereCard extends LitElement {
       <button class="cell" @click=${() => this._more(r.id)}>${this._ring(r, roomMode(r, roomStates))}
         <span class="n">${r.name}</span><span class="room" title=${this._where(r, false)}>${r.away && r.place ? dropState(r.place) : this._where(r)}</span>
         ${this._sub(r) ? html`<span class="sub">${this._sub(r)}</span>` : nothing}</button>`)}</div>
-      ${pets.length ? html`<div class="pets">${pets.map((r) => html`<button class="pet" @click=${() => this._more(r.id)}>${this._avatar(r, "xs")}${r.name}${this._act(r)} <span class="sub">${this._config.precise ? preciseWhere(r) : r.spot || r.where}</span></button>`)}</div>` : nothing}</div>`;
+      ${pets.length ? html`<div class="pets">${pets.map((r) => html`<button class="pet" @click=${() => this._more(r.id)}>${this._avatar(r, "xs")}${r.name}${this._act(r)} <span class="sub">${this._place(r)}</span></button>`)}</div>` : nothing}</div>`;
   }
 
   // Pets: each dog a card (inside, outside or away; where; trackers), the rest as tiles. A person in the same
@@ -211,7 +220,7 @@ class SextantWhereCard extends LitElement {
       const w = company.get(r.id) || [];
       return w.length ? html`<span class="with" title=${`with ${joinNames(w.map((x) => x.name))}`}>${w.map((x) => html`<span>${x.name}</span>`)}</span>` : nothing;
     };
-    const where = (r) => r.away ? this._where(r) : r.spot || r.where;
+    const where = (r) => r.away ? this._where(r) : this._place(r);
     const dog = (r) => {
       const state = r.where === "Unavailable" ? null : r.away ? "away" : r.outside ? "outside" : "inside";
       // The badge says how she was placed (Bluetooth, Wi-Fi, GPS); away it is the usual away badge.

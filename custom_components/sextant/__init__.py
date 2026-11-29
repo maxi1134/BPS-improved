@@ -505,6 +505,13 @@ FLOOR_LASTING_LEAD_MIN_S = 120.0
 # Was 900: David's watch, up from the basement to the kitchen, read Basement for nine
 # minutes. A 24 h replay at 300 s cost Meg and Willow two more floor changes each.
 FLOOR_HELD_LEAD_S = 300.0
+# A thing shut in a room is let out when another floor starts out-scoring its own within
+# DOOR_OUT_START_S of the door shutting and keeps it up, every cycle, for DOOR_OUT_LEAD_S:
+# it was on its way out when the door closed behind it (David's phone, 2026-11-29 05:23:
+# the floor below led every cycle from 10 s after the close). Over 24 h of closes, the
+# longest such run for a thing that stayed inside was 23 s (Michelle's phone, Willow).
+DOOR_OUT_START_S = 60.0
+DOOR_OUT_LEAD_S = 40.0
 # shortcut: fixed, not a tuning value; make it one if a house needs another ratio.
 FLOOR_NEAR_RATIO = 0.5
 FLOOR_DARK_GRACE_S = 45.0    # how long a dark incumbent holds everything frozen (was 3 cycles at 15 s)
@@ -582,7 +589,9 @@ _kf_position_state = {}
 # sub-zone's dwell state (see _elect_subzone). Reset on floor change and
 # on prune, like the Kalman state.
 _zone_state = {}
-_shut_in = {}   # entity -> (floor, room) it was in when that room's door shut
+_shut_in = {}   # entity -> (floor, room, door's last_changed or None) it was in when that room's door shut
+_let_out = {}   # entity -> the _shut_in entry _door_let_out ended: that shutting does not shut it in again
+_behind_since = {}   # entity -> (floor, since): another floor's raw score has led this one every cycle since
 _habits = habits_mod.new_store()   # where each thing usually is, by day type and hour (habits.py)
 _habits_last = {}                   # entity -> when it was last counted into _habits
 _habits_step = {}                   # entity -> (when, since, room key): the step just counted into its room
@@ -3196,6 +3205,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
     if incumbent is not None and incumbent not in solved \
             and incumbent in _floor_probability.get(entity, {}):
         dark_since = _floor_dark_cycles.setdefault(entity, time.time())
+        _behind_since.pop(entity, None)  # a blind cycle breaks the "led every cycle" run _door_let_out needs
         if time.time() - dark_since < FLOOR_DARK_GRACE_S:
             return
         incumbent = None  # dark beyond grace: incumbency lapses
@@ -3269,6 +3279,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
     # Shut in a room on this floor (_elect_zone forgets it when the door opens): no stairs
     # behind a shut door, so only a strong lead held for door_leave_secs moves it.
     # Only while still in that room: one let out into the hall may take the stairs.
+    _door_let_out(entity, incumbent, scores, now)
     shut_in = _floor_held_by_door(entity, incumbent)
     if shut_in:
         margin = max(margin, _tuning(layout, "door_floor_margin"))
@@ -3700,7 +3711,7 @@ def _forget_thing_state(ent, keep_sighting=False):
     stale-position prune can still say "away since". For a thing forgotten on
     purpose (ws_thing_forget) that memory is the point, and its radar pin,
     robot and error bookkeeping go too."""
-    tables = [_kf_position_state, _zone_state, _shut_in, _outside_state, _subzone_state, _anchor_state, _floor_probability,
+    tables = [_kf_position_state, _zone_state, _shut_in, _let_out, _behind_since, _outside_state, _subzone_state, _anchor_state, _floor_probability,
               _floor_probability_at, _floor_challenge, _floor_dark_cycles, _floor_since, _arrivals]
     if not keep_sighting:
         tables += [_last_seen, _presence_published, _radar_still, _radar_last_pin, _robot_state, _thing_error_counts]
@@ -5910,9 +5921,11 @@ def _update_person_sensors(hass):
                 "area": room_area(layout, row.get("floor"), row.get("zone")),
                 "on_charger": charging,
                 "worn": watch_adverts.worn_now(hass, ent, stale) if classes.get(ent) == "watch" else None,
+                "in_use": watch_adverts.in_use_now(hass, ent, stale) if classes.get(ent) == "phone" else None,
             })
         # Their watches' lock state this cycle; not the held place's snapshot in considered.
         watches_now = {c["ent"]: c["worn"] for c in candidates if c.get("worn") is not None}
+        phones_now = {c["ent"]: c["in_use"] for c in candidates if c.get("in_use") is not None}   # iPhones: in use or locked
         slug = person.split(".", 1)[1]
         sources, ignored = persons_mod.usable_gps(hass.states.get, layout, person, now, gps_stale, _gps_fixes)
         last_heard = max(heard.values()) if heard else None
@@ -6040,6 +6053,7 @@ def _update_person_sensors(hass):
             if suffix == "sextant_person_location":
                 prev = hass.states.get(sensor_id)
                 attrs["watches"] = watches_now
+                attrs["phones"] = phones_now
                 attrs["watches_since"] = watch_adverts.since(_watch_worn, watches_now, now, prev.attributes if prev else None)
                 # Away last cycle (a visit with no arrival): nothing from before carries over.
                 visit = _person_visits.get(person)
@@ -6083,7 +6097,7 @@ def _update_person_sensors(hass):
                     gps_age=None if persons_mod.valid_time((gps or {}).get("reported")) is None else round(now - gps["reported"]),
                     ssid=[s for s, _ in ssids] or None,
                     things=[{"e": e, "cls": classes.get(e), "pres": pr, "zone": (cand.get(e) or {}).get("zone"),
-                             "worn": (cand.get(e) or {}).get("worn"),
+                             "worn": (cand.get(e) or {}).get("worn"), "use": (cand.get(e) or {}).get("in_use"),
                              "age": None if not cand.get(e) or cand[e].get("updated") is None else round(now - cand[e]["updated"])}
                             for e, pr in presence_by_ent.items()],
                     trk=trackers_in)
@@ -6746,7 +6760,24 @@ def _update_floor_probabilities(entity, scores, valid_floors=None, now=None):
 
 def _floor_held_by_door(entity, floor):
     """Whether the thing is still in the room it was shut in on this floor (see _shut_in)."""
-    return floor is not None and _shut_in.get(entity) == (floor, (_zone_state.get(entity) or {}).get("zone"))
+    return floor is not None and tuple(_shut_in.get(entity) or ())[:2] == (floor, (_zone_state.get(entity) or {}).get("zone"))
+
+
+def _door_let_out(entity, floor, scores, now):
+    """Let a thing out of the room it was shut in when another floor's raw score began leading
+    its own after the door shut, within DOOR_OUT_START_S, and has led every cycle since for
+    DOOR_OUT_LEAD_S: it left as the door closed. A lead that began before the shutting is the
+    floor below reading a cat on the bed, as it did with the door open: that keeps it in."""
+    mine = (scores or {}).get(floor)
+    if mine is None or not any(v > mine for f, v in scores.items() if f != floor):
+        _behind_since.pop(entity, None)
+    elif (_behind_since.get(entity) or (None,))[0] != floor:
+        _behind_since[entity] = (floor, now)
+    shut, behind = _shut_in.get(entity), _behind_since.get(entity)
+    if (shut and len(shut) > 2 and isinstance(shut[2], (int, float)) and shut[0] == floor and behind
+            and behind[0] == floor and shut[2] <= behind[1] <= shut[2] + DOOR_OUT_START_S
+            and now - behind[1] >= DOOR_OUT_LEAD_S):
+        _let_out[entity] = _shut_in.pop(entity)
 
 
 def _elect_floor(probs, incumbent, solved, challenge, now=None,
@@ -6946,10 +6977,11 @@ def _companion_rooms(hass, layout, entity, floor_name, now):
 
 
 def _doors_shut(hass, zone_polys):
-    """{zone: seen shut} for the zones whose door reads closed now, grace or not: who is inside is
-    decided when it shuts. Seen shut is False for a door found closed at start or back from
-    unavailable (see _closed_rooms, which runs first): nobody saw who was inside then."""
-    return {zid: bool((_door_seen.get(door) or (None, None, False))[2])
+    """{zone: when seen shut} for the zones whose door reads closed now, grace or not: who is
+    inside is decided when it shuts. The door's last_changed when its shutting was seen; False
+    for a door found closed at start or back from unavailable (see _closed_rooms, which runs
+    first): nobody saw who was inside then."""
+    return {zid: st.last_changed.timestamp() if (_door_seen.get(door) or (None, None, False))[2] else False
             for zid, door in (getattr(zone_polys, "doors", None) or {}).items()
             if (st := hass.states.get(door)) is not None and rooms_mod.door_closed(st.state)}
 
@@ -7054,7 +7086,11 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
         _shut_in.pop(entity, None)
         home = None
     if incumbent is not None and incumbent in doors_shut and not st.get("entering"):
-        _shut_in[entity] = home = (floor_name, incumbent)
+        # The door's last_changed: an opening and shutting between two cycles is a new shutting.
+        at = doors_shut.get(incumbent) if isinstance(doors_shut, dict) else None
+        at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+        if _let_out.get(entity) != (floor_name, incumbent, at):
+            _shut_in[entity] = home = (floor_name, incumbent, at)
     home = home[1] if home is not None and home[0] == floor_name else None
     closed = set(closed) - {home}
     if not probs:

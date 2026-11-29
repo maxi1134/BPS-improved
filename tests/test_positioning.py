@@ -3037,7 +3037,7 @@ def test_doors_shut_says_whether_the_shutting_was_seen():
     sextant._closed_rooms(hass, polys, {}, 1101.0)
     states["binary_sensor.a"] = NS(state="off", last_changed=datetime.fromtimestamp(1200.0, timezone.utc))
     sextant._closed_rooms(hass, polys, {}, 1201.0)
-    assert sextant._doors_shut(hass, polys) == {"Hall": True}
+    assert sextant._doors_shut(hass, polys) == {"Hall": 1200.0}   # seen: when it shut
     sextant._door_seen.clear()
 
 
@@ -3075,6 +3075,51 @@ def test_a_thing_shut_in_keeps_its_floor_against_a_small_lead():
     for t in (0.0, 3600.0):
         floor, ch = sextant._elect_floor(probs, "Second", solved, ch, now=t, switch_secs=30.0, margin=0.25, scores=scores)
     assert floor == "Ground"
+
+
+def test_a_thing_on_its_way_out_as_the_door_shut_is_let_out():
+    """David's phone, 2026-11-29 05:23: the door shut behind him and the floor below led every
+    cycle from 10 s after. Things that stayed inside saw the other floor lead 23 s at most."""
+    def cycles(shut_at, behind_from, until, step=6.0, behind_until=None):
+        sextant._shut_in.clear(), sextant._let_out.clear(), sextant._behind_since.clear()
+        sextant._shut_in["p"] = ("Second", "Master", shut_at)
+        sextant._zone_state["p"] = {"zone": "Master"}
+        t = shut_at - 12.0
+        while t <= until:
+            behind = behind_from <= t <= (behind_until if behind_until is not None else until)
+            sextant._door_let_out("p", "Second", {"Second": 0.4, "Ground": 0.6 if behind else 0.2}, t)
+            t += step
+        return sextant._floor_held_by_door("p", "Second")
+    assert cycles(1000.0, 1010.0, 1046.0)                   # 36 s behind: still in
+    assert not cycles(1000.0, 1010.0, 1058.0)               # 42 s: let out
+    assert sextant._let_out["p"] == ("Second", "Master", 1000.0)
+    assert cycles(1000.0, 976.0, 2000.0)                    # behind before the shutting: a cat on the bed
+    assert cycles(1000.0, 1080.0, 2000.0)                   # began after DOOR_OUT_START_S: no
+    assert cycles(1000.0, 1010.0, 1100.0, behind_until=1034.0)   # a 24 s run, then its floor led again
+    assert cycles(1000.0, 1010.0, 1100.0) is False
+    for table in (sextant._shut_in, sextant._let_out, sextant._behind_since, sextant._zone_state):
+        table.clear()
+
+
+def test_the_same_shutting_does_not_shut_it_in_again_but_a_new_one_does(monkeypatch):
+    """Let out, it is not shut in again on the next cycle; a door opened and shut between two
+    cycles (Willow, 4 s) is a new shutting, judged afresh."""
+    layout = {"tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0}}
+    monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: {"Hall": 1.0})
+    for table in (sextant._shut_in, sextant._let_out, sextant._zone_state):
+        table.clear()
+    elect = lambda t, at: sextant._elect_zone("p", "F", None, Point(250, 50), None, _three_rooms(), 100.0, layout,  # noqa: E731
+                                              now=t, closed=set(), doors_shut={"Hall": at})
+    elect(0.0, False)
+    elect(10.0, 5.0)
+    assert sextant._shut_in["p"] == ("F", "Hall", 5.0)
+    sextant._let_out["p"] = sextant._shut_in.pop("p")
+    elect(20.0, 5.0)
+    assert "p" not in sextant._shut_in
+    elect(30.0, 25.0)
+    assert sextant._shut_in["p"] == ("F", "Hall", 25.0)
+    for table in (sextant._shut_in, sextant._let_out, sextant._zone_state):
+        table.clear()
 
 
 def test_the_floor_is_held_only_while_still_in_the_shut_room():

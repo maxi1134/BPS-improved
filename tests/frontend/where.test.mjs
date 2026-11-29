@@ -167,6 +167,22 @@ test("precise: spot, else room, else floor, else Home; away and unavailable keep
   assert.equal(preciseWhere({ where: "Unavailable", room: null, spot: null, floor: null }), "Unavailable");
 });
 
+test("precise: a spot named for the row's own one drops the name, for anyone else it stays; an own room in their words", () => {
+  const socks = { name: "Socks", where: "Catwalk", room: "Catwalk", spot: "Socks Basket", floor: "Second Floor" };
+  assert.equal(preciseWhere(socks), "Basket");
+  assert.equal(preciseWhere({ ...socks, name: "Meg" }), "Socks Basket");
+  assert.equal(preciseWhere({ name: "Eilee", pronouns: "she", where: "Eilee's Room", room: "Eilee's Room", spot: null }), "Her Room");
+});
+
+test("the phone speaking for someone: in use or locked from its owner's phones; null for anything else", () => {
+  const at = (attrs) => whereRows({ "sensor.d_sextant_person_location": { state: "Kitchen", attributes: { kind: "room", room: "Kitchen", via: "davids_iphone", ...attrs } } },
+    ["sensor.d_sextant_person_location"], NOW)[0].in_use;
+  assert.equal(at({ via_class: "phone", phones: { davids_iphone: true } }), true);
+  assert.equal(at({ via_class: "phone", phones: { davids_iphone: false } }), false);
+  assert.equal(at({ via_class: "phone", phones: {} }), null);
+  assert.equal(at({ via_class: "watch", phones: { davids_iphone: true } }), null);
+});
+
 test("away: the town on its own for the tile headline, and time away from the sensor's last change", () => {
   const st = {
     "sensor.mi_sextant_person_location": { ...loc("away", { kind: "zone", zone: "not_home", presence: "away" }), last_changed: new Date((NOW - 3600) * 1000).toISOString() },

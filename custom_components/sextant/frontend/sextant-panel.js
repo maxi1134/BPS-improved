@@ -1521,7 +1521,7 @@ class SextantLive extends LitElement {
             <li class="${p.ent === this._selected ? "selected" : ""} ${st.ghost ? "ghost" : ""} ${st.away ? "away" : ""}" title=${st.ghost ? lastSeen : ""} @click=${() => { this._select(p.ent === this._selected ? null : p.ent); if (p.floor && p.floor !== this.floor) this.dispatchEvent(new CustomEvent("floor-changed", { detail: p.floor })); }}>
               ${(() => {
                 // A locked watch places nobody, even while a held place still names it as via.
-                const locked = this._watchLocked(p.ent);
+                const locked = this._watchLocked(p.ent), use = this._phoneInUse(p.ent);
                 const who = locked ? null : this._speaksFor(p.ent);
                 // Four states, one badge: away (long gone), waiting (heard,
                 // but not lately), a watch that says it is locked (off a wrist,
@@ -1530,14 +1530,17 @@ class SextantLive extends LitElement {
                 const badge = st.away ? html`<ha-icon class="viabadge ghostbadge" icon="mdi:ghost-outline"></ha-icon>`
                   : st.ghost ? html`<ha-icon class="viabadge waitbadge" icon="mdi:timer-sand"></ha-icon>`
                   : locked ? html`<ha-icon class="viabadge lockbadge" icon="mdi:lock"></ha-icon>`
-                  : who ? html`<ha-icon class="viabadge" icon="mdi:map-marker"></ha-icon>` : nothing;
+                  : who ? html`<ha-icon class="viabadge ${use ? "usebadge" : ""}" icon="mdi:map-marker"></ha-icon>`
+                  // A phone that says it is locked still places its owner; it shows the lock only when it is not the one speaking.
+                  : use === false && !this._isVia(p.ent) ? html`<ha-icon class="viabadge lockbadge" icon="mdi:lock"></ha-icon>` : nothing;
                 // A low battery gets its own corner: it is a separate question
                 // from the status above, and both can be true at once - a tag
                 // going quiet BECAUSE its battery is dying is the whole point.
                 const battery = this._batteryBadge(p.ent);
                 if (badge === nothing && battery === nothing) return this._avatar(p.ent);
                 const why = badge === nothing ? "" : st.away ? lastSeen : st.ghost ? `Last heard ${fmtAge(st.age)} ago`
-                  : locked ? "Locked: not on a wrist, so it places nobody" : `Where ${who} is read from right now`;
+                  : locked ? "Locked: not on a wrist, so it places nobody"
+                  : who ? `Where ${who} is read from right now${use ? ": in use" : use === false ? ": locked" : ""}` : "Locked: not in use, and not the phone its owner is read from";
                 return html`<span class="avslot" title=${why}>${this._avatar(p.ent)}${badge}${battery}</span>`;
               })()}
               <span class="name">${this._label(p.ent)}</span>
@@ -1574,11 +1577,25 @@ class SextantLive extends LitElement {
     return !!slug && this.hass?.states?.[`sensor.${slug}_sextant_person_location`]?.attributes?.watches?.[ent] === false;
   }
 
+  /** Whether this thing is the one its owner's location reads from (via), whoever else they own. */
+  _isVia(ent) {
+    const slug = (this.data?.layout?.thing_owners || {})[ent]?.split(".")[1];
+    return !!slug && this.hass?.states?.[`sensor.${slug}_sextant_person_location`]?.attributes?.via === ent;
+  }
+
+  /** This iPhone's own advert this cycle: true in use, false locked, null unknown (its owner's `phones`). */
+  _phoneInUse(ent) {
+    const slug = (this.data?.layout?.thing_owners || {})[ent]?.split(".")[1];
+    const v = slug ? this.hass?.states?.[`sensor.${slug}_sextant_person_location`]?.attributes?.phones?.[ent] : null;
+    return typeof v === "boolean" ? v : null;
+  }
+
   /** "Worn since 8:27 AM" / "Locked since 8:27 AM" from the owner's `watches` and `watches_since`; nothing when unknown. */
   _renderWorn(ent) {
     const slug = (this.data?.layout?.thing_owners || {})[ent]?.split(".")[1];
     const attrs = slug && this.hass?.states?.[`sensor.${slug}_sextant_person_location`]?.attributes;
-    const worn = attrs?.watches?.[ent];
+    const worn = attrs?.watches?.[ent], use = attrs?.phones?.[ent];
+    if (typeof use === "boolean") return html`<dt>Phone</dt><dd title="By the iPhone's own advert">${use ? "In use" : "Locked"}</dd>`;
     if (typeof worn !== "boolean") return nothing;
     const [since, partial] = attrs?.watches_since?.[ent] || [];
     const d = typeof since === "number" ? new Date(since * 1000) : null;
@@ -2217,6 +2234,7 @@ class SextantLive extends LitElement {
     .list .avslot .viabadge.waitbadge { background: var(--warning-color, #e6a100); color: #23272e; }
     .list .avslot .viabadge.ghostbadge { background: var(--secondary-background-color, #666); color: var(--secondary-text-color); }
     .list .avslot .batterybadge { position: absolute; right: -3px; bottom: -3px; --mdc-icon-size: 12px; width: 16px; height: 16px; display: flex; align-items: center; justify-content: center; border-radius: 50%; background: var(--warning-color, #e6a100); color: #23272e; box-shadow: 0 0 0 2px var(--card-background-color, #fff); }
+    .list .avslot .viabadge.usebadge { background: var(--green-color, #4caf50); }
     .list .avslot .viabadge.lockbadge { background: var(--primary-text-color, #e1e1e1); color: var(--card-background-color, #1c1c1c); }
     .list .avslot .batterybadge.crit { background: var(--error-color, #db4437); color: #fff; }
     .list .avslot .batterybadge.pet.ok { background: var(--success-color, #43a047); color: #fff; }

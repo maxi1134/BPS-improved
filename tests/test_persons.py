@@ -434,3 +434,16 @@ def test_a_watch_that_says_it_is_worn_speaks_for_its_owner_and_a_locked_one_drop
     assert persons.pick([still, dict(watch, worn=False)], NOW, 60.0)["ent"] == "phone"
     assert persons.pick([dict(watch, worn=False)], NOW, 60.0) is None
     assert persons.considered([dict(watch, worn=False)], NOW)[0]["worn"] is False
+
+
+def test_a_phone_in_use_speaks_for_its_owner_after_a_worn_watch():
+    """An iPhone in use (watch_adverts.in_use_now) is in its owner's hand: it beats a watch whose
+    lock state is unknown and its own charger, but not a watch that says it is worn."""
+    watch = dict(thing("watch", "watch", still_for=30, zone="Kitchen", floor="Ground Floor"), conf=0.9)
+    phone = dict(thing("phone", "phone", still_for=1900, zone="Master Bedroom", floor="Second Floor"), conf=0.5)
+    assert persons.pick([phone, watch], NOW, 60.0)["ent"] == "watch"
+    assert persons.pick([dict(phone, in_use=True), watch], NOW, 60.0)["ent"] == "phone"
+    assert persons.pick([dict(phone, in_use=True, on_charger=True), watch], NOW, 60.0)["ent"] == "phone"
+    assert persons.pick([dict(phone, on_charger=True)], NOW, 60.0) is None
+    assert persons.pick([dict(phone, in_use=True), dict(watch, worn=True)], NOW, 60.0)["ent"] == "watch"
+    assert persons.considered([dict(phone, in_use=True)], NOW)[0]["in_use"] is True
