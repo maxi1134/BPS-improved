@@ -225,6 +225,14 @@ def test_a_locked_watch_heard_at_home_does_not_keep_them_home(tmp_path, monkeypa
     assert cycle() == ("away", "none", None, LEFT)
 
 
+def test_a_locked_watch_still_counts_when_it_is_all_they_have(tmp_path, monkeypatch):
+    """Someone whose watch is their only thing would be away each time it locked."""
+    from sextant import watch_adverts
+    monkeypatch.setattr(watch_adverts, "worn_now", lambda *a: False)
+    states, cycle = _house(tmp_path, monkeypatch, watch=True, cls="tag", tuning={"away_after_secs": 120.0})
+    assert cycle()[0] != "away"
+
+
 def test_a_quiet_person_whose_phone_joined_a_neighbours_wifi_is_away(tmp_path, monkeypatch):
     # The house's network from a router client (a TV), not the person's own phone.
     states, cycle = _house(tmp_path, monkeypatch, wifi_view={"assigned": {}, "candidates": {
