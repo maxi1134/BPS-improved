@@ -64,7 +64,8 @@ class SextantWhereCard extends LitElement {
   setConfig(config) {
     if (!Array.isArray(config?.entities) || !config.entities.length) throw new Error("entities: list the Sextant location sensors to show");
     if (config.layout && !LAYOUTS.includes(config.layout)) throw new Error(`layout: one of ${LAYOUTS.join(", ")}`);
-    if (config.ring_style && !RING_STYLES.includes(config.ring_style)) throw new Error(`ring_style: one of ${RING_STYLES.join(", ")}`);
+    if (config.ring_style != null && !RING_STYLES.includes(config.ring_style)) throw new Error(`ring_style: one of ${RING_STYLES.join(", ")}`);
+    if (config.pulse_minutes != null && !(Number.isFinite(config.pulse_minutes) && config.pulse_minutes >= 0)) throw new Error("pulse_minutes: minutes, 0 or more (0 never pulses)");
     this._config = { layout: "tiles", ...config };
     this.setAttribute("ring", this._config.ring_style || "arc");
     this.style.height = ["glance", "faces"].includes(this._config.layout) && this._config.height ? String(this._config.height) : "";
@@ -298,11 +299,11 @@ class SextantWhereCard extends LitElement {
       box-shadow: 0 0 calc(var(--s) * var(--p) * .0026) calc(var(--s) * var(--p) * .0005) color-mix(in srgb, var(--c) calc(var(--p) * .7%), transparent); }
     /* moved: a room change in the last pulse_minutes; the glow breathes */
     @keyframes pulse { 50% { opacity: .25; scale: .94; } }
-    @keyframes tip { 50% { scale: 1.5; } }
+    @keyframes tip { 50% { box-shadow: 0 0 6px 4px var(--c), 0 0 calc(var(--s) * .3) calc(var(--s) * .1) color-mix(in srgb, var(--c) 70%, transparent); } } /* not scale: it would scale the radius too */
     .ring.moved::before { animation: pulse 2.4s ease-in-out infinite; }
     :host([ring="comet"]) .ring.moved::after { animation: tip 2.4s ease-in-out infinite; }
     .ring .badge { z-index: 2; } /* over comet's tip */
-    @media (prefers-reduced-motion: reduce) { .ring.moved, .ring.moved::before, .ring.moved::after { animation: none; } }
+    @media (prefers-reduced-motion: reduce) { :host([ring]) .ring.moved::before, :host([ring]) .ring.moved::after { animation: none; } } /* :host([ring]) to outrank comet's */
     .av { width: var(--s); height: var(--s); border-radius: 50%; overflow: hidden; display: grid; place-items: center;
       background: var(--secondary-background-color); border: 2px solid var(--card-background-color, var(--ha-card-background));
       font-weight: 600; font-size: calc(var(--s) * .4); --mdc-icon-size: calc(var(--s) * .6); }
