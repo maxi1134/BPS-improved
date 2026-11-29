@@ -136,8 +136,10 @@ def test_a_collar_is_heard_from_every_receiver_not_only_the_one_ha_keeps(monkeyp
     assert tb.beacons_now(hass, devices, now_mono=100.0) == {"leela": {"minors": {"65535": 1}, "age": 1.0, "seen": [1, 2], "slots": [[M, 1], [M, 2]]}}
     tb.beacons_now(hass, devices, now_mono=101.0)
     assert list(subs) == [leela]   # subscribed once
+    tb.HOLY.add(leela)
     stop()
     assert cancelled == ["change", leela] and tb._SUBS == {} and tb.FRESH == {} and tb.SEEN == {}
+    assert tb.beacons_now(hass, devices, now_mono=101.5)["leela"]["holy"] is True   # the mark outlives the log
     assert [r["src"] for r in written[0]] == ["weak", "late"]   # the log heard the weaker receivers too
     # Once the frame log stops, nothing subscribes again.
     tb.beacons_now(hass, devices, now_mono=102.0)
