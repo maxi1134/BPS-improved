@@ -5892,10 +5892,13 @@ def _update_person_sensors(hass):
             if not persons_mod.locates_owner(layout, ent, classes.get(ent)):
                 continue
             seen = _last_seen.get(ent) or {}
-            presence_by_ent[ent] = _presence_of(seen.get("updated") if isinstance(seen, dict) else None, now, layout)
-            presences.append(presence_by_ent[ent])
-            if isinstance(seen, dict) and isinstance(seen.get("updated"), (int, float)):
-                heard[ent] = seen["updated"]
+            worn = watch_adverts.worn_now(hass, ent, stale) if classes.get(ent) == "watch" else None
+            # A locked watch is on nobody's wrist (as in persons.pick): heard at home, it says nothing of them.
+            if worn is not False:
+                presence_by_ent[ent] = _presence_of(seen.get("updated") if isinstance(seen, dict) else None, now, layout)
+                presences.append(presence_by_ent[ent])
+                if isinstance(seen, dict) and isinstance(seen.get("updated"), (int, float)):
+                    heard[ent] = seen["updated"]
             row = rows.get(ent)
             if not row:
                 continue
@@ -5920,7 +5923,7 @@ def _update_person_sensors(hass):
                 "activity": _shown(ent, None, now),   # past ACTIVITY_KEEP_S with no frame: none
                 "area": room_area(layout, row.get("floor"), row.get("zone")),
                 "on_charger": charging,
-                "worn": watch_adverts.worn_now(hass, ent, stale) if classes.get(ent) == "watch" else None,
+                "worn": worn,
                 "in_use": watch_adverts.in_use_now(hass, ent, stale) if classes.get(ent) == "phone" else None,
             })
         # Their watches' lock state this cycle; not the held place's snapshot in considered.
