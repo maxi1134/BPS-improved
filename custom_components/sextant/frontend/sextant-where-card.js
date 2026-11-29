@@ -203,16 +203,18 @@ class SextantWhereCard extends LitElement {
   }
 
   // Glance and faces: the photo with only what a glance needs on it, a moon while a collar rests and the
-  // battery when low; the ring (faces) is the floor's colour, grey away.
-  _gface(r, ring = false) {
+  // battery when low; the ring (faces) is the floor's colour, grey away. Glance puts the moon in the tile's corner instead.
+  _gface(r, ring = false, rest = true) {
     const fc = r.away ? "var(--disabled-text-color, #bdbdbd)" : floorColor(r.floor, this._config.floor_colors);
     const fallback = r.pet ? html`<ha-icon icon=${classIcon(r.via) || "mdi:paw"}></ha-icon>` : r.name[0];
     const low = r.battery != null && r.battery <= LOW_BATTERY;
     return html`<span class="gf ${ring ? "ring-f" : ""}" style=${ring && fc ? `--fc:${fc}` : ""}>
       <span class="av">${r.picture ? html`<img src=${r.picture} alt="">` : fallback}</span>
-      ${r.activity?.key === "still" ? html`<span class="gb rest" title=${r.activity.label}><ha-icon icon=${r.activity.icon}></ha-icon></span>` : nothing}
+      ${rest ? this._rest(r) : nothing}
       ${low ? html`<span class="gb low" title="Battery ${Math.round(r.battery)}%">${Math.round(r.battery)}%</span>` : nothing}</span>`;
   }
+
+  _rest(r) { return r.activity?.key === "still" ? html`<span class="gb rest" title=${r.activity.label}><ha-icon icon=${r.activity.icon}></ha-icon></span>` : nothing; }
 
   // Where, for a glance: the room (spot with precise), or away the zone or town.
   _gwhere(r) { return r.away ? (r.place && !r.zone ? dropState(r.place) : r.where) : this._config.precise ? preciseWhere(r) : ownRoom(r.where, r.name, r.pronouns); }
@@ -228,7 +230,7 @@ class SextantWhereCard extends LitElement {
       return (r.away ? [fmtDistance(r.distance), r.place && r.moving?.label]  // the room line is the town then, so "Driving" goes here
         : [fmtStay(r.stay, true), !this._config.precise && spotIn(r.spot, r.room), w.length && `with ${joinNames(w.map((x) => x.name))}`]).filter(Boolean).join(" · ");
     };
-    const tile = (r, cls) => html`<button class="gt ${cls} ${r.away ? "away" : ""}" @click=${() => this._more(r.id)}>${this._gface(r)}
+    const tile = (r, cls) => html`<button class="gt ${cls} ${r.away ? "away" : ""} ${r.activity?.key === "still" ? "resting" : ""}" @click=${() => this._more(r.id)}>${this._gface(r, false, false)}${this._rest(r)}
       <span class="txt">${cls === "big" ? html`<span class="nm">${r.name}</span>` : nothing}
         <span class="room" title=${this._where(r, false)}>${this._gwhere(r)}</span>
         ${cls === "big" ? (line3(r) ? html`<span class="l3" title=${line3(r)}>${line3(r)}</span>` : nothing)
@@ -378,7 +380,11 @@ class SextantWhereCard extends LitElement {
     .gt.big { grid-column: 1 / -1; min-height: 84px; --s: 64px; } .gt.small { gap: 10px; padding-right: 8px; --s: 44px; }
     /* The photo is a square the tile's full height, flush with its left edge (the tile's corners round it). */
     .gt .gf { width: auto; height: auto; aspect-ratio: 1; max-width: 40%; } .gt .gf .av { border-radius: 0; }
-    .gt .gb.rest { right: 4px; bottom: 4px; } .gt .gb.low { right: 4px; top: 4px; }
+    .gt { position: relative; } .gt .gb.low { right: 4px; top: 4px; }
+    /* The moon sits in the tile's top-right corner, off the photo; the text keeps clear of it. */
+    .gt > .gb.rest { top: 6px; right: 6px; bottom: auto; width: 24px; height: 24px; --mdc-icon-size: 15px; }
+    .gt.big > .gb.rest { width: 28px; height: 28px; --mdc-icon-size: 18px; }
+    .gt.resting .txt { padding-right: 22px; } .gt.big.resting .txt { padding-right: 26px; }
     .gt .txt { display: flex; flex-direction: column; justify-content: center; min-width: 0; flex: 1; line-height: 1.25; text-align: left; }
     .gt .nm, .gt .l3 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .gt.big .nm { font-size: 14px; color: var(--secondary-text-color); }
