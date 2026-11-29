@@ -1,5 +1,7 @@
 """A tag's battery level from its adverts (sextant.tag_battery) and its sensor."""
 import sys
+
+import pytest
 from types import SimpleNamespace as NS
 
 import sextant  # noqa: F401
@@ -7,6 +9,11 @@ from sextant import sensor as sensor_mod
 from sextant import tag_battery as tb
 
 HOLY = "0000180a-0000-1000-8000-00805f9b34fb"
+
+
+@pytest.fixture(autouse=True)
+def _no_holy_iot_yet(monkeypatch):
+    monkeypatch.setattr(tb, "HOLY", set())   # never cleared in use, so each test starts empty
 M = 0xAC65   # the test frames' major
 
 
@@ -129,8 +136,10 @@ def test_a_collar_is_heard_from_every_receiver_not_only_the_one_ha_keeps(monkeyp
     assert tb.beacons_now(hass, devices, now_mono=100.0) == {"leela": {"minors": {"65535": 1}, "age": 1.0, "seen": [1, 2], "slots": [[M, 1], [M, 2]]}}
     tb.beacons_now(hass, devices, now_mono=101.0)
     assert list(subs) == [leela]   # subscribed once
+    tb.HOLY.add(leela)
     stop()
     assert cancelled == ["change", leela] and tb._SUBS == {} and tb.FRESH == {} and tb.SEEN == {}
+    assert tb.beacons_now(hass, devices, now_mono=101.5)["leela"]["holy"] is True   # the mark outlives the log
     assert [r["src"] for r in written[0]] == ["weak", "late"]   # the log heard the weaker receivers too
     # Once the frame log stops, nothing subscribes again.
     tb.beacons_now(hass, devices, now_mono=102.0)
@@ -168,7 +177,7 @@ def test_a_holy_iot_collar_is_marked_and_stays_marked(monkeypatch):
     # Another tag's 0x180A without the MAC in it is not Holy-IoT's.
     assert not tb.is_holy_iot({HOLY: bytes.fromhex("01aabbccddeeff0464")}, leela)
     tb.watch({})
-    assert tb.HOLY == set()
+    assert leela in tb.HOLY   # kept: losing it for a cycle shows a Shake as plain moving
 
 
 def test_a_collar_no_longer_tracked_stops_being_heard(monkeypatch):

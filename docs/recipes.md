@@ -415,8 +415,8 @@ reduce motion keeps it still. Away has no glow.
   GPS). The other pets
   are tiles, two across, with a photo as large as the dog's (smaller when the card is narrow) and their spot or room and the time there. People listed are not
   drawn; a pet in the same room as one, both placed at least Likely (an amber
-  or green ring, a live fix), shows "with David and Michelle" under it, on
-  more lines when it needs them.
+  or green ring, a live fix), shows a pill under it for each of them
+  ("David", "Michelle"), wrapping onto more lines when it needs them.
 - `glance`: for a wall panel, read from across the room. People and dogs get
   a wide tile each, with a square photo the tile's height along its left edge,
   then the name, the room large, and a line under it with the time there, the
