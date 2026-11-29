@@ -324,7 +324,7 @@ class SextantWhereCard extends LitElement {
     .pet { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
 
     .ring.xl { --s: 76px; } /* the pets layout: every pet as big as the dog, to read a face */
-    .ptile .ring.xl { --s: min(76px, 36cqw); } /* a narrow tile (two across a phone) keeps room for the name */
+    @supports (width: 1cqw) { .ptile .ring.xl { --s: min(76px, 36cqw); } } /* a narrow tile (two across a phone) keeps room for the name; without cqw it stays 76px */
     .with { box-sizing: border-box; align-self: flex-start; margin-top: 3px; padding: 1px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
       color: color-mix(in srgb, var(--blue-color, #2196f3) 45%, var(--primary-text-color)); background: color-mix(in srgb, var(--blue-color, #2196f3) 15%, transparent); }
     .dog { display: flex; gap: 14px; align-items: center; width: 100%; min-width: 0; }
