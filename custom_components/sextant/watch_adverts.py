@@ -72,10 +72,31 @@ def in_use(data: bytes):
     return None if ni is None else bool(ni[0] & IN_USE)
 
 
+def _tracker(hass, ent: str):
+    """Private BLE Device's tracker for ``ent``: ``device_tracker.<ent>``, or when only the sensors
+    were renamed (Michelle's sensor.private_ble_michelle_phone_* beside
+    device_tracker.private_ble_device_michelle_new_iphone) the tracker on the same device."""
+    st = hass.states.get(f"device_tracker.{ent}")
+    if st is not None:
+        return st
+    try:
+        from homeassistant.helpers import entity_registry as er
+        reg = er.async_get(hass)
+        dist = reg.async_get(f"sensor.{ent}_estimated_distance")
+        if dist is None or dist.platform != "private_ble_device" or not dist.device_id:
+            return None
+        for e in er.async_entries_for_device(reg, dist.device_id):
+            if e.entity_id.startswith("device_tracker.") and e.platform == "private_ble_device":
+                return hass.states.get(e.entity_id)
+    except Exception:  # noqa: BLE001 - no registry: the bit is unknown, the old rules decide
+        return None
+    return None
+
+
 def _latest(hass, ent: str, max_age: float):
     """Apple manufacturer data from the latest advert at the address Private BLE Device says
-    ``device_tracker.<ent>`` uses now, or None (no such tracker, nothing in max_age seconds)."""
-    st = hass.states.get(f"device_tracker.{ent}")
+    ``ent``'s tracker (_tracker) uses now, or None (no such tracker, nothing in max_age seconds)."""
+    st = _tracker(hass, ent)
     addr = st.attributes.get("current_address") if st else None
     if not addr:
         return None

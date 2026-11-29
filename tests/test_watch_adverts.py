@@ -91,6 +91,37 @@ def test_in_use_reads_the_iphone_status_bit(monkeypatch):
     assert wa.in_use_now(hass, "p", 60) is None
 
 
+def test_a_thing_whose_sensors_were_renamed_reads_the_tracker_on_their_device(monkeypatch):
+    """Michelle's phone: Sextant knows it as private_ble_michelle_phone, the name of Private BLE
+    Device's sensors, but the device's tracker kept device_tracker.private_ble_device_michelle_new_iphone."""
+    import sys
+    import time
+    from types import SimpleNamespace as NS
+    import homeassistant.components as comps
+    from homeassistant.helpers import entity_registry as er
+    from conftest import FakeEntityRegistry
+    info = NS(time=time.monotonic(), manufacturer_data={wa.APPLE: bytes.fromhex("10057b1caabbcc")})
+    bluetooth = NS(async_last_service_info=lambda h, a, c: info if a == "AA" else None)
+    monkeypatch.setitem(sys.modules, "homeassistant.components.bluetooth", bluetooth)
+    monkeypatch.setattr(comps, "bluetooth", bluetooth, raising=False)
+    reg = FakeEntityRegistry()
+    reg.add("sensor.m_phone_estimated_distance", platform="private_ble_device", device_id="d1")
+    reg.add("sensor.other_phone_estimated_distance", platform="bermuda", device_id="d2")
+    for eid, dev, platform in (("device_tracker.m_new_iphone_bermuda_tracker", "d1", "bermuda"),
+                               ("device_tracker.m_new_iphone", "d1", "private_ble_device"),
+                               ("device_tracker.other", "d2", "private_ble_device")):
+        reg.add(eid, platform=platform, device_id=dev)
+    monkeypatch.setattr(er, "async_get", lambda hass: reg)
+    monkeypatch.setattr(er, "async_entries_for_device",
+                        lambda r, dev: [e for e in r.entities.values() if e.device_id == dev], raising=False)
+    states = {"device_tracker.m_new_iphone": NS(attributes={"current_address": "AA"}),
+              "device_tracker.other": NS(attributes={"current_address": "AA"})}
+    hass = NS(states=NS(get=states.get))
+    assert wa.in_use_now(hass, "m_phone", 60) is True
+    assert wa.in_use_now(hass, "other_phone", 60) is None   # a distance sensor not Private BLE Device's
+    assert wa.in_use_now(hass, "nobody", 60) is None
+
+
 def test_since_tracks_changes_and_restarts():
     track = {}
     # First sight after a restart, the sensor said the same at 100: keep it.
