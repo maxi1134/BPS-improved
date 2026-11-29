@@ -543,7 +543,7 @@ class SextantWhereCardEditor extends LitElement {
       ...(layout === "rings" ? [{ name: "mode_in_pill", selector: { boolean: {} } }, { name: "hide_time", selector: { boolean: {} } }] : []),
       ...(["glance", "faces"].includes(layout) ? [] : [{ name: "ring_style", selector: { select: { mode: "dropdown", options: [["arc", "Arc: the filled part glows"], ["comet", "Comet: a lit tip at the confidence"], ["scaled", "Scaled: surer glows brighter"], ["plain", "Plain: no glow"]].map(([value, label]) => ({ value, label })) } } },
       ]),
-      ...(layout === "glance" ? [{ name: "mode_style", selector: { select: { mode: "dropdown", options: [["", "None"], ["pill", "Pill beside the room"], ["badge", "Badge in the corner"]].map(([value, label]) => ({ value, label })) } } }] : []),
+      ...(layout === "glance" ? [{ name: "mode_style", selector: { select: { mode: "dropdown", options: [["", "None"], ["pill", "Pill beside the name"], ["badge", "Badge in the corner"]].map(([value, label]) => ({ value, label })) } } }] : []),
       ...(layout === "glance" ? [{ name: "bar_color", selector: { select: { mode: "dropdown", options: [["full", "Full colour"], ["pastel", "Pastel: washed with white"], ["muted", "Muted: greyed"]].map(([value, label]) => ({ value, label })) } } }] : []),
       ...(layout === "faces" ? [] : [{ name: "pulse_minutes", selector: { number: { min: 0, max: 120, mode: "box", unit_of_measurement: "min" } } }]),
     ];
