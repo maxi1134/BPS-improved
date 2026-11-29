@@ -391,7 +391,10 @@ unsure ring barely glows); `plain` has no glow. Someone who changed room in
 the last `pulse_minutes` has a glow that slowly pulses; a device set to
 reduce motion keeps it still. Away has no glow.
 
-- `tiles`: a grid of tiles, room as the headline and the spot under it.
+- `tiles`: a grid of tiles, room as the headline and the spot under it,
+  without the room's or the person's name ("David Bedside Table" is "Bedside
+  Table"). `rings` does the same; a card entry's `pronouns:` makes "Jack's
+  Room" "His Room" in both. `precise` puts only the most precise place on one line.
   Someone away gets both lines for their town ("Avon, OH"), the badge shows
   driving or walking, the ring is a full grey one (Sextant has no confidence
   to show for someone away: GPS placed them, or nothing did), and the time is how

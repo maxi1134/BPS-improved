@@ -44,6 +44,7 @@ import { LitElement, html, css, nothing } from "./lit.js";
 import { classIcon } from "./sextant-ui.js";
 import { whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPerson, preciseWhere, petCompany, roomCompany, ownRoom, spotIn, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "./sextant-where.js";
 import { forwardHaContext, loadHaEditors, entityOptions } from "./sextant-ha-editors.js";
+import { spotInRoom } from "./sextant-occupancy-data.js";
 
 const MODE_ICONS = { sleep: "mdi:sleep", tv: "mdi:television-play", cooking: "mdi:chef-hat", gaming: "mdi:controller" };
 const modeIcon = (mode) => MODE_ICONS[String(mode).toLowerCase()] || "mdi:home-variant-outline";
@@ -140,13 +141,15 @@ class SextantWhereCard extends LitElement {
   // town, only the town (split): the badge already shows the activity.
   _where(r, split = true) {
     if (r.away) return split && r.moving && r.place ? r.place : r.where;
-    return this._config.precise ? preciseWhere(r) : r.where;
+    return this._config.precise ? preciseWhere(r) : split ? ownRoom(r.where, r.name, r.pronouns) : r.where;
   }
   // The line under it: the spot, else the floor when show_floor is on; none with precise, and none
   // away, where the place takes both lines (a long address) and the badge shows the activity.
+  // The spot without the room's or the person's name: "David Bedside Table" is "Bedside Table".
   _sub(r) {
-    if (r.away) return "";
-    return this._config.precise ? "" : r.spot || (this._config.show_floor ? r.floor : null) || "";
+    if (r.away || this._config.precise) return "";
+    const spot = r.spot && spotInRoom(r.spot, r.where, r.name);
+    return (spot && spot !== r.where ? spot : null) || (this._config.show_floor ? r.floor : null) || "";
   }
 
   _tiles(rows) {
