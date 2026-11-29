@@ -31,7 +31,7 @@
  *   pulse_minutes: 5             # optional: the glow pulses this long after a room change; 0 never pulses
  *                                # (not faces, whose ring is the floor's; glance has a coloured bar by the photo instead of a ring, so no ring_style)
  *   bar_color: full              # optional (glance): the confidence bar's colour: full, pastel (half white) or muted (40% grey)
- *   mode_style: pill             # optional (glance, with rooms): a person's room mode as a pill beside the room or a badge
+ *   mode_style: pill             # optional (glance, with rooms): a person's room mode as a pill beside their name or a badge
  *                                # in the tile's corner; unset shows none. Pets never get one.
  *
  * Every entity the card reads is named in its config and read from
@@ -44,6 +44,7 @@ import { LitElement, html, css, nothing } from "./lit.js";
 import { classIcon } from "./sextant-ui.js";
 import { whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPerson, preciseWhere, petCompany, roomCompany, ownRoom, spotIn, joinNames, dropState, fmtDistance, balancedCols, floorColor } from "./sextant-where.js";
 import { forwardHaContext, loadHaEditors, entityOptions } from "./sextant-ha-editors.js";
+import { spotInRoom } from "./sextant-occupancy-data.js";
 
 const MODE_ICONS = { sleep: "mdi:sleep", tv: "mdi:television-play", cooking: "mdi:chef-hat", gaming: "mdi:controller" };
 const modeIcon = (mode) => MODE_ICONS[String(mode).toLowerCase()] || "mdi:home-variant-outline";
@@ -140,13 +141,15 @@ class SextantWhereCard extends LitElement {
   // town, only the town (split): the badge already shows the activity.
   _where(r, split = true) {
     if (r.away) return split && r.moving && r.place ? r.place : r.where;
-    return this._config.precise ? preciseWhere(r) : r.where;
+    return this._config.precise ? preciseWhere(r) : split ? ownRoom(r.where, r.name, r.pronouns) : r.where;
   }
   // The line under it: the spot, else the floor when show_floor is on; none with precise, and none
   // away, where the place takes both lines (a long address) and the badge shows the activity.
+  // The spot without the room's or the person's name: "David Bedside Table" is "Bedside Table".
   _sub(r) {
-    if (r.away) return "";
-    return this._config.precise ? "" : r.spot || (this._config.show_floor ? r.floor : null) || "";
+    if (r.away || this._config.precise) return "";
+    const spot = r.spot && spotInRoom(r.spot, r.where, r.name);
+    return (spot && spot !== r.where ? spot : null) || (this._config.show_floor ? r.floor : null) || "";
   }
 
   _tiles(rows) {
@@ -155,7 +158,7 @@ class SextantWhereCard extends LitElement {
       <button class="tile" @click=${() => this._more(r.id)}>${this._avatar(r, "", true)}
         <span class="txt"><span class="n"><span class="nm">${r.name}</span>${this._act(r)}<span class="stay">${fmtStay(r.stay, true)}</span></span>
         <span class="room ${sub(r) ? "" : "two"}" title=${this._where(r, false)}>${this._where(r)}</span>
-        ${sub(r) ? html`<span class="sub" title=${sub(r)}>${sub(r)}</span>` : nothing}</span></button>`)}</div>`;
+        ${sub(r) ? html`<span class="sub" title=${r.spot || sub(r)}>${sub(r)}</span>` : nothing}</span></button>`)}</div>`;
   }
 
   // Three faces fill the 90px column; with more, two and a "+N" that names the rest.
@@ -245,7 +248,7 @@ class SextantWhereCard extends LitElement {
   // Glance: a tile per person (and dog), a square photo along its left edge, the name, the room large, and under it
   // the time there, the spot and who else is in the room (away: the distance and what the phone is doing); the other
   // pets as smaller tiles, two across, the room on up to two lines. With height, the tiles share it, a person's 3 to a pet row's 2.
-  // With mode_style and rooms, a person (not a pet) shows their room's mode as a pill by the room or a corner badge.
+  // With mode_style and rooms, a person (not a pet) shows their room's mode as a pill by their name or a corner badge.
   _glance(rows) {
     const people = rows.filter(big), pets = rows.filter((r) => !big(r)), company = roomCompany(rows);
     const ms = this._config.mode_style, roomStates = !ms ? [] : (this._config.rooms || []).map((id) => this.hass.states[id]);
@@ -259,9 +262,10 @@ class SextantWhereCard extends LitElement {
     };
     const tile = (r, cls, m = modeOf(r)) => html`<button class="gt ${cls} ${r.away ? "away" : ""} ${r.activity?.key === "still" ? "resting" : ""} ${m && ms === "badge" ? "moded" : ""}" @click=${() => this._more(r.id)}>${this._gface(r, false, false, true)}${this._rest(r)}
       ${m && ms === "badge" ? html`<span class="mb" title=${m}><ha-icon icon=${modeIcon(m)}></ha-icon></span>` : nothing}
-      <span class="txt">${cls === "big" ? html`<span class="nm">${r.name}</span>` : nothing}
-        ${m && ms === "pill" ? html`<span class="room m" title=${this._where(r, false)}><span class="rt">${this._gwhere(r)}</span><span class="mp"><ha-icon icon=${modeIcon(m)}></ha-icon><span class="mt">${m}</span></span></span>`
-          : html`<span class="room" title=${this._where(r, false)}>${this._gwhere(r)}</span>`}
+      <span class="txt">${cls !== "big" ? nothing : m && ms === "pill"  // the pill sits by the name so the room keeps the whole line
+          ? html`<span class="nm m"><span class="rt">${r.name}</span><span class="mp"><ha-icon icon=${modeIcon(m)}></ha-icon><span class="mt">${m}</span></span></span>`
+          : html`<span class="nm">${r.name}</span>`}
+        <span class="room" title=${this._where(r, false)}>${this._gwhere(r)}</span>
         ${cls === "big" ? (line3(r) ? html`<span class="l3" title=${line3(r)}>${line3(r)}</span>` : nothing)
           : html`<span class="nm">${r.name}${fmtStay(r.stay, true) ? ` · ${fmtStay(r.stay, true)}` : ""}</span>`}</span></button>`;
     return html`<div class="glance ${fill ? "fill" : ""}" style="--cols:${cols};${fill}">${people.map((r) => tile(r, "big"))}${pets.map((r) => tile(r, "small"))}</div>`;
@@ -442,8 +446,8 @@ class SextantWhereCard extends LitElement {
     .gt > .gb.rest { top: 6px; right: auto; inset-inline-end: 6px; bottom: auto; width: 24px; height: 24px; --mdc-icon-size: 15px; }
     .gt.big > .gb.rest { width: 28px; height: 28px; --mdc-icon-size: 18px; }
     .gt.resting .txt { padding-inline-end: 22px; } .gt.big.resting .txt { padding-inline-end: 26px; }
-    /* A person's room mode (mode_style): a pill after the room, or a badge in the tile's corner where a pet's moon goes. */
-    .gt .room.m { display: flex; align-items: center; gap: 8px; min-width: 0; } .gt .room.m .rt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* A person's room mode (mode_style): a pill after the name, or a badge in the tile's corner where a pet's moon goes. */
+    .gt .nm.m { display: flex; align-items: center; gap: 8px; min-width: 0; } .gt .nm.m .rt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .mp { display: inline-flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; max-width: 55%; padding: 2px 9px 2px 7px; border-radius: 12px; font-size: 13px; font-weight: 500; line-height: 18px;
       color: var(--indigo-color, #5c6bc0); background: color-mix(in srgb, var(--indigo-color, #5c6bc0) 13%, transparent); --mdc-icon-size: 16px; }
     .mp ha-icon { flex: none; } .mp .mt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -542,7 +546,7 @@ class SextantWhereCardEditor extends LitElement {
       ...(layout === "rings" ? [{ name: "mode_in_pill", selector: { boolean: {} } }, { name: "hide_time", selector: { boolean: {} } }] : []),
       ...(["glance", "faces"].includes(layout) ? [] : [{ name: "ring_style", selector: { select: { mode: "dropdown", options: [["arc", "Arc: the filled part glows"], ["comet", "Comet: a lit tip at the confidence"], ["scaled", "Scaled: surer glows brighter"], ["plain", "Plain: no glow"]].map(([value, label]) => ({ value, label })) } } },
       ]),
-      ...(layout === "glance" ? [{ name: "mode_style", selector: { select: { mode: "dropdown", options: [["", "None"], ["pill", "Pill beside the room"], ["badge", "Badge in the corner"]].map(([value, label]) => ({ value, label })) } } }] : []),
+      ...(layout === "glance" ? [{ name: "mode_style", selector: { select: { mode: "dropdown", options: [["", "None"], ["pill", "Pill beside the name"], ["badge", "Badge in the corner"]].map(([value, label]) => ({ value, label })) } } }] : []),
       ...(layout === "glance" ? [{ name: "bar_color", selector: { select: { mode: "dropdown", options: [["full", "Full colour"], ["pastel", "Pastel: washed with white"], ["muted", "Muted: greyed"]].map(([value, label]) => ({ value, label })) } } }] : []),
       ...(layout === "faces" ? [] : [{ name: "pulse_minutes", selector: { number: { min: 0, max: 120, mode: "box", unit_of_measurement: "min" } } }]),
     ];

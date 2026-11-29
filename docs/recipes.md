@@ -379,7 +379,7 @@ hide_time: true        # optional, rings: no time under each face (with mode_in_
 ring_style: arc        # optional: arc (default), comet, scaled or plain
 pulse_minutes: 5       # optional: how long the glow pulses after a room change (default 5; 0 never)
 bar_color: full        # optional (glance): the confidence bar in full colour, pastel (washed with white) or muted (greyed)
-mode_style: pill       # optional (glance, with rooms): a person's room mode as a pill beside the room or a badge in the corner
+mode_style: pill       # optional (glance, with rooms): a person's room mode as a pill beside their name or a badge in the corner
 ```
 
 The confidence ring glows in its colour (not on faces, whose ring is the
@@ -391,7 +391,10 @@ unsure ring barely glows); `plain` has no glow. Someone who changed room in
 the last `pulse_minutes` has a glow that slowly pulses; a device set to
 reduce motion keeps it still. Away has no glow.
 
-- `tiles`: a grid of tiles, room as the headline and the spot under it.
+- `tiles`: a grid of tiles, room as the headline and the spot under it,
+  without the room's or the person's name ("David Bedside Table" is "Bedside
+  Table"). `rings` does the same; a card entry's `pronouns:` makes "Jack's
+  Room" "His Room" in both. `precise` puts only the most precise place on one line.
   Someone away gets both lines for their town ("Avon, OH"), the badge shows
   driving or walking, the ring is a full grey one (Sextant has no confidence
   to show for someone away: GPS placed them, or nothing did), and the time is how
@@ -426,7 +429,7 @@ reduce motion keeps it still. Away has no glow.
   other pets are smaller tiles, `columns` across, their room on up to two
   lines. A bar down the photo's left edge shows the confidence colour; no device badge. With `rooms:` and
   `mode_style`, a person (never a pet) shows their room's mode ("TV", "Gaming"): `pill` puts the icon and
-  word beside the room, `badge` an icon in the tile's corner. With `height`, the tiles
+  word beside their name, so the room keeps its line, `badge` an icon in the tile's corner. With `height`, the tiles
   share it (people's rows taller than pets').
 - `faces`: photos ringed in their floor's colour (grey away), the room under
   each and the name under that; people and dogs above a line, pets below. Each
