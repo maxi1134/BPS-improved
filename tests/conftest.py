@@ -202,6 +202,8 @@ def _install_homeassistant_stubs():
     # `from homeassistant.components import panel_custom` reads the attribute
     # off the parent package, so expose it there too.
     components.panel_custom = panel_custom
+    components.persistent_notification = _module("homeassistant.components.persistent_notification",
+                                                 async_create=lambda *a, **k: None, async_dismiss=lambda *a, **k: None)
     _module(
         "homeassistant.components.frontend",
         async_register_built_in_panel=lambda *a, **k: None,

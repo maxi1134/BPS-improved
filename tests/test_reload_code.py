@@ -180,6 +180,27 @@ def test_an_import_error_puts_the_previous_code_back(tmp_path, monkeypatch):
     assert entry.state is sextant.ConfigEntryState.LOADED and entry.running == 3
 
 
+def test_a_failed_reload_notifies_and_the_next_good_one_clears_it(tmp_path, monkeypatch):
+    import asyncio
+
+    import pytest
+
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    notes = {}
+    monkeypatch.setattr(sextant, "persistent_notification", types.SimpleNamespace(
+        async_create=lambda hass, message, title, notification_id: notes.__setitem__(notification_id, message),
+        async_dismiss=lambda hass, notification_id: notes.pop(notification_id, None)))
+    write("sub.py", "VALUE = no_such_name\n")
+    with pytest.raises(Exception, match="previous code is running again"):
+        asyncio.run(sextant.reload_code(hass))
+    assert "previous code is running again" in notes[sextant.RELOAD_NOTICE]
+    assert "sextant_reloading" not in hass.data
+
+    write("sub.py", "VALUE = 3\n")
+    asyncio.run(sextant.reload_code(hass))
+    assert notes == {} and entry.running == 3
+
+
 def test_a_setup_error_puts_the_previous_code_back(tmp_path, monkeypatch):
     import pytest
 
