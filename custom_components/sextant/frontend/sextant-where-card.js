@@ -68,7 +68,7 @@ class SextantWhereCard extends LitElement {
     if (this._config?.layout === "pets") {
       const rows = this.hass ? whereRows(this.hass.states, this._config.entities, Date.now() / 1000).filter((r) => r.pet) : [];
       const dogs = rows.filter((r) => r.roams).length;
-      return dogs * 2 + Math.ceil((this.hass ? rows.length - dogs : n) / (this._config.columns || 2)) * 1.3;
+      return dogs * 2.2 + Math.ceil((this.hass ? rows.length - dogs : n) / (this._config.columns || 2)) * 1.6;
     }
     return { tiles: Math.ceil(n / (this._config.columns || 2)) * 1.4, rooms: n, strip: 1, rings: 3, glance: n * 1.5, faces: this._faceLines() * 2.5 }[this._config?.layout] || 3;
   }
@@ -330,12 +330,13 @@ class SextantWhereCard extends LitElement {
     .pets { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--divider-color); font-size: 12px; }
     .pet { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
 
-    .ring.xl { --s: 60px; }
+    .ring.xl { --s: 76px; } .ptile .ring { --s: 56px; } /* the pets layout: big enough to read a face */
     .pface { position: relative; flex: none; display: inline-grid; }
     .with-face { position: absolute; right: -5px; bottom: -5px; width: 22px; height: 22px; border-radius: 50%; overflow: hidden; display: grid; place-items: center;
       font-size: 11px; font-weight: 600; background: var(--secondary-background-color); border: 2px solid var(--card-background-color, var(--ha-card-background)); }
     .with-face { z-index: 1; } .with-face.two { z-index: 0; right: 11px; } /* the right-hand face in front */
-    .ring.xl ~ .with-face { width: 28px; height: 28px; } .ring.xl ~ .with-face.two { right: 16px; }
+    .ptile .with-face { width: 26px; height: 26px; } .ptile .with-face.two { right: 13px; }
+    .ring.xl ~ .with-face { width: 32px; height: 32px; } .ring.xl ~ .with-face.two { right: 18px; }
     .with-face img { width: 100%; height: 100%; object-fit: cover; }
     .with { box-sizing: border-box; align-self: flex-start; margin-top: 3px; padding: 1px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
       color: color-mix(in srgb, var(--blue-color, #2196f3) 45%, var(--primary-text-color)); background: color-mix(in srgb, var(--blue-color, #2196f3) 15%, transparent); }
