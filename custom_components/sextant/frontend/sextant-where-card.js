@@ -412,8 +412,11 @@ class SextantWhereCard extends LitElement {
     .gt .gf { width: auto; height: auto; aspect-ratio: 1; max-width: 40%; } .gt .gf .av { border-radius: 0; }
     /* The confidence ring as a square frame, filling clockwise from the top. The tile clips outside it, so the
        glow falls inward over the photo: an inset shadow, masked to the filled arc (arc, comet) or not (scaled). */
-    .gt .gf.ring { --s: inherit; --pad: 4px; padding: var(--pad); border-radius: 0; } .gt.small .gf.ring { --pad: 3px; }
+    .gt .gf.ring { --s: inherit; --pad: 4px; padding: var(--pad); border-radius: 0; box-sizing: border-box; } /* the frame inside the 40% */ .gt.small .gf.ring { --pad: 3px; }
     .gf .gb { z-index: 2; }
+    @keyframes fade { 50% { opacity: .25; } } /* not pulse's scale: the inset glow would leave the frame */
+    .gt .gf.ring.moved::before { animation-name: fade; }
+    @media (prefers-reduced-motion: reduce) { .gt .gf.ring.moved::before { animation: none; } }
     :host([ring]) .gt .gf.ring.lit::before { inset: var(--pad); z-index: 1; pointer-events: none; border-radius: 0; background: none; filter: none; opacity: 1;
       box-shadow: inset 0 0 calc(var(--s) * .25) calc(var(--s) * .03) var(--c); }
     :host([ring="arc"]) .gt .gf.ring.lit::before { -webkit-mask: conic-gradient(#000 calc(var(--p) * 1%), transparent 0); mask: conic-gradient(#000 calc(var(--p) * 1%), transparent 0); }
@@ -515,7 +518,7 @@ class SextantWhereCardEditor extends LitElement {
       ...(layout === "rooms" || layout === "rings" ? [{ name: "rooms", selector: { select: { multiple: true, mode: "dropdown", options: entityOptions(states, (id) => /^binary_sensor\..+_sextant_occupancy$/.test(id), (id, s) => [s.attributes.room || id, s.attributes.floor].filter(Boolean).join(" · "), c.rooms || []) } } }] : []),
       ...(layout === "rings" ? [{ name: "mode_in_pill", selector: { boolean: {} } }, { name: "hide_time", selector: { boolean: {} } }] : []),
       ...(layout === "faces" ? [] : [
-        { name: "ring_style", selector: { select: { mode: "dropdown", options: [["arc", "Arc: the filled part glows"], ["comet", "Comet: a lit tip at the confidence"], ["scaled", "Scaled: surer glows brighter"], ["plain", "Plain: no glow"]].map(([value, label]) => ({ value, label })) } } },
+        { name: "ring_style", selector: { select: { mode: "dropdown", options: [["arc", "Arc: the filled part glows"], ["comet", "Comet: brightens to a lit tip (glance: no tip)"], ["scaled", "Scaled: surer glows brighter"], ["plain", "Plain: no glow"]].map(([value, label]) => ({ value, label })) } } },
         { name: "pulse_minutes", selector: { number: { min: 0, max: 120, mode: "box", unit_of_measurement: "min" } } }]),
     ];
     const data = { layout, entities: ids, columns: c.columns, rooms: c.rooms || [], show_floor: !!c.show_floor, precise: !!c.precise, mode_in_pill: !!c.mode_in_pill, hide_time: !!c.hide_time, height: c.height || "", ring_style: c.ring_style || "arc", pulse_minutes: c.pulse_minutes ?? 5 };

@@ -382,7 +382,7 @@ pulse_minutes: 5       # optional: how long the glow pulses after a room change 
 
 The confidence ring glows in its colour (not on faces, whose ring is the
 floor's). On glance the ring is a square frame round the photo, and the glow
-falls inward over the photo's edge. `ring_style` picks how: `arc`, the default, glows along
+falls inward over the photo's edge (comet has no tip there). `ring_style` picks how: `arc`, the default, glows along
 the filled part only; `comet` brightens along the arc to a lit dot at the
 confidence; `scaled` glows all round, brighter the surer Sextant is (an
 unsure ring barely glows); `plain` has no glow. Someone who changed room in

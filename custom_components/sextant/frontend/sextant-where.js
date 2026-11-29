@@ -124,7 +124,7 @@ export function whereRows(states, entries, now) {
       // Away has no since: time since the sensor last changed, when they left or reached the zone.
       stay: typeof a.since === "number" ? now - a.since : (away || outside) && st?.last_changed ? now - Date.parse(st.last_changed) / 1000 : null,
       conf: typeof shown === "number" ? shown : null,
-      level: away ? null : confLevel(shown),
+      level: away || !st || st.state === "unavailable" ? null : confLevel(shown),  // an unavailable sensor keeps its last conf: no ring for it
       via: a.via_class || null, source: a.source || null,
       // A GPS collar: the dog's card even when no tag is heard (via_class comes from the tag, so it is null then).
       roams: pet && (a.via_class === "dog" || !!a.tracker),
