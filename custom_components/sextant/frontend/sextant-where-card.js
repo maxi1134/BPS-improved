@@ -158,7 +158,7 @@ class SextantWhereCard extends LitElement {
       <button class="tile" @click=${() => this._more(r.id)}>${this._avatar(r, "", true)}
         <span class="txt"><span class="n"><span class="nm">${r.name}</span>${this._act(r)}<span class="stay">${fmtStay(r.stay, true)}</span></span>
         <span class="room ${sub(r) ? "" : "two"}" title=${this._where(r, false)}>${this._where(r)}</span>
-        ${sub(r) ? html`<span class="sub" title=${sub(r)}>${sub(r)}</span>` : nothing}</span></button>`)}</div>`;
+        ${sub(r) ? html`<span class="sub" title=${r.spot || sub(r)}>${sub(r)}</span>` : nothing}</span></button>`)}</div>`;
   }
 
   // Three faces fill the 90px column; with more, two and a "+N" that names the rest.
