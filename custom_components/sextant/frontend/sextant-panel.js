@@ -1532,7 +1532,7 @@ class SextantLive extends LitElement {
                   : locked ? html`<ha-icon class="viabadge lockbadge" icon="mdi:lock"></ha-icon>`
                   : who ? html`<ha-icon class="viabadge ${use ? "usebadge" : ""}" icon="mdi:map-marker"></ha-icon>`
                   // A phone that says it is locked still places its owner; it shows the lock only when it is not the one speaking.
-                  : use === false ? html`<ha-icon class="viabadge lockbadge" icon="mdi:lock"></ha-icon>` : nothing;
+                  : use === false && !this._isVia(p.ent) ? html`<ha-icon class="viabadge lockbadge" icon="mdi:lock"></ha-icon>` : nothing;
                 // A low battery gets its own corner: it is a separate question
                 // from the status above, and both can be true at once - a tag
                 // going quiet BECAUSE its battery is dying is the whole point.
@@ -1540,7 +1540,7 @@ class SextantLive extends LitElement {
                 if (badge === nothing && battery === nothing) return this._avatar(p.ent);
                 const why = badge === nothing ? "" : st.away ? lastSeen : st.ghost ? `Last heard ${fmtAge(st.age)} ago`
                   : locked ? "Locked: not on a wrist, so it places nobody"
-                  : who ? `Where ${who} is read from right now${use ? ": in use" : use === false ? ": locked" : ""}` : "Locked: not in use";
+                  : who ? `Where ${who} is read from right now${use ? ": in use" : use === false ? ": locked" : ""}` : "Locked: not in use, and not the phone its owner is read from";
                 return html`<span class="avslot" title=${why}>${this._avatar(p.ent)}${badge}${battery}</span>`;
               })()}
               <span class="name">${this._label(p.ent)}</span>
@@ -1575,6 +1575,12 @@ class SextantLive extends LitElement {
     const person = (this.data?.layout?.thing_owners || {})[ent];
     const slug = person?.split(".")[1];
     return !!slug && this.hass?.states?.[`sensor.${slug}_sextant_person_location`]?.attributes?.watches?.[ent] === false;
+  }
+
+  /** Whether this thing is the one its owner's location reads from (via), whoever else they own. */
+  _isVia(ent) {
+    const slug = (this.data?.layout?.thing_owners || {})[ent]?.split(".")[1];
+    return !!slug && this.hass?.states?.[`sensor.${slug}_sextant_person_location`]?.attributes?.via === ent;
   }
 
   /** This iPhone's own advert this cycle: true in use, false locked, null unknown (its owner's `phones`). */
