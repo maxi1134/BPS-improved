@@ -68,8 +68,8 @@ class SextantWhereCard extends LitElement {
     if (config.layout && !LAYOUTS.includes(config.layout)) throw new Error(`layout: one of ${LAYOUTS.join(", ")}`);
     if (config.ring_style != null && !RING_STYLES.includes(config.ring_style)) throw new Error(`ring_style: one of ${RING_STYLES.join(", ")}`);
     if (config.pulse_minutes != null && !(Number.isFinite(config.pulse_minutes) && config.pulse_minutes >= 0)) throw new Error("pulse_minutes: minutes, 0 or more (0 never pulses)");
-    this._config = { layout: "tiles", ...config };
     if (config.bar_color != null && !BAR_COLORS.includes(config.bar_color)) throw new Error(`bar_color: one of ${BAR_COLORS.join(", ")}`);
+    this._config = { layout: "tiles", ...config };
     this.setAttribute("ring", this._config.ring_style || "arc");
     this.setAttribute("bar", this._config.bar_color || "full");
     this.style.height = ["glance", "faces"].includes(this._config.layout) && this._config.height ? String(this._config.height) : "";
@@ -417,7 +417,8 @@ class SextantWhereCard extends LitElement {
     /* Glance: the confidence as a bar down the photo's left edge, always full height, in the level's colour (grey
        away); lit, it glows over the photo, and after a room change (pulse_minutes) the glow pulses. */
     .gt .gf.bar { --bw: 5px; --bc: var(--c); padding-inline-start: var(--bw); box-sizing: content-box; background: var(--bc); }
-    :host([bar="pastel"]) .gt .gf.bar { --bc: color-mix(in srgb, var(--c) 50%, white); } :host([bar="muted"]) .gt .gf.bar { --bc: color-mix(in srgb, var(--c) 60%, #9e9e9e); } .gt.small .gf.bar { --bw: 4px; }
+    @supports (color: color-mix(in srgb, red, blue)) { /* without color-mix the bar keeps its full colour */
+      :host([bar="pastel"]) .gt .gf.bar { --bc: color-mix(in srgb, var(--c) 50%, white); } :host([bar="muted"]) .gt .gf.bar { --bc: color-mix(in srgb, var(--c) 60%, #9e9e9e); } } .gt.small .gf.bar { --bw: 4px; }
     .gf .gb { z-index: 2; }
     .gt .gf.bar.lit::before { content: ""; position: absolute; inset-block: 0; inset-inline-start: var(--bw); width: 1px; z-index: 1; pointer-events: none;
       background: var(--bc); box-shadow: 0 0 calc(var(--s) * .22) calc(var(--s) * .05) color-mix(in srgb, var(--bc) 75%, transparent); }

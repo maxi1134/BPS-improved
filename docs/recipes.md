@@ -383,7 +383,7 @@ bar_color: full        # optional (glance): the confidence bar in full colour, p
 
 The confidence ring glows in its colour (not on faces, whose ring is the
 floor's). Glance has no ring: a bar down the photo's left edge, always full
-height, takes the confidence colour (`bar_color`: `full`, `pastel` or `muted`) and glows over the photo. `ring_style` (not glance) picks how: `arc`, the default, glows along
+height, takes the confidence colour (`bar_color`: `full`, `pastel` or `muted`) and glows over the photo. `pulse_minutes` pulses the bar's glow too. `ring_style` (not glance or faces) picks how: `arc`, the default, glows along
 the filled part only; `comet` brightens along the arc to a lit dot at the
 confidence; `scaled` glows all round, brighter the surer Sextant is (an
 unsure ring barely glows); `plain` has no glow. Someone who changed room in
