@@ -372,13 +372,14 @@ entities:
     person: person.socks
     battery: sensor.socks_sextant_battery   # optional, glance and faces: a red badge at 20% or less
     pronouns: she                           # optional, glance and faces: he, she or they; a room named after them ("Eilee's Room") reads "Her Room" on their own tile (not with precise: true)
-rooms:                 # optional, rooms and rings layouts: shows each room's mode
+rooms:                 # optional, rooms, rings and glance layouts: shows each room's mode
   - binary_sensor.great_room_sextant_occupancy
 mode_in_pill: true     # optional, rings: the mode icon in the time pill, not a badge
 hide_time: true        # optional, rings: no time under each face (with mode_in_pill, the pill keeps the icon)
 ring_style: arc        # optional: arc (default), comet, scaled or plain
 pulse_minutes: 5       # optional: how long the glow pulses after a room change (default 5; 0 never)
 bar_color: full        # optional (glance): the confidence bar in full colour, pastel (washed with white) or muted (greyed)
+mode_style: pill       # optional (glance, with rooms): a person's room mode as a pill beside the room or a badge in the corner
 ```
 
 The confidence ring glows in its colour (not on faces, whose ring is the
@@ -423,7 +424,9 @@ reduce motion keeps it still. Away has no glow.
   "Eilee's Room" is "Bedside Table"), and the other people and dogs (pets with a tracker) in the room ("2h · Office Chair · with
   Michelle"); away, that line is the distance and, beside a town, what the phone is doing ("Driving"). The
   other pets are smaller tiles, `columns` across, their room on up to two
-  lines. A bar down the photo's left edge shows the confidence colour; no device badge. With `height`, the tiles
+  lines. A bar down the photo's left edge shows the confidence colour; no device badge. With `rooms:` and
+  `mode_style`, a person (never a pet) shows their room's mode ("TV", "Gaming"): `pill` puts the icon and
+  word beside the room, `badge` an icon in the tile's corner. With `height`, the tiles
   share it (people's rows taller than pets').
 - `faces`: photos ringed in their floor's colour (grey away), the room under
   each and the name under that; people and dogs above a line, pets below. Each
