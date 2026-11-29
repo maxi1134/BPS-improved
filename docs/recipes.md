@@ -456,10 +456,12 @@ it three times) to the room's own.
 The chip: faces of who is in the room, how long they have been there, and
 the mode's icon. By default the time is how long the people have been in the
 room (the first one still there), and a room with only pets in it shows no
-time. Set `time: anyone` for how long the room has had anyone in it, pets
-included. A pet whose collar has motion slots gets a small moon or
-runner on its face, read from its `*_sextant_pet_location` sensor. An empty room shows how long it has been empty and who was in
-it last (from the recorder). Add the resource
+time. An empty room shows how long since the last person left, even if a pet
+stayed on after them, and who was in it last (from the recorder). Set
+`time: anyone` for the room's own times, pets included: how long it has had
+anyone in it, or been empty of everyone. A pet whose collar has motion slots
+gets a small moon or runner on its face, read from its
+`*_sextant_pet_location` sensor. Add the resource
 `/sextant/v/<version>/sextant-room-chip.js` (JavaScript module), and change the
 version after each update as for the where card. The chip has a visual editor.
 

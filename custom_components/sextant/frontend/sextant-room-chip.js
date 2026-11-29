@@ -5,7 +5,8 @@
  *   type: custom:sextant-room-chip
  *   entity: binary_sensor.kitchen_sextant_occupancy
  *   max: 3                      # faces before "+N"
- *   time: people                # how long the people here have been in it (none with only pets); anyone: the room
+ *   time: people                # how long the people here have been in it (none with only pets), or empty
+ *                               # since the last person left; anyone: the room's own time, pets included
  *
  * Resource: /sextant/v/<version>/sextant-room-chip.js (module); see docs/recipes.md.
  *
@@ -86,7 +87,7 @@ class SextantRoomChip extends LitElement {
     const r = roomChip(this.hass?.states, this._config.entity);
     // Missing or unavailable: not loaded yet, or a proxy (Strimmer) still reconnecting with it. Quiet, not an error.
     if (!r || this.hass.states[this._config.entity].state === "unavailable") return html`<ha-card class="chip warn"><ha-icon icon="mdi:timer-sand"></ha-icon>Waiting for ${this._config.entity}</ha-card>`;
-    const since = r.on && this._config.time !== "anyone" ? r.peopleSince : r.since;
+    const since = this._config.time === "anyone" ? r.since : r.on ? r.peopleSince : r.emptySince ?? r.since;
     const age = since ? fmtFor(Date.now() / 1000 - since) : "";
     if (!r.on) {
       const last = this._last?.length ? this._last.map(firstName).join(", ") : "";
