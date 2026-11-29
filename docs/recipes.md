@@ -376,7 +376,17 @@ rooms:                 # optional, rooms and rings layouts: shows each room's mo
   - binary_sensor.great_room_sextant_occupancy
 mode_in_pill: true     # optional, rings: the mode icon in the time pill, not a badge
 hide_time: true        # optional, rings: no time under each face (with mode_in_pill, the pill keeps the icon)
+ring_style: arc        # optional: arc (default), comet, scaled or plain
+pulse_minutes: 5       # optional: how long the glow pulses after a room change (default 5; 0 never)
 ```
+
+The confidence ring glows in its colour (not on glance or faces, which have
+no confidence ring). `ring_style` picks how: `arc`, the default, glows along
+the filled part only; `comet` brightens along the arc to a lit dot at the
+confidence; `scaled` glows all round, brighter the surer Sextant is (an
+unsure ring barely glows); `plain` has no glow. Someone who changed room in
+the last `pulse_minutes` has a glow that slowly pulses; a device set to
+reduce motion keeps it still. Away has no glow.
 
 - `tiles`: a grid of tiles, room as the headline and the spot under it.
   Someone away gets both lines for their town ("Avon, OH"), the badge shows
