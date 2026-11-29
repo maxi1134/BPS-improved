@@ -5925,6 +5925,7 @@ def _update_person_sensors(hass):
             })
         # Their watches' lock state this cycle; not the held place's snapshot in considered.
         watches_now = {c["ent"]: c["worn"] for c in candidates if c.get("worn") is not None}
+        phones_now = {c["ent"]: c["in_use"] for c in candidates if c.get("in_use") is not None}   # iPhones: in use or locked
         slug = person.split(".", 1)[1]
         sources, ignored = persons_mod.usable_gps(hass.states.get, layout, person, now, gps_stale, _gps_fixes)
         last_heard = max(heard.values()) if heard else None
@@ -6052,6 +6053,7 @@ def _update_person_sensors(hass):
             if suffix == "sextant_person_location":
                 prev = hass.states.get(sensor_id)
                 attrs["watches"] = watches_now
+                attrs["phones"] = phones_now
                 attrs["watches_since"] = watch_adverts.since(_watch_worn, watches_now, now, prev.attributes if prev else None)
                 # Away last cycle (a visit with no arrival): nothing from before carries over.
                 visit = _person_visits.get(person)

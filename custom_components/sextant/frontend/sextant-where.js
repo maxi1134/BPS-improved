@@ -126,6 +126,8 @@ export function whereRows(states, entries, now) {
       conf: typeof shown === "number" ? shown : null,
       level: away || !st || st.state === "unavailable" ? null : confLevel(shown),  // an unavailable sensor keeps its last conf: no ring for it
       via: a.via_class || null, source: a.source || null,
+      // The phone speaking for them says it is in use (true) or locked (false); null for anything else.
+      in_use: a.via_class === "phone" && typeof a.phones?.[a.via] === "boolean" ? a.phones[a.via] : null,
       // A GPS collar: the dog's card even when no tag is heard (via_class comes from the tag, so it is null then).
       roams: pet && (a.via_class === "dog" || !!a.tracker),
       distance: away && typeof a.distance_m === "number" ? a.distance_m : null,
@@ -159,7 +161,8 @@ export function spotIn(spot, room) {
 
 /** The one most precise place for a row: its spot, room, floor, else "Home"; away keeps its away line. */
 export function preciseWhere(r) {
-  return r.away || r.where === "Unavailable" ? r.where : r.spot || r.room || r.floor || "Home";
+  // Without its room beside it a spot keeps the room's words, and drops only the row's own name ("Socks Basket" is Basket for Socks).
+  return r.away || r.where === "Unavailable" ? r.where : (r.spot && spotIn(r.spot, r.name)) || ownRoom(r.room, r.name, r.pronouns) || r.floor || "Home";
 }
 
 /** The mode of the room a row is in, from the listed room occupancy sensors: the one for its room,
