@@ -114,7 +114,7 @@ class SextantRoomChip extends LitElement {
     .fw > .face { margin-left: 0; } /* the wrapper overlaps, as a bare face does */
     .fw .act { position: absolute; right: -3px; bottom: -2px; width: 13px; height: 13px; border-radius: 50%; display: grid; place-items: center; color: #fff;
       --mdc-icon-size: 9px; border: 1.5px solid var(--ha-card-background, var(--card-background-color)); background: var(--indigo-color, #3f51b5); }
-    .fw .act.moving { background: var(--teal-color, #009688); }
+    .fw .act.moving, .fw .act.shake { background: var(--teal-color, #009688); } .fw .act.fall { background: var(--orange-color, #ff9800); }
     .face.pet { background: var(--amber-color, #ffc107); color: #000; }
     .face.more { background: var(--secondary-background-color); color: var(--secondary-text-color); font-size: 11px; }
     .mode { color: var(--amber-color, #ffc107); }

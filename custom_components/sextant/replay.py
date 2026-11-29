@@ -84,7 +84,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
     moved = {}   # the replay's own _last_moving
 
     def still_hold(ent, activity, t, lay):
-        if activity == "moving":
+        if activity not in (None, "still"):   # moving, shake or fall
             moved[ent] = t
         return (activity == "still" and bool(core._tuning(lay, "motion_hold"))
                 and t - moved.get(ent, t) >= core._tuning(lay, "motion_settle_secs"))

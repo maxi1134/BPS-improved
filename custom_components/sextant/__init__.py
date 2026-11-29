@@ -611,7 +611,10 @@ def _shown(entity, activity, now):
 
 
 def _activity(entity, beacon):
-    """"still" or "moving" for a tag with motion slots, from this cycle's beacon; else None.
+    """"still", "moving", "shake" or "fall" for a tag with motion slots, from this cycle's beacon; else None.
+
+    A Holy-IoT collar whose frames are in tag_battery.SLOTS says which: Fall over Shake over still.
+    Any other is learned:
 
     A collar with motion slots (Holy-IoT: Shake, Fall) sends its own minor
     while one is triggered, and its resting slot's minor otherwise. A tag
@@ -631,6 +634,11 @@ def _activity(entity, beacon):
         halved = {minor: c // 2 for minor, c in counts.items() if c > 1}
         counts.clear()
         counts.update(halved)
+    if (beacon or {}).get("holy"):
+        kinds = {tag_battery.SLOTS.get(tuple(f)) for f in beacon.get("slots") or ()}
+        for kind in ("fall", "shake", "still"):
+            if kind in kinds:
+                return kind
     if len(counts) < 2:
         return None
     still = counts.most_common(1)[0][0]
@@ -644,7 +652,7 @@ def _still_hold(entity, activity, now, layout):
     election has followed it there (Leela, pantry to Morning Room: still 26 s
     before the switch), and holding then would keep her in the room she left.
     """
-    if activity == "moving":
+    if activity not in (None, "still"):   # moving, shake or fall
         _last_moving[entity] = now
     return (activity == "still" and bool(_tuning(layout, "motion_hold"))
             and now - _last_moving.get(entity, now) >= _tuning(layout, "motion_settle_secs"))

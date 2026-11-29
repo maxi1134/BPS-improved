@@ -7,6 +7,7 @@ from sextant import sensor as sensor_mod
 from sextant import tag_battery as tb
 
 HOLY = "0000180a-0000-1000-8000-00805f9b34fb"
+M = 0xAC65   # the test frames' major
 
 
 def test_level_reads_holy_iot_and_the_standard_battery_service():
@@ -49,12 +50,13 @@ def test_beacons_now_reads_each_collars_ibeacon_minor(monkeypatch):
     monkeypatch.setitem(sys.modules, "homeassistant.components.bluetooth", bluetooth)
     monkeypatch.setattr(comps, "bluetooth", bluetooth, raising=False)
     devices = {"da:36:ee:88:7b:da": {"slug": "leela"}, "aa:bb:cc:dd:ee:ff": {"slug": "phone"}}
-    tb.SEEN["DA:36:EE:88:7B:DA"] = {1, 3}   # heard between cycles
-    assert tb.beacons_now(None, devices, now_mono=100.0) == {"leela": {"minors": {"65535": 2}, "age": 2.0, "seen": [1, 2, 3]}}
+    tb.SEEN["DA:36:EE:88:7B:DA"] = {(M, 1), (M, 3)}   # heard between cycles
+    assert tb.beacons_now(None, devices, now_mono=100.0) == {"leela": {
+        "minors": {"65535": 2}, "age": 2.0, "seen": [1, 2, 3], "slots": [[M, 1], [M, 2], [M, 3]]}}
     assert tb.beacons_now(None, devices, now_mono=100.0)["leela"]["seen"] == [2]   # read once
     infos["DA:36:EE:88:7B:DA"] = NS(service_data={}, manufacturer_data={}, time=99.0)   # a scan response replaced it
-    tb.SEEN["DA:36:EE:88:7B:DA"] = {3}
-    assert tb.beacons_now(None, devices, now_mono=100.0) == {"leela": {"minors": {}, "age": 1.0, "seen": [3]}}
+    tb.SEEN["DA:36:EE:88:7B:DA"] = {(M, 3)}
+    assert tb.beacons_now(None, devices, now_mono=100.0) == {"leela": {"minors": {}, "age": 1.0, "seen": [3], "slots": [[M, 3]]}}
     # Out of hearing: the cached Shake frame is not heard again every cycle, so it cannot say "moving" for ever.
     infos["DA:36:EE:88:7B:DA"] = NS(service_data={}, manufacturer_data={65535: shake}, time=10.0)
     assert "seen" not in tb.beacons_now(None, devices, now_mono=100.0)["leela"]
@@ -68,13 +70,13 @@ def test_the_frame_log_writes_a_line_each_time_a_collars_minor_changes():
     assert tb.COLLARS == {"DA:36:EE:88:7B:DA": "leela"}
     last = {}
     adv = lambda data, addr="da:36:ee:88:7b:da": NS(address=addr, manufacturer_data=data, source="p1", rssi=-70)
-    assert tb.frame_row(adv({65535: still}), last, 1.0) == {"t": 1.0, "e": "leela", "minor": 0x2A12, "was": None, "src": "p1", "rssi": -70}
+    assert tb.frame_row(adv({65535: still}), last, 1.0) == {"t": 1.0, "e": "leela", "major": M, "minor": 0x2A12, "was": None, "src": "p1", "rssi": -70}
     assert tb.frame_row(adv({65535: still, 76: b"\x10\x05"}), last, 2.0) is None    # same minor
     assert tb.frame_row(adv({65535: shake}), last, 3.0)["was"] == 0x2A12
     assert tb.frame_row(adv({}), last, 4.0) is None                                  # no frame
     assert tb.frame_row(adv({65535: still}, "AA:BB:CC:DD:EE:FF"), last, 5.0) is None # not a collar
-    assert last == {"DA:36:EE:88:7B:DA": 2}
-    assert tb.SEEN["DA:36:EE:88:7B:DA"] == {0x2A12, 2}
+    assert last == {"DA:36:EE:88:7B:DA": (M, 2)}
+    assert tb.SEEN["DA:36:EE:88:7B:DA"] == {(M, 0x2A12), (M, 2)}
     tb.watch({})   # no longer tracked: its pending minors go
     assert tb.SEEN == {}
 
@@ -120,9 +122,9 @@ def test_a_collar_is_heard_from_every_receiver_not_only_the_one_ha_keeps(monkeyp
     subs[leela](adv({65535: one}, 99.0, "weak", raw(one)))
     subs[leela](adv({65535: shake}, 98.0, "late", raw(shake)))    # a real Shake heard late: motion, but not the newest
     subs[leela](adv({65535: shake}, 99.5, "strong", bytes([2, 1, 6])))   # a scan response: merged Shake, no frame in it
-    assert tb.FRESH[leela] == (1, 99.0)
+    assert tb.FRESH[leela] == ((M, 1), 99.0)
     infos[leela].time = 99.8   # the kept advert renewed by that scan response still holds the old Shake
-    assert tb.beacons_now(hass, devices, now_mono=100.0) == {"leela": {"minors": {"65535": 1}, "age": 1.0, "seen": [1, 2]}}
+    assert tb.beacons_now(hass, devices, now_mono=100.0) == {"leela": {"minors": {"65535": 1}, "age": 1.0, "seen": [1, 2], "slots": [[M, 1], [M, 2]]}}
     tb.beacons_now(hass, devices, now_mono=101.0)
     assert list(subs) == [leela]   # subscribed once
     stop()
@@ -133,14 +135,38 @@ def test_a_collar_is_heard_from_every_receiver_not_only_the_one_ha_keeps(monkeyp
     assert tb._SUBS == {}
 
 
-def test_packet_minor_reads_this_packets_frame_only():
+def test_packet_frame_reads_this_packets_frame_only():
     still = bytes.fromhex("0215decafbadfeedfacef00dda36ee887bdaac652a12c5")
     packet = bytes([2, 1, 6, 3, 0x03, 0x0A, 0x18, 26, 0xFF, 0xFF, 0xFF]) + still
-    assert tb.packet_minor(NS(raw=packet, manufacturer_data={})) == 0x2A12
-    assert tb.packet_minor(NS(raw=bytes([2, 1, 6]), manufacturer_data={65535: still})) is None   # scan response
-    assert tb.packet_minor(NS(raw=bytes([26, 0xFF, 0x4C, 0x00]) + still, manufacturer_data={})) is None   # Apple's company
-    assert tb.packet_minor(NS(raw=bytes([30, 0xFF]), manufacturer_data={})) is None   # cut short
-    assert tb.packet_minor(NS(raw=None, manufacturer_data={65535: still})) == 0x2A12  # no raw bytes: the merged frame
+    assert tb.packet_frame(NS(raw=packet, manufacturer_data={})) == (M, 0x2A12)
+    assert tb.packet_frame(NS(raw=bytes([2, 1, 6]), manufacturer_data={65535: still})) is None   # scan response
+    assert tb.packet_frame(NS(raw=bytes([26, 0xFF, 0x4C, 0x00]) + still, manufacturer_data={})) is None   # Apple's company
+    assert tb.packet_frame(NS(raw=bytes([30, 0xFF]), manufacturer_data={})) is None   # cut short
+    assert tb.packet_frame(NS(raw=None, manufacturer_data={65535: still})) == (M, 0x2A12)  # no raw bytes: the merged frame
+
+
+def test_a_holy_iot_collar_is_marked_and_stays_marked(monkeypatch):
+    """Leela's collar: frames under 0xFFFF, and a scan response (0x180A) that repeats her MAC.
+    Only some adverts carry the scan response, so once seen it is kept."""
+    import homeassistant.components as comps
+    monkeypatch.setattr(tb, "HOLY", set())
+    monkeypatch.setattr(tb, "SEEN", {})
+    one = bytes.fromhex("0215decafbadfeedfacef00dda36ee887bda2a120001c5")   # her real slot 1: major 10770, minor 1
+    assert tb.ibeacon_frames({65535: one}) == {"65535": (10770, 1)}
+    leela = "DA:36:EE:88:7B:DA"
+    infos = {leela: NS(service_data={HOLY: bytes.fromhex("01da36ee887bda0464")}, manufacturer_data={65535: one}, time=99.0)}
+    bluetooth = NS(async_last_service_info=lambda h, a, c: infos.get(a))
+    monkeypatch.setitem(sys.modules, "homeassistant.components.bluetooth", bluetooth)
+    monkeypatch.setattr(comps, "bluetooth", bluetooth, raising=False)
+    devices = {leela.lower(): {"slug": "leela"}}
+    assert tb.beacons_now(None, devices, now_mono=100.0)["leela"] == {
+        "minors": {"65535": 1}, "age": 1.0, "seen": [1], "slots": [[10770, 1]], "holy": True}
+    infos[leela].service_data = {}   # an advert without the scan response
+    assert tb.beacons_now(None, devices, now_mono=100.0)["leela"]["holy"] is True
+    # Another tag's 0x180A without the MAC in it is not Holy-IoT's.
+    assert not tb.is_holy_iot({HOLY: bytes.fromhex("01aabbccddeeff0464")}, leela)
+    tb.watch({})
+    assert tb.HOLY == set()
 
 
 def test_a_collar_no_longer_tracked_stops_being_heard(monkeypatch):
