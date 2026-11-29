@@ -453,10 +453,15 @@ dashboard view. Each takes the room's occupancy sensor; copy the block and
 change every `binary_sensor.kitchen_sextant_occupancy` in it (the chips name
 it three times) to the room's own.
 
-The chip: faces of who is in the room, how long it has been on, and the
-mode's icon. A pet whose collar has motion slots gets a small moon or
-runner on its face, read from its `*_sextant_pet_location` sensor. An empty room shows how long it has been empty and who was in
-it last (from the recorder). Add the resource
+The chip: faces of who is in the room, how long they have been there, and
+the mode's icon. By default the time is how long the people have been in the
+room (the first one still there), and a room with only pets in it shows no
+time. An empty room shows how long since the last person left, even if a pet
+stayed on after them, and who was in it last (from the recorder). Set
+`time: anyone` for the room's own times, pets included: how long it has had
+anyone in it, or been empty of everyone. A pet whose collar has motion slots
+gets a small moon or runner on its face, read from its
+`*_sextant_pet_location` sensor. Add the resource
 `/sextant/v/<version>/sextant-room-chip.js` (JavaScript module), and change the
 version after each update as for the where card. The chip has a visual editor.
 
@@ -464,6 +469,7 @@ version after each update as for the where card. The chip has a visual editor.
 type: custom:sextant-room-chip
 entity: binary_sensor.kitchen_sextant_occupancy
 max: 3          # faces before "+N"
+time: people    # or anyone: the room's time, pets included
 ```
 
 Mushroom chips for a view's chip row: who is in the room ("2 people · 1

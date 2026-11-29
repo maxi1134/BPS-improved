@@ -289,6 +289,20 @@ test("roomChip lists people before pets with their person pictures; lastOccupant
   const r = roomChip(states, "binary_sensor.kitchen_sextant_occupancy");
   assert.deepEqual(r.faces, [{ name: "Michelle Bauer", pet: false, picture: "/api/image/m", activity: null }, { name: "Socks", pet: true, picture: null, sensor: "sensor.socks_sextant_pet_location", activity: null }]);
   assert.equal(r.on, true); assert.equal(r.mode, "Cooking"); assert.equal(r.since, Date.parse("2026-11-27T10:00:00Z") / 1000);
+  assert.equal(r.peopleSince, r.since);   // no location or people sensor: the room's time
+  states["sensor.michelle_bauer_sextant_person_location"] = { state: "Kitchen", attributes: { since: 1795000000 } };
+  states["binary_sensor.kitchen_sextant_occupancy"].attributes.people.push("Jack");
+  states["sensor.jack_sextant_person_location"] = { state: "Kitchen", attributes: { since: 1795003600 } };
+  assert.equal(roomChip(states, "binary_sensor.kitchen_sextant_occupancy").peopleSince, 1795000000);   // the first still here
+  // Both just home: no since yet, so the people sensor's time stands in.
+  delete states["sensor.michelle_bauer_sextant_person_location"].attributes.since;
+  delete states["sensor.jack_sextant_person_location"].attributes.since;
+  states["binary_sensor.kitchen_sextant_people_occupancy"] = { state: "on", attributes: { since: "2026-11-27T11:00:00+00:00" } };
+  assert.equal(roomChip(states, "binary_sensor.kitchen_sextant_occupancy").peopleSince, Date.parse("2026-11-27T11:00:00Z") / 1000);
+  assert.equal(roomChip(states, "binary_sensor.kitchen_sextant_occupancy").emptySince, null);
+  // Everyone gone, the cat stayed: empty of people since the people sensor turned off.
+  states["binary_sensor.kitchen_sextant_people_occupancy"] = { state: "off", attributes: { since: "2026-11-27T12:00:00+00:00" } };
+  assert.equal(roomChip(states, "binary_sensor.kitchen_sextant_occupancy").emptySince, Date.parse("2026-11-27T12:00:00Z") / 1000);
   assert.equal(roomChip(states, "binary_sensor.nope"), null);
   assert.deepEqual([fmtFor(59), fmtFor(720), fmtFor(5280), fmtFor(3 * 86400)], ["0m", "12m", "1h 28m", "3d"]);
   assert.deepEqual(lastOccupants([{ a: { people: ["Jack"] } }, { a: { people: ["Michelle"], pets: ["Meg"] } }, { a: { people: [], pets: [] } }]), ["Michelle", "Meg"]);

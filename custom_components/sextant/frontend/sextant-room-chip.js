@@ -5,6 +5,8 @@
  *   type: custom:sextant-room-chip
  *   entity: binary_sensor.kitchen_sextant_occupancy
  *   max: 3                      # faces before "+N"
+ *   time: people                # how long the people here have been in it (none with only pets), or empty
+ *                               # since the last person left; anyone: the room's own time, pets included
  *
  * Resource: /sextant/v/<version>/sextant-room-chip.js (module); see docs/recipes.md.
  *
@@ -28,7 +30,7 @@ class SextantRoomChip extends LitElement {
 
   setConfig(config) {
     if (!config?.entity) throw new Error("Set entity to a room's Sextant occupancy sensor");
-    this._config = { max: 3, ...config };
+    this._config = { max: 3, time: "people", ...config };
   }
 
   getCardSize() { return 1; }
@@ -85,7 +87,8 @@ class SextantRoomChip extends LitElement {
     const r = roomChip(this.hass?.states, this._config.entity);
     // Missing or unavailable: not loaded yet, or a proxy (Strimmer) still reconnecting with it. Quiet, not an error.
     if (!r || this.hass.states[this._config.entity].state === "unavailable") return html`<ha-card class="chip warn"><ha-icon icon="mdi:timer-sand"></ha-icon>Waiting for ${this._config.entity}</ha-card>`;
-    const age = r.since ? fmtFor(Date.now() / 1000 - r.since) : "";
+    const since = this._config.time === "anyone" ? r.since : r.on ? r.peopleSince : r.emptySince ?? r.since;
+    const age = since ? fmtFor(Date.now() / 1000 - since) : "";
     if (!r.on) {
       const last = this._last?.length ? this._last.map(firstName).join(", ") : "";
       return html`<ha-card class="chip off" role="button" tabindex="0" @click=${this._open} @keydown=${this._key} title="${r.room}: empty">
@@ -146,9 +149,10 @@ class SextantRoomChipEditor extends LitElement {
     const schema = [
       { name: "entity", required: true, selector: { select: { mode: "dropdown", options: entityOptions(this.hass.states, (id) => /^binary_sensor\..+_sextant_occupancy$/.test(id), (id, s) => s.attributes.room || id, [c.entity]) } } },
       { name: "max", selector: { number: { min: 1, max: 10, mode: "box" } } },
+      { name: "time", selector: { select: { mode: "dropdown", options: [{ value: "people", label: "People: how long they have been here" }, { value: "anyone", label: "Anyone: how long the room has had anyone, pets too" }] } } },
     ];
-    return html`<ha-form .hass=${this.hass} .data=${{ entity: c.entity || "", max: c.max ?? 3 }} .schema=${schema}
-      .computeLabel=${(s) => ({ entity: "Room", max: "Faces before +N" })[s.name]} @value-changed=${this._changed}></ha-form>`;
+    return html`<ha-form .hass=${this.hass} .data=${{ entity: c.entity || "", max: c.max ?? 3, time: c.time || "people" }} .schema=${schema}
+      .computeLabel=${(s) => ({ entity: "Room", max: "Faces before +N", time: "Time shown" })[s.name]} @value-changed=${this._changed}></ha-form>`;
   }
 
   static styles = css`.wait { padding: 16px; color: var(--secondary-text-color); }`;
