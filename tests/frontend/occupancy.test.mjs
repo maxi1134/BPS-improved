@@ -289,6 +289,11 @@ test("roomChip lists people before pets with their person pictures; lastOccupant
   const r = roomChip(states, "binary_sensor.kitchen_sextant_occupancy");
   assert.deepEqual(r.faces, [{ name: "Michelle Bauer", pet: false, picture: "/api/image/m", activity: null }, { name: "Socks", pet: true, picture: null, sensor: "sensor.socks_sextant_pet_location", activity: null }]);
   assert.equal(r.on, true); assert.equal(r.mode, "Cooking"); assert.equal(r.since, Date.parse("2026-11-27T10:00:00Z") / 1000);
+  assert.equal(r.peopleSince, null);   // no location sensor for Michelle
+  states["sensor.michelle_bauer_sextant_person_location"] = { state: "Kitchen", attributes: { since: 1795000000 } };
+  states["binary_sensor.kitchen_sextant_occupancy"].attributes.people.push("Jack");
+  states["sensor.jack_sextant_person_location"] = { state: "Kitchen", attributes: { since: 1795003600 } };
+  assert.equal(roomChip(states, "binary_sensor.kitchen_sextant_occupancy").peopleSince, 1795000000);   // the first still here
   assert.equal(roomChip(states, "binary_sensor.nope"), null);
   assert.deepEqual([fmtFor(59), fmtFor(720), fmtFor(5280), fmtFor(3 * 86400)], ["0m", "12m", "1h 28m", "3d"]);
   assert.deepEqual(lastOccupants([{ a: { people: ["Jack"] } }, { a: { people: ["Michelle"], pets: ["Meg"] } }, { a: { people: [], pets: [] } }]), ["Michelle", "Meg"]);

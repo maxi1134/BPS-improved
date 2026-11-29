@@ -293,7 +293,8 @@ export function askStrimmer(conn) {
 }
 
 /** A room chip's facts from the room's sensor: faces (people first, with their person entity's picture),
- *  when it last turned on or off, and the mode. Null when the sensor is missing. */
+ *  when it last turned on or off, when the first person still here came in (peopleSince), and the mode.
+ *  Null when the sensor is missing. */
 export function roomChip(states, entity) {
   const s = states?.[entity];
   if (!s) return null;
@@ -303,7 +304,10 @@ export function roomChip(states, entity) {
   const faces = [...(a.people || []).map((name) => ({ name, pet: false })), ...(a.pets || []).map((name) => ({ name, pet: true }))]
     .map((f) => ({ ...f, picture: pic(f.name), ...(f.pet && { sensor: `sensor.${slug(f.name)}_sextant_pet_location` }) }))
     .map((f) => ({ ...f, activity: f.sensor ? activityOf(states[f.sensor]?.attributes) : null }));
-  return { room: a.room ?? entity, on: s.state === "on", faces, since: Date.parse(a.since) / 1000 || null, mode: a.mode || null };
+  // The longest any person here has been in the room (their location sensor's since), for time: people.
+  const peopleSince = Math.min(...(a.people || []).map((name) => states[`sensor.${slug(name)}_sextant_person_location`]?.attributes?.since).filter((t) => typeof t === "number"));
+  return { room: a.room ?? entity, on: s.state === "on", faces, since: Date.parse(a.since) / 1000 || null,
+    peopleSince: Number.isFinite(peopleSince) ? peopleSince : null, mode: a.mode || null };
 }
 
 /** A short how-long: "12m", "1h 28m", "3d". */
