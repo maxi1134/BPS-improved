@@ -1,5 +1,7 @@
 """A tag's battery level from its adverts (sextant.tag_battery) and its sensor."""
 import sys
+
+import pytest
 from types import SimpleNamespace as NS
 
 import sextant  # noqa: F401
@@ -7,6 +9,11 @@ from sextant import sensor as sensor_mod
 from sextant import tag_battery as tb
 
 HOLY = "0000180a-0000-1000-8000-00805f9b34fb"
+
+
+@pytest.fixture(autouse=True)
+def _no_holy_iot_yet(monkeypatch):
+    monkeypatch.setattr(tb, "HOLY", set())   # never cleared in use, so each test starts empty
 M = 0xAC65   # the test frames' major
 
 
