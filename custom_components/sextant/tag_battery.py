@@ -191,6 +191,8 @@ def frame_row(info, last: dict, now: float):
     address = str(info.address).upper()
     slug = COLLARS.get(address)
     frame = packet_frame(info)
+    if slug is not None and is_holy_iot(getattr(info, "service_data", None), address):
+        HOLY.add(address)   # often a scan response, which carries no frame
     if slug is None or frame is None:
         return None
     SEEN.setdefault(address, set()).add(frame)
@@ -199,7 +201,7 @@ def frame_row(info, last: dict, now: float):
     if last.get(address) == frame:
         return None
     was = last.get(address)
-    row = {"t": round(now, 2), "e": slug, "major": frame[0], "minor": frame[1], "was": was and was[1],
+    row = {"t": round(now, 2), "e": slug, "major": frame[0], "minor": frame[1], "was": was and was[1], "was_major": was and was[0],
            "src": info.source, "rssi": info.rssi}
     last[address] = frame
     return row

@@ -70,10 +70,12 @@ def test_the_frame_log_writes_a_line_each_time_a_collars_minor_changes():
     assert tb.COLLARS == {"DA:36:EE:88:7B:DA": "leela"}
     last = {}
     adv = lambda data, addr="da:36:ee:88:7b:da": NS(address=addr, manufacturer_data=data, source="p1", rssi=-70)
-    assert tb.frame_row(adv({65535: still}), last, 1.0) == {"t": 1.0, "e": "leela", "major": M, "minor": 0x2A12, "was": None, "src": "p1", "rssi": -70}
+    assert tb.frame_row(adv({65535: still}), last, 1.0) == {"t": 1.0, "e": "leela", "major": M, "minor": 0x2A12, "was": None, "was_major": None, "src": "p1", "rssi": -70}
     assert tb.frame_row(adv({65535: still, 76: b"\x10\x05"}), last, 2.0) is None    # same minor
     assert tb.frame_row(adv({65535: shake}), last, 3.0)["was"] == 0x2A12
     assert tb.frame_row(adv({}), last, 4.0) is None                                  # no frame
+    scan = NS(address="da:36:ee:88:7b:da", manufacturer_data={}, service_data={HOLY: bytes.fromhex("01da36ee887bda0464")})
+    assert tb.frame_row(scan, last, 4.5) is None and "DA:36:EE:88:7B:DA" in tb.HOLY  # a scan response marks it Holy-IoT
     assert tb.frame_row(adv({65535: still}, "AA:BB:CC:DD:EE:FF"), last, 5.0) is None # not a collar
     assert last == {"DA:36:EE:88:7B:DA": (M, 2)}
     assert tb.SEEN["DA:36:EE:88:7B:DA"] == {(M, 0x2A12), (M, 2)}
@@ -170,7 +172,7 @@ def test_a_holy_iot_collar_is_marked_and_stays_marked(monkeypatch):
 
 
 def test_a_collar_no_longer_tracked_stops_being_heard(monkeypatch):
-    monkeypatch.setattr(tb, "FRESH", {"DA:36:EE:88:7B:DA": (1, 5.0)})
+    monkeypatch.setattr(tb, "FRESH", {"DA:36:EE:88:7B:DA": ((M, 1), 5.0)})
     cancelled = []
     monkeypatch.setattr(tb, "_SUBS", {"DA:36:EE:88:7B:DA": lambda: cancelled.append(1), "AA:BB:CC:DD:EE:FF": None})
     tb.watch({})
