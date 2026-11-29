@@ -129,6 +129,14 @@ for the thing its owner's location is being read from, an hourglass while
 it is late, a ghost once it is away, and a lock on a watch that says it is
 locked (off a wrist, so it does not place its owner).
 
+In a thing's details, a lock beside the room means it is held there because it
+has been still, and a locked door means the door shut with it inside. A door
+opened and shut again between two updates is never seen open, so a pet that
+slipped out can stay "in" that room. An administrator's **Release** button beside
+the room lets go of both, and the next update places the thing afresh. The same
+is the `sextant.release` action and each thing's Release button in Home
+Assistant ([automation](automation.md#services)).
+
 ## Grouped by person
 
 With more than eight things, a **Find a thing** box above the list narrows

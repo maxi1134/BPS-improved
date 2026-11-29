@@ -1897,7 +1897,8 @@ class SextantLive extends LitElement {
                 <button class="iconbtn" title="Close" aria-label="Close" @click=${() => this._select(null)}><ha-icon icon="mdi:close"></ha-icon></button>
               </span></h4>
             <dl>
-              <dt>Room</dt><dd>${sel.zone} ${sel.zone_locked ? html`<ha-icon icon="mdi:lock" title="stationary lock: still for a while, so the room holds"></ha-icon>` : nothing}</dd>
+              <dt>Room</dt><dd>${sel.zone} ${sel.zone_locked ? html`<ha-icon icon="mdi:lock" title="stationary lock: still for a while, so the room holds"></ha-icon>` : nothing}${sel.shut_in ? html`<ha-icon icon="mdi:door-closed-lock" title=${`shut in: the door closed with ${this._label(sel.ent)} inside, so the room and floor hold until it opens`}></ha-icon>` : nothing}
+                ${this._isAdmin() && !sel.robot ? uiIconButton({ icon: "mdi:lock-open-variant-outline", title: `Release ${this._label(sel.ent)}: let go of the room and floor ${this._pn(sel.ent).subj} ${this._pn(sel.ent).is} held in (a room lock, or a door Sextant never saw open), so the next update places ${this._pn(sel.ent).obj} afresh`, onClick: () => this._release(sel.ent) }) : nothing}</dd>
               <dt>Spot</dt><dd>${sel.sub_zone && sel.sub_zone !== "unknown" ? sel.sub_zone : "—"}</dd>
               <dt>Floor</dt><dd>${sel.floor}</dd>
               ${sel.robot ? html`<dt>Placed from</dt><dd>its own map <span class="muted small">(${this.hass?.states?.[sel.robot]?.state || sel.robot_state || "unknown"}; the map fits this floor to ${fmtLen(sel.rms_m, this.hass)})</span></dd>` : html`<dt>Proxies</dt><dd>${sel.radii?.length ?? 0} in the solve${sel.anchor ? html`<br><span class="pill ok" title=${`one proxy reads ${this._label(sel.ent)} within arm's reach and no other comes close: placed on that proxy`}>anchored to ${proxyName(this.data, sel.anchor)}</span>` : nothing}${sel.radar ? html`<br><span class="pill ok" title=${`an mmWave sensor sees someone where Bluetooth puts ${this._label(sel.ent)}: placed on the radar's target, to a few tens of centimetres`}>placed by ${sel.radar}</span>` : nothing}</dd>`}
@@ -2073,6 +2074,12 @@ class SextantLive extends LitElement {
     toast(this, r.tracked ? `${name}: last sighting and history forgotten; ${pn.subj} will be back when heard` : `${name} forgotten${r.settings_dropped?.length ? " - settings removed too" : ""}`, 6000);
     this._select(null);
     this.dispatchEvent(new CustomEvent("layout-changed"));
+  }
+
+  /** Let a thing go from a room or floor it is wrongly held in (release_thing). */
+  async _release(ent) {
+    const r = await callWS(this, this.hass, { type: "sextant/thing/release", entity: ent });
+    if (r) toast(this, `${this._label(ent)} released: placed afresh at the next update`, 5000);
   }
 
   _renderTruth(sel) {

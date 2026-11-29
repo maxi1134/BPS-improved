@@ -277,7 +277,7 @@ def _install_homeassistant_stubs():
         "homeassistant.core", HomeAssistant=object, ServiceCall=object, callback=lambda f: f,
         ServiceResponse=dict, SupportsResponse=types.SimpleNamespace(NONE="none", ONLY="only", OPTIONAL="optional"),
     )
-    _module("homeassistant.exceptions", HomeAssistantError=Exception)
+    _module("homeassistant.exceptions", HomeAssistantError=Exception, Unauthorized=type("Unauthorized", (Exception,), {"__init__": lambda self, **kw: Exception.__init__(self, kw)}))
     # `from homeassistant.helpers import config_validation as cv` reads the
     # attribute off the parent package (like panel_custom above).
     helpers.config_validation = _module(
@@ -305,6 +305,7 @@ def _install_homeassistant_stubs():
     _module("homeassistant.components.binary_sensor", BinarySensorEntity=type("BinarySensorEntity", (), {}),
             BinarySensorDeviceClass=types.SimpleNamespace(OCCUPANCY="occupancy"))
     _module("homeassistant.components.switch", SwitchEntity=type("SwitchEntity", (), {}))
+    _module("homeassistant.components.button", ButtonEntity=type("ButtonEntity", (), {}))
     _module("homeassistant.helpers.entity", DeviceInfo=dict)
 
     class _RestoreEntity:
