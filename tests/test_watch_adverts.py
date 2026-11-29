@@ -118,6 +118,8 @@ def test_a_thing_whose_sensors_were_renamed_reads_the_tracker_on_their_device(mo
               "device_tracker.other": NS(attributes={"current_address": "AA"})}
     hass = NS(states=NS(get=states.get))
     assert wa.in_use_now(hass, "m_phone", 60) is True
+    states["device_tracker.m_phone"] = NS(attributes={})   # a tracker by the thing's name, with no address
+    assert wa.in_use_now(hass, "m_phone", 60) is True
     assert wa.in_use_now(hass, "other_phone", 60) is None   # a distance sensor not Private BLE Device's
     assert wa.in_use_now(hass, "nobody", 60) is None
 

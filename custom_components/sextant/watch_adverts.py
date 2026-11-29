@@ -77,8 +77,8 @@ def _tracker(hass, ent: str):
     were renamed (Michelle's sensor.private_ble_michelle_phone_* beside
     device_tracker.private_ble_device_michelle_new_iphone) the tracker on the same device."""
     st = hass.states.get(f"device_tracker.{ent}")
-    if st is not None:
-        return st
+    if st is not None and st.attributes.get("current_address"):
+        return st   # one with no address (a Bermuda tracker by that name) says nothing: try the device
     try:
         from homeassistant.helpers import entity_registry as er
         reg = er.async_get(hass)
