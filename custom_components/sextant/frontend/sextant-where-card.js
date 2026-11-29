@@ -206,8 +206,7 @@ class SextantWhereCard extends LitElement {
     const dogs = pets.filter((r) => r.roams), rest = pets.filter((r) => !r.roams);
     const withChip = (r) => {
       const w = company.get(r.id) || [];
-      const text = `with ${joinNames(w.map((x) => x.name))}`;
-      return w.length ? html`<span class="with"><span>${text}</span></span>` : nothing;
+      return w.length ? html`<span class="with" title=${`with ${joinNames(w.map((x) => x.name))}`}>${w.map((x) => html`<span>${x.name}</span>`)}</span>` : nothing;
     };
     const where = (r) => r.away ? this._where(r) : r.spot || r.where;
     const dog = (r) => {
@@ -382,9 +381,9 @@ class SextantWhereCard extends LitElement {
 
     .ring.xl { --s: 76px; } /* the pets layout: every pet as big as the dog, to read a face */
     @supports (width: 1cqw) { .ptile .ring.xl { --s: min(76px, 36cqw); } } /* a narrow tile (two across a phone) keeps room for the name; without cqw it stays 76px */
-    /* Wraps so every name is readable; the colour is on the inline span so it hugs each line, not the tile's width. */
-    .with { align-self: flex-start; margin-top: 3px; max-width: 100%; font-size: 12px; line-height: 20px; overflow-wrap: break-word; text-wrap: balance; }
-    .with > span { padding: 2px 8px; border-radius: 10px; -webkit-box-decoration-break: clone; box-decoration-break: clone;
+    /* A pill per person; they wrap onto more lines when the tile is narrow. */
+    .with { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; max-width: 100%; font-size: 12px; line-height: 16px; }
+    .with > span { padding: 2px 8px; border-radius: 10px; min-width: 0; overflow-wrap: anywhere;
       color: color-mix(in srgb, var(--blue-color, #2196f3) 45%, var(--primary-text-color)); background: color-mix(in srgb, var(--blue-color, #2196f3) 15%, transparent); }
     .dog { display: flex; gap: 14px; align-items: center; width: 100%; min-width: 0; }
     .dog + .dog { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--divider-color); }
