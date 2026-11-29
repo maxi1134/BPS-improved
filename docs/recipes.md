@@ -400,10 +400,9 @@ hide_time: true        # optional, rings: no time under each face (with mode_in_
   away (pick its `*_current_place_address` sensor as `place`) with the
   distance from home, and a badge for how she was placed (Bluetooth, Wi-Fi,
   GPS). The other pets
-  are tiles, two across, with their spot or room and the time there. People listed are not
+  are tiles, two across, with a photo as large as the dog's (smaller when the card is narrow) and their spot or room and the time there. People listed are not
   drawn; a pet in the same room as one, both placed at least Likely (an amber
-  or green ring, a live fix), shows their face on its photo (up to two, overlapping, the right-hand one in
-  front) and "with David and Michelle" under it.
+  or green ring, a live fix), shows "with David and Michelle" under it.
 - `glance`: for a wall panel, read from across the room. People and dogs get
   a wide tile each, with a square photo the tile's height along its left edge,
   then the name, the room large, and a line under it with the time there, the

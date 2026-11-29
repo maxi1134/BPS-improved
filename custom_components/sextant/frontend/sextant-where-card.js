@@ -68,7 +68,7 @@ class SextantWhereCard extends LitElement {
     if (this._config?.layout === "pets") {
       const rows = this.hass ? whereRows(this.hass.states, this._config.entities, Date.now() / 1000).filter((r) => r.pet) : [];
       const dogs = rows.filter((r) => r.roams).length;
-      return dogs * 2 + Math.ceil((this.hass ? rows.length - dogs : n) / (this._config.columns || 2)) * 1.3;
+      return dogs * 2.4 + Math.ceil((this.hass ? rows.length - dogs : n) / (this._config.columns || 2)) * 2;
     }
     return { tiles: Math.ceil(n / (this._config.columns || 2)) * 1.4, rooms: n, strip: 1, rings: 3, glance: n * 1.5, faces: this._faceLines() * 2.5 }[this._config?.layout] || 3;
   }
@@ -170,17 +170,10 @@ class SextantWhereCard extends LitElement {
   }
 
   // Pets: each dog a card (inside, outside or away; where; trackers), the rest as tiles. A person in the same
-  // room puts their face on the pet's photo and "with David" under it; people themselves are not drawn.
+  // room puts "with David" under the pet; people themselves are not drawn.
   _pets(rows) {
     const company = petCompany(rows), pets = rows.filter((r) => r.pet);
     const dogs = pets.filter((r) => r.roams), rest = pets.filter((r) => !r.roams);
-    const face = (r, size, badge) => {
-      const w = company.get(r.id) || [];
-      // Up to two faces at the photo's lower right, left to right in the order "with" names them: the first tucked behind the second.
-      const two = w.slice(0, 2);
-      return html`<span class="pface">${this._avatar(r, size, badge)}${two.map((p, i) => html`<span class="with-face ${i < two.length - 1 ? "two" : ""}" title=${p.name}>
-        ${p.picture ? html`<img src=${p.picture} alt="">` : p.name[0]}</span>`)}</span>`;
-    };
     const withChip = (r) => {
       const w = company.get(r.id) || [];
       const text = `with ${joinNames(w.map((x) => x.name))}`;
@@ -190,14 +183,14 @@ class SextantWhereCard extends LitElement {
     const dog = (r) => {
       const state = r.where === "Unavailable" ? null : r.away ? "away" : r.outside ? "outside" : "inside";
       // The badge says how she was placed (Bluetooth, Wi-Fi, GPS); away it is the usual away badge.
-      return html`<button class="dog" @click=${() => this._more(r.id)}>${face(r, "xl", r.away || r.moving ? true : SOURCE_ICONS[r.source] || false)}
+      return html`<button class="dog" @click=${() => this._more(r.id)}>${this._avatar(r, "xl", r.away || r.moving ? true : SOURCE_ICONS[r.source] || false)}
         <span class="txt"><span class="head"><span class="n">${r.name}${this._act(r)}</span>
           ${state ? html`<span class="st on ${state}">${state[0].toUpperCase() + state.slice(1)}</span>` : nothing}</span>
           <span class="room ${r.away ? "two" : ""}" title=${this._where(r, false)}>${where(r)}${fmtStay(r.stay, true) ? html` <span class="stay">· ${fmtStay(r.stay, true)}</span>` : nothing}${r.distance != null ? html` <span class="stay">· ${fmtDistance(r.distance)}</span>` : nothing}</span>
           ${withChip(r)}</span></button>`;
     };
     return html`${dogs.map(dog)}${rest.length ? html`<div class="ptiles ${dogs.length ? "below" : ""}" style="--cols:${this._config.columns || 2}">${rest.map((r) => html`
-      <button class="ptile" @click=${() => this._more(r.id)}>${face(r, "")}
+      <button class="ptile" @click=${() => this._more(r.id)}>${this._avatar(r, "xl")}
         <span class="txt"><span class="n"><span class="nm">${r.name}</span>${this._act(r)}</span>
           <span class="rline"><span class="room ${r.away ? "two" : ""}" title=${this._where(r, false)}>${where(r)}</span>${fmtStay(r.stay, true) ? html`<span class="stay">· ${fmtStay(r.stay, true)}</span>` : nothing}</span>${withChip(r)}</span></button>`)}</div>` : nothing}`;
   }
@@ -330,13 +323,8 @@ class SextantWhereCard extends LitElement {
     .pets { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--divider-color); font-size: 12px; }
     .pet { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
 
-    .ring.xl { --s: 60px; }
-    .pface { position: relative; flex: none; display: inline-grid; }
-    .with-face { position: absolute; right: -5px; bottom: -5px; width: 22px; height: 22px; border-radius: 50%; overflow: hidden; display: grid; place-items: center;
-      font-size: 11px; font-weight: 600; background: var(--secondary-background-color); border: 2px solid var(--card-background-color, var(--ha-card-background)); }
-    .with-face { z-index: 1; } .with-face.two { z-index: 0; right: 11px; } /* the right-hand face in front */
-    .ring.xl ~ .with-face { width: 28px; height: 28px; } .ring.xl ~ .with-face.two { right: 16px; }
-    .with-face img { width: 100%; height: 100%; object-fit: cover; }
+    .ring.xl { --s: 76px; } /* the pets layout: every pet as big as the dog, to read a face */
+    @supports (width: 1cqw) { .ptile .ring.xl { --s: min(76px, 36cqw); } } /* a narrow tile (two across a phone) keeps room for the name; without cqw it stays 76px */
     .with { box-sizing: border-box; align-self: flex-start; margin-top: 3px; padding: 1px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
       color: color-mix(in srgb, var(--blue-color, #2196f3) 45%, var(--primary-text-color)); background: color-mix(in srgb, var(--blue-color, #2196f3) 15%, transparent); }
     .dog { display: flex; gap: 14px; align-items: center; width: 100%; min-width: 0; }
@@ -351,7 +339,7 @@ class SextantWhereCard extends LitElement {
     .st.outside { background: var(--amber-color, #ffc107); color: #000; } .st.away { background: var(--red-color, #f44336); }
     .ptiles { display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); gap: 12px 8px; }
     .ptiles.below { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--divider-color); }
-    .ptile { display: flex; gap: 10px; align-items: center; min-width: 0; }
+    .ptile { display: flex; gap: 10px; align-items: center; min-width: 0; container-type: inline-size; }
     .ptile .n { font-weight: 600; display: flex; gap: 6px; align-items: baseline; }
     .ptile .nm { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .ptile .rline { display: flex; gap: 4px; min-width: 0; overflow: hidden; } .ptile .rline .stay { flex: none; } /* as the dog's "Room · 1h"; the room gives way, the time stays */
