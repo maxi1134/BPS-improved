@@ -2974,6 +2974,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         update_trilateration_and_zone.last_r_values = {}
     if not hasattr(update_trilateration_and_zone, "last_floor"):
         update_trilateration_and_zone.last_floor = {}
+    _start_released(entity, time.time())
 
     candidates = extract_candidate_floors(new_global_data, entity)
 
@@ -3708,6 +3709,10 @@ def _forget_thing_state(ent, keep_sighting=False):
     getattr(update_trilateration_and_zone, "last_r_values", {}).pop(ent, None)
 
 
+# Things released (release_thing) that their next cycle has yet to start afresh.
+_released = set()
+
+
 def release_thing(hass, ent):
     """Let a thing go from a room or floor it is wrongly held in - a stationary lock, or shut in
     behind a door whose opening no cycle saw - so the next cycle elects both afresh. Its sighting,
@@ -3717,8 +3722,19 @@ def release_thing(hass, ent):
     if not ent or f"sensor.{ent}_sextant_room" not in (hass.data.get("sextant_sensors") or {}):
         return False
     _forget_thing_state(ent, keep_sighting=True)
+    # Again when its next cycle starts: one already solving it would write the old floor back.
+    _released.add(ent)
     _LOGGER.info("Released %s: its room and floor are elected afresh", ent)
     return True
+
+
+def _start_released(entity, now):
+    """At the start of a released thing's cycle: forget it again, and let it in as one arriving
+    from another floor, which cannot be placed in a shut room (nor shut in it) on the first pick."""
+    if entity in _released:
+        _released.discard(entity)
+        _forget_thing_state(entity, keep_sighting=True)
+        _zone_state[entity] = _new_zone_state(None, now)
 
 
 async def prune_stale_positions(hass):

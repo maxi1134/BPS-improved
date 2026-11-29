@@ -5,6 +5,7 @@ from importlib import import_module
 
 from homeassistant.components.button import ButtonEntity
 from homeassistant.core import callback
+from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers.entity import DeviceInfo
 
 RELEASE_PREFIX = "sextant_release_"
@@ -24,6 +25,13 @@ class SextantReleaseButton(ButtonEntity):
                                             model="Tracked thing", configuration_url="homeassistant://sextant")
 
     async def async_press(self):
+        # Changes are for administrators (the action and the Live page's Release check too); an
+        # automation, with no user, may.
+        user_id = getattr(self._context, "user_id", None) if getattr(self, "_context", None) else None
+        if user_id is not None:
+            user = await self.hass.auth.async_get_user(user_id)
+            if user is None or not user.is_admin:
+                raise Unauthorized(context=self._context)
         import_module(__package__).release_thing(self.hass, self.thing)
 
 

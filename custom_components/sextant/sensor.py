@@ -197,11 +197,11 @@ def remove_sensors_for_things(hass, things, reason="untracked"):
                 removed += 1
             if getattr(states, "get", None) is not None and states.get(entity_id) is not None:
                 states.async_remove(entity_id)
-        # Its Release button (button.py) goes with it.
+        # Its Release button (button.py) goes with it, found by unique_id: it may have been renamed.
         (hass.data.get("sextant_buttons") or {}).pop(thing, None)
-        button_id = f"button.{thing}_sextant_release"
-        if ent_reg.async_get(button_id) is not None:
-            ent_reg.async_remove(button_id)
+        for entry in [e for e in ent_reg.entities.values()
+                      if e.platform == "sextant" and e.unique_id == f"sextant_release_{thing}"]:
+            ent_reg.async_remove(entry.entity_id)
             removed += 1
         _remove_sextant_device(hass, thing)
     _LOGGER.info("Removed the Sextant sensors of %d %s thing(s): %s", len(things), reason, ", ".join(things))
@@ -728,7 +728,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     for entity in entities:
         for suffix, _label in (*SENSOR_KINDS, BATTERY_KIND):
             expected_entity_ids.add(f"sensor.{entity}_{suffix}")
-        expected_entity_ids.add(f"button.{entity}_sextant_release")
 
     # Remove stale Sextant registry entries that are no longer expected.
     # A person's sensors are not a thing's and are pruned by
@@ -739,6 +738,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     person_prefixes = tuple(f"{suffix}_" for suffix, _label in PERSON_SENSOR_KINDS) + ("sextant_person_tracker_",)
     room_prefixes = ("sextant_room_occupancy_", "sextant_room_people_", "sextant_floor_occupancy_", "sextant_floor_people_occupancy_", "sextant_house_occupancy", "sextant_house_people_occupancy")
     force_prefix = "sextant_room_force_"     # the rooms' force switches (switch.py)
+    # The things' Release buttons (button.py), renamed or not; an untracked thing's goes in prune_sensors_for_untracked.
+    release_prefix = "sextant_release_"
     entity_registry = er.async_get(hass)
     if expected_entity_ids:
         stale_sextant_ids = [
@@ -749,7 +750,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
             and not (isinstance(entry.unique_id, str) and (
                 entry.unique_id.startswith(person_prefixes)
                 or (entry.unique_id.startswith(room_prefixes) and entry.entity_id.startswith("binary_sensor."))
-                or (entry.unique_id.startswith(force_prefix) and entry.entity_id.startswith("switch."))))
+                or (entry.unique_id.startswith(force_prefix) and entry.entity_id.startswith("switch."))
+                or (entry.unique_id.startswith(release_prefix) and entry.entity_id.startswith("button."))))
         ]
         for entity_id in stale_sextant_ids:
             _LOGGER.info("Removing stale Sextant registry entity: %s", entity_id)
@@ -863,6 +865,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         new_sensors = []
         for entity in sorted(tracked):
             ensure_sensors_for_entity(hass, entity, sensors_cache, new_sensors)
+        from .button import ensure_release_buttons  # noqa: PLC0415
+        ensure_release_buttons(hass, sorted(tracked))
         if new_sensors:
             async_add_entities(new_sensors, update_before_add=True)
             normalize_sextant_registry_entity_ids_from_cache(hass)
