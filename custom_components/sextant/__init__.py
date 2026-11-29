@@ -5887,15 +5887,17 @@ def _update_person_sensors(hass):
     if _event_visits is None:
         _event_visits, _events_from = dict(_person_visits), now + EVENTS_SETTLE_S
     for person, things in by_person.items():
-        candidates, presences, heard, presence_by_ent = [], [], {}, {}
+        candidates, heard, presence_by_ent, locked = [], {}, {}, set()
         for ent in things:
             if not persons_mod.locates_owner(layout, ent, classes.get(ent)):
                 continue
             seen = _last_seen.get(ent) or {}
             presence_by_ent[ent] = _presence_of(seen.get("updated") if isinstance(seen, dict) else None, now, layout)
-            presences.append(presence_by_ent[ent])
             if isinstance(seen, dict) and isinstance(seen.get("updated"), (int, float)):
                 heard[ent] = seen["updated"]
+            worn = watch_adverts.worn_now(hass, ent, stale) if classes.get(ent) == "watch" else None
+            if worn is False:
+                locked.add(ent)
             row = rows.get(ent)
             if not row:
                 continue
@@ -5920,12 +5922,19 @@ def _update_person_sensors(hass):
                 "activity": _shown(ent, None, now),   # past ACTIVITY_KEEP_S with no frame: none
                 "area": room_area(layout, row.get("floor"), row.get("zone")),
                 "on_charger": charging,
-                "worn": watch_adverts.worn_now(hass, ent, stale) if classes.get(ent) == "watch" else None,
+                "worn": worn,
                 "in_use": watch_adverts.in_use_now(hass, ent, stale) if classes.get(ent) == "phone" else None,
             })
         # Their watches' lock state this cycle; not the held place's snapshot in considered.
         watches_now = {c["ent"]: c["worn"] for c in candidates if c.get("worn") is not None}
         phones_now = {c["ent"]: c["in_use"] for c in candidates if c.get("in_use") is not None}   # iPhones: in use or locked
+        # A locked watch is on nobody's wrist (as in persons.pick): it says nothing of whether they are
+        # home, unless it is all they have. The person log still shows it.
+        logged_presence = presence_by_ent
+        if locked and len(locked) < len(presence_by_ent):
+            presence_by_ent = {e: p for e, p in presence_by_ent.items() if e not in locked}
+            heard = {e: t for e, t in heard.items() if e not in locked}
+        presences = list(presence_by_ent.values())
         slug = person.split(".", 1)[1]
         sources, ignored = persons_mod.usable_gps(hass.states.get, layout, person, now, gps_stale, _gps_fixes)
         last_heard = max(heard.values()) if heard else None
@@ -6099,7 +6108,7 @@ def _update_person_sensors(hass):
                     things=[{"e": e, "cls": classes.get(e), "pres": pr, "zone": (cand.get(e) or {}).get("zone"),
                              "worn": (cand.get(e) or {}).get("worn"), "use": (cand.get(e) or {}).get("in_use"),
                              "age": None if not cand.get(e) or cand[e].get("updated") is None else round(now - cand[e]["updated"])}
-                            for e, pr in presence_by_ent.items()],
+                            for e, pr in logged_presence.items()],
                     trk=trackers_in)
                 line["chg"] = _person_log_key.get(person) != key
                 _person_log_key[person] = key
