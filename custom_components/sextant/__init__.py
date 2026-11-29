@@ -3205,6 +3205,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
     if incumbent is not None and incumbent not in solved \
             and incumbent in _floor_probability.get(entity, {}):
         dark_since = _floor_dark_cycles.setdefault(entity, time.time())
+        _behind_since.pop(entity, None)  # a blind cycle breaks the "led every cycle" run _door_let_out needs
         if time.time() - dark_since < FLOOR_DARK_GRACE_S:
             return
         incumbent = None  # dark beyond grace: incumbency lapses
