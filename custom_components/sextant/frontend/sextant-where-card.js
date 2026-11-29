@@ -374,18 +374,18 @@ class SextantWhereCard extends LitElement {
 
     .glance { display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); grid-auto-rows: auto; gap: 8px; }
     .glance.fill { height: 100%; }
-    .gt { display: flex; gap: 14px; align-items: stretch; min-width: 0; min-height: 60px; overflow: hidden; box-sizing: border-box; padding: 0 12px 0 0;
+    .gt { display: flex; gap: 14px; align-items: stretch; min-width: 0; min-height: 60px; overflow: hidden; box-sizing: border-box; padding: 0; padding-inline-end: 12px;
       border-radius: var(--ha-card-border-radius, 12px); background: var(--ha-card-background, var(--card-background-color));
       border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--divider-color)); box-shadow: var(--ha-card-box-shadow, none); }
-    .gt.big { grid-column: 1 / -1; min-height: 84px; --s: 64px; } .gt.small { gap: 10px; padding-right: 8px; --s: 44px; }
+    .gt.big { grid-column: 1 / -1; min-height: 84px; --s: 64px; } .gt.small { gap: 10px; padding-inline-end: 8px; --s: 44px; }
     /* The photo is a square the tile's full height, flush with its left edge (the tile's corners round it). */
     .gt .gf { width: auto; height: auto; aspect-ratio: 1; max-width: 40%; } .gt .gf .av { border-radius: 0; }
     .gt { position: relative; } .gt .gb.low { right: 4px; top: 4px; }
     /* The moon sits in the tile's top-right corner, off the photo; the text keeps clear of it. */
-    .gt > .gb.rest { top: 6px; right: 6px; bottom: auto; width: 24px; height: 24px; --mdc-icon-size: 15px; }
+    .gt > .gb.rest { top: 6px; right: auto; inset-inline-end: 6px; bottom: auto; width: 24px; height: 24px; --mdc-icon-size: 15px; }
     .gt.big > .gb.rest { width: 28px; height: 28px; --mdc-icon-size: 18px; }
-    .gt.resting .txt { padding-right: 22px; } .gt.big.resting .txt { padding-right: 26px; }
-    .gt .txt { display: flex; flex-direction: column; justify-content: center; min-width: 0; flex: 1; line-height: 1.25; text-align: left; }
+    .gt.resting .txt { padding-inline-end: 22px; } .gt.big.resting .txt { padding-inline-end: 26px; }
+    .gt .txt { display: flex; flex-direction: column; justify-content: center; min-width: 0; flex: 1; line-height: 1.25; text-align: start; }
     .gt .nm, .gt .l3 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .gt.big .nm { font-size: 14px; color: var(--secondary-text-color); }
     .gt.big .room { font-size: 22px; font-weight: 500; }
