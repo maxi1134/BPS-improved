@@ -25,6 +25,10 @@
  *     - binary_sensor.great_room_sextant_occupancy
  *   mode_in_pill: true           # optional (rings): the mode icon in the time pill, not a badge
  *   hide_time: true              # optional (rings): no time pill under the face
+ *   ring_style: arc              # optional: the confidence ring's glow: arc (the filled part glows), comet (a lit
+ *                                # tip at the confidence), scaled (surer glows brighter) or plain (no glow, no pulse)
+ *   pulse_minutes: 5             # optional: the glow pulses this long after a room change; 0 never pulses
+ *                                # (ring_style and pulse_minutes: tiles, rooms, strip, rings, pets; glance and faces have no confidence ring)
  *
  * Every entity the card reads is named in its config and read from
  * hass.states only (no websocket calls, no registries), so it works behind
@@ -41,6 +45,7 @@ const MODE_ICONS = { sleep: "mdi:sleep", tv: "mdi:television", cooking: "mdi:che
 const modeIcon = (mode) => MODE_ICONS[String(mode).toLowerCase()] || "mdi:home-variant-outline";
 const SOURCE_ICONS = { ble: "mdi:bluetooth", wifi: "mdi:wifi", gps: "mdi:map-marker-radius" };
 const LAYOUTS = ["tiles", "rooms", "strip", "rings", "pets", "glance", "faces"];
+const RING_STYLES = ["arc", "comet", "scaled", "plain"];
 const LOW_BATTERY = 20;
 const colsOf = (c, d) => Math.max(1, Math.floor(Number(c)) || d);
 // Glance and faces: people and dogs get the big place; the other pets the small one.
@@ -59,7 +64,10 @@ class SextantWhereCard extends LitElement {
   setConfig(config) {
     if (!Array.isArray(config?.entities) || !config.entities.length) throw new Error("entities: list the Sextant location sensors to show");
     if (config.layout && !LAYOUTS.includes(config.layout)) throw new Error(`layout: one of ${LAYOUTS.join(", ")}`);
+    if (config.ring_style != null && !RING_STYLES.includes(config.ring_style)) throw new Error(`ring_style: one of ${RING_STYLES.join(", ")}`);
+    if (config.pulse_minutes != null && !(Number.isFinite(config.pulse_minutes) && config.pulse_minutes >= 0)) throw new Error("pulse_minutes: minutes, 0 or more (0 never pulses)");
     this._config = { layout: "tiles", ...config };
+    this.setAttribute("ring", this._config.ring_style || "arc");
     this.style.height = ["glance", "faces"].includes(this._config.layout) && this._config.height ? String(this._config.height) : "";
   }
 
@@ -100,7 +108,10 @@ class SextantWhereCard extends LitElement {
     const bc = !r.away ? "" : r.zone ? "var(--blue-color, #2196f3)" : r.moving ? "var(--orange-color, #ff9800)" : "var(--red-color, #f44336)";
     // Away has no Sextant confidence (GPS placed them, or nothing did): a full grey ring, the badge keeps its colour.
     const ring = r.level ? `--c:${r.level.color};--p:${Math.round(r.conf * 100)}` : bc ? "--c:var(--disabled-text-color, #bdbdbd);--p:100" : "--c:var(--divider-color);--p:0";
-    return html`<span class="ring ${size}" style=${ring} title=${r.level ? `${r.level.label} ${Math.round(r.conf * 100)}%` : ""}>
+    // lit: a confidence to glow; moved: in this room for less than pulse_minutes (default 5, 0 is off).
+    const pulse = this._config.pulse_minutes ?? 5;
+    const moved = r.level && pulse > 0 && r.stay != null && r.stay < pulse * 60;
+    return html`<span class="ring ${size} ${r.level ? "lit" : ""} ${moved ? "moved" : ""}" style=${ring} title=${r.level ? `${r.level.label} ${Math.round(r.conf * 100)}%` : ""}>
       <span class="av">${r.picture ? html`<img src=${r.picture} alt="">` : fallback}</span>
       ${badge && badgeIcon ? html`<span class="badge" style=${bc ? `background:${bc}` : ""}><ha-icon icon=${badgeIcon}></ha-icon></span>` : nothing}
       ${mode ? html`<span class="badge mode" title=${mode}><ha-icon icon=${modeIcon(mode)}></ha-icon></span>` : nothing}</span>`;
@@ -270,9 +281,29 @@ class SextantWhereCard extends LitElement {
     .sub, .stay, .fl { color: var(--secondary-text-color); }
     .room, .sub, .who { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-    .ring { position: relative; flex: none; display: inline-grid; padding: 3px; border-radius: 50%;
+    .ring { position: relative; flex: none; display: inline-grid; padding: var(--pad); border-radius: 50%; isolation: isolate; --pad: 3px;
       background: conic-gradient(var(--c) calc(var(--p) * 1%), color-mix(in srgb, var(--c) 18%, transparent) 0); --s: 40px; }
-    .ring.lg { --s: 50px; } .ring.sm { --s: 28px; padding: 2px; } .ring.xs { --s: 20px; padding: 2px; }
+    .ring.lg { --s: 50px; } .ring.sm { --s: 28px; --pad: 2px; } .ring.xs { --s: 20px; --pad: 2px; }
+    /* The glow (ring_style) sits behind the ring in ::before, sized to the face so the small rings glow less. */
+    .ring.lit::before { content: ""; position: absolute; inset: calc(var(--s) * -.04); border-radius: 50%; z-index: -1; }
+    :host([ring="arc"]) .ring.lit::before, :host([ring="comet"]) .ring.lit::before {
+      background: conic-gradient(var(--c) calc(var(--p) * 1%), transparent 0); filter: blur(calc(var(--s) * .1)); }
+    :host([ring="comet"]) .ring.lit::before { opacity: .5; }
+    :host([ring="comet"]) .ring.lit { background: conic-gradient(color-mix(in srgb, var(--c) 10%, transparent), var(--c) calc(var(--p) * 1%), color-mix(in srgb, var(--c) 14%, transparent) 0); }
+    /* comet's tip: a lit dot on the middle of the ring at the confidence */
+    :host([ring="comet"]) .ring.lit::after { content: ""; position: absolute; left: 50%; top: 50%; z-index: 1; pointer-events: none;
+      width: max(5px, calc(var(--s) * .13)); aspect-ratio: 1; border-radius: 50%; background: #fff; translate: -50% -50%;
+      box-shadow: 0 0 4px 2px var(--c), 0 0 calc(var(--s) * .16) calc(var(--s) * .05) color-mix(in srgb, var(--c) 60%, transparent);
+      transform: rotate(calc(var(--p) * 3.6deg)) translateY(calc((var(--s) + 4px + var(--pad)) / -2)); }
+    :host([ring="scaled"]) .ring.lit::before { inset: 0;
+      box-shadow: 0 0 calc(var(--s) * var(--p) * .0026) calc(var(--s) * var(--p) * .0005) color-mix(in srgb, var(--c) calc(var(--p) * .7%), transparent); }
+    /* moved: a room change in the last pulse_minutes; the glow breathes */
+    @keyframes pulse { 50% { opacity: .25; scale: .94; } }
+    @keyframes tip { 50% { box-shadow: 0 0 6px 4px var(--c), 0 0 calc(var(--s) * .3) calc(var(--s) * .1) color-mix(in srgb, var(--c) 70%, transparent); } } /* not scale: it would scale the radius too */
+    .ring.moved::before { animation: pulse 2.4s ease-in-out infinite; }
+    :host([ring="comet"]) .ring.moved::after { animation: tip 2.4s ease-in-out infinite; }
+    .ring .badge { z-index: 2; } /* over comet's tip */
+    @media (prefers-reduced-motion: reduce) { :host([ring]) .ring.moved::before, :host([ring]) .ring.moved::after { animation: none; } } /* :host([ring]) to outrank comet's */
     .av { width: var(--s); height: var(--s); border-radius: 50%; overflow: hidden; display: grid; place-items: center;
       background: var(--secondary-background-color); border: 2px solid var(--card-background-color, var(--ha-card-background));
       font-weight: 600; font-size: calc(var(--s) * .4); --mdc-icon-size: calc(var(--s) * .6); }
@@ -407,7 +438,7 @@ class SextantWhereCard extends LitElement {
     .small .fcell .room { font-size: 14px; }
 
     /* No color-mix (Safari before 16.4): plain rings and chips. */
-    @supports not (color: color-mix(in srgb, red, blue)) { .ring { background: var(--c); } .with { background: var(--secondary-background-color); color: var(--primary-text-color); } .fact { background: var(--secondary-background-color); color: var(--primary-text-color); } }
+    @supports not (color: color-mix(in srgb, red, blue)) { .ring, :host([ring="comet"]) .ring.lit { background: var(--c); } .with { background: var(--secondary-background-color); color: var(--primary-text-color); } .fact { background: var(--secondary-background-color); color: var(--primary-text-color); } }
   `;
 }
 
@@ -420,6 +451,8 @@ const WHERE_LABELS = {
   mode_in_pill: "Mode icon in the time pill (off: a badge under the device badge)",
   hide_time: "Hide the time in the room",
   height: "Height to fill (CSS, e.g. calc(100vh - 24px); blank: as tall as it needs)",
+  ring_style: "Confidence ring glow",
+  pulse_minutes: "Pulse after a room change for (minutes; 0: never)",
 };
 
 class SextantWhereCardEditor extends LitElement {
@@ -440,7 +473,7 @@ class SextantWhereCardEditor extends LitElement {
     for (const x of this._config.entities || []) { const id = normEntry(x).entity; had.set(id, [...(had.get(id) || []), x]); }
     const entities = (v.entities || []).flatMap((id) => had.get(id)?.splice(0) ?? [withPerson(this.hass.states, id, this.hass.entities)]);
     const config = { ...this._config, layout: v.layout || "tiles", entities };
-    for (const k of ["columns", "rooms", "show_floor", "precise", "mode_in_pill", "hide_time", "height"]) { if (v[k] == null || v[k] === false || (Array.isArray(v[k]) && !v[k].length)) delete config[k]; else config[k] = v[k]; }
+    for (const k of ["columns", "rooms", "show_floor", "precise", "mode_in_pill", "hide_time", "height", "ring_style", "pulse_minutes"]) { if (v[k] == null || v[k] === false || (Array.isArray(v[k]) && !v[k].length) || v[k] === { ring_style: "arc", pulse_minutes: 5 }[k]) delete config[k]; else config[k] = v[k]; }
     this._config = config;
     this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
   }
@@ -459,8 +492,11 @@ class SextantWhereCardEditor extends LitElement {
       ...(["strip", "pets", "glance", "faces"].includes(layout) || (c.precise && layout !== "rooms") ? [] : [{ name: "show_floor", selector: { boolean: {} } }]),
       ...(layout === "rooms" || layout === "rings" ? [{ name: "rooms", selector: { select: { multiple: true, mode: "dropdown", options: entityOptions(states, (id) => /^binary_sensor\..+_sextant_occupancy$/.test(id), (id, s) => [s.attributes.room || id, s.attributes.floor].filter(Boolean).join(" · "), c.rooms || []) } } }] : []),
       ...(layout === "rings" ? [{ name: "mode_in_pill", selector: { boolean: {} } }, { name: "hide_time", selector: { boolean: {} } }] : []),
+      ...(["glance", "faces"].includes(layout) ? [] : [
+        { name: "ring_style", selector: { select: { mode: "dropdown", options: [["arc", "Arc: the filled part glows"], ["comet", "Comet: a lit tip at the confidence"], ["scaled", "Scaled: surer glows brighter"], ["plain", "Plain: no glow"]].map(([value, label]) => ({ value, label })) } } },
+        { name: "pulse_minutes", selector: { number: { min: 0, max: 120, mode: "box", unit_of_measurement: "min" } } }]),
     ];
-    const data = { layout, entities: ids, columns: c.columns, rooms: c.rooms || [], show_floor: !!c.show_floor, precise: !!c.precise, mode_in_pill: !!c.mode_in_pill, hide_time: !!c.hide_time, height: c.height || "" };
+    const data = { layout, entities: ids, columns: c.columns, rooms: c.rooms || [], show_floor: !!c.show_floor, precise: !!c.precise, mode_in_pill: !!c.mode_in_pill, hide_time: !!c.hide_time, height: c.height || "", ring_style: c.ring_style || "arc", pulse_minutes: c.pulse_minutes ?? 5 };
     return html`<ha-form .hass=${this.hass} .data=${data} .schema=${schema} .computeLabel=${(s) => s.name === "columns" ? (layout === "faces" ? "Columns at most (blank: 3)" : `Columns (blank: ${layout === "rings" ? 4 : 2})`) : WHERE_LABELS[s.name] || s.name} @value-changed=${this._changed}></ha-form>
       ${layout === "pets" ? html`<p class="hint">Pets layout: people listed here are not drawn; a pet placed confidently (green ring) in the same room as one shows "with" them.</p>` : nothing}
       <p class="hint">Names and photos come from each person; set <code>name</code> or <code>person</code> on an entry in YAML to change them.</p>`;
