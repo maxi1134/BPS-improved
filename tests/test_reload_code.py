@@ -135,8 +135,10 @@ def _reload_fixture(tmp_path, monkeypatch):
     async def run(fn, *args):
         return fn(*args)
 
+    events = []
+    bus = types.SimpleNamespace(async_fire=lambda event_type, data, context=None: events.append((event_type, data)))
     hass = types.SimpleNamespace(data={"components": {}, "missing_platforms": {}}, config_entries=_Entries([entry]),
-                                 async_add_executor_job=run, async_add_import_executor_job=run)
+                                 async_add_executor_job=run, async_add_import_executor_job=run, bus=bus, events=events)
     asyncio.run(hass.config_entries.async_setup("x"))
     assert entry.running == 1
     old = sys.modules["reloadme"]
@@ -195,10 +197,14 @@ def test_a_failed_reload_notifies_and_the_next_good_one_clears_it(tmp_path, monk
         asyncio.run(sextant.reload_code(hass))
     assert "previous code is running again" in notes[sextant.RELOAD_NOTICE]
     assert "sextant_reloading" not in hass.data
+    [(event_type, failed)] = hass.events
+    assert event_type == "hot_reload" and failed["ok"] is False and failed["domain"] == "reloadme"
+    assert failed["error"] == notes[sextant.RELOAD_NOTICE]
 
     write("sub.py", "VALUE = 3\n")
     asyncio.run(sextant.reload_code(hass))
     assert notes == {} and entry.running == 3
+    assert hass.events[1] == ("hot_reload", {"domain": "reloadme", "ok": True, "version": sextant._CODE_VERSION, "error": None})
 
 
 def test_a_setup_error_puts_the_previous_code_back(tmp_path, monkeypatch):

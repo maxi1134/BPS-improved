@@ -88,3 +88,8 @@ So does a service or websocket command you removed or renamed (the old one
 stays callable), and a setup that failed part-way: if `reload_code` reports
 that the new code did not set up and a second call after the fix fails too,
 restart.
+
+Every call fires a `hot_reload` event when it finishes, with `domain`, `ok`,
+`version` (the code now running) and `error`. It's the same event as
+[ha-hot-reload](https://github.com/davidcoulson/ha-hot-reload#get-notified)'s,
+so one automation can notify about every integration that has it.

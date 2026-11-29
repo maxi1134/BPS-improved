@@ -8544,7 +8544,7 @@ def _register_calibration_services(hass) -> None:
     )
 
     async def _reload_code(call: ServiceCall) -> None:
-        await reload_code(hass)
+        await reload_code(hass, call.context)
 
     async_register_admin_service(hass, DOMAIN, "reload_code", _reload_code, schema=vol.Schema({}))
 
@@ -8598,7 +8598,7 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
 RELOAD_NOTICE = "sextant_reload_code"
 
 
-async def reload_code(hass) -> None:
+async def reload_code(hass, context=None) -> None:
     """sextant.reload_code. A failure also goes to Home Assistant's notifications: the caller (an
     automation, a script, a call that did not wait) may never show its error."""
     # One at a time: a second call would see the entries already unloaded
@@ -8611,9 +8611,11 @@ async def reload_code(hass) -> None:
     except Exception as err:
         persistent_notification.async_create(hass, str(err), title="Sextant's code reload failed",
                                              notification_id=RELOAD_NOTICE)
+        _fire_hot_reload(hass, context, False, str(err))
         raise
     else:
         persistent_notification.async_dismiss(hass, RELOAD_NOTICE)
+        _fire_hot_reload(hass, context, True)
     finally:
         hass.data.pop("sextant_reloading", None)
 
@@ -8677,6 +8679,15 @@ async def _reload_code_once(hass) -> None:
 
 # The version this module's code is, read at import (which runs in the import executor).
 _CODE_VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text())["version"]
+
+
+def _fire_hot_reload(hass, context, ok, error=None):
+    """The hot_reload event every integration with ha-hot-reload fires, so one automation can
+    notify about all of them. The version is the code running now: this module is the new one
+    after a reload, the old one after a rollback."""
+    running = getattr(sys.modules.get(__name__), "_CODE_VERSION", _CODE_VERSION)
+    data = {"domain": DOMAIN, "ok": ok, "version": running, "error": error}
+    hass.bus.async_fire("hot_reload", data, context=context)
 
 
 def _clear_marketplace_restart(hass, same_code: bool = False) -> None:
