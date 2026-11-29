@@ -72,6 +72,25 @@ def test_worn_reads_the_unlocked_bit_from_the_latest_fresh_advert(monkeypatch):
     assert wa.worn_now(hass, "w", 60) is None
 
 
+def test_in_use_reads_the_iphone_status_bit(monkeypatch):
+    import sys
+    import time
+    from types import SimpleNamespace as NS
+    import homeassistant.components as comps
+    # David's phone, 2026-11-29: status 7 unlocked and in use, 3 locked; the action nibble is noise.
+    assert wa.in_use(bytes.fromhex("10057b1caabbcc")) is True
+    assert wa.in_use(bytes.fromhex("10053b1caabbcc")) is False
+    assert wa.in_use(bytes.fromhex("0c0100")) is None
+    info = NS(time=time.monotonic(), manufacturer_data={wa.APPLE: bytes.fromhex("10057b1caabbcc")})
+    bluetooth = NS(async_last_service_info=lambda h, a, c: info if a == "AA" else None)
+    monkeypatch.setitem(sys.modules, "homeassistant.components.bluetooth", bluetooth)
+    monkeypatch.setattr(comps, "bluetooth", bluetooth, raising=False)
+    hass = NS(states=NS(get={"device_tracker.p": NS(attributes={"current_address": "AA"})}.get))
+    assert wa.in_use_now(hass, "p", 60) is True
+    info.time -= 120
+    assert wa.in_use_now(hass, "p", 60) is None
+
+
 def test_since_tracks_changes_and_restarts():
     track = {}
     # First sight after a restart, the sensor said the same at 100: keep it.

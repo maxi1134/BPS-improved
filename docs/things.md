@@ -122,6 +122,14 @@ not yet unlocked counts as locked, so the phone places you until you unlock it.
 The `considered` list shows `worn` true or false when it is known, and on the
 [Live](live.md) page a locked watch has a lock badge on its disc.
 
+An iPhone says the same kind of thing: a bit that is set while it is unlocked
+and in use. A phone in use is in someone's hand, so it speaks for its owner
+next, after a watch that says it is worn and ahead of everything else, even
+when its charger sensor says it is charging (you are using it on its cable).
+The bit shows an unlock at once but a lock up to a minute late, which is why a
+worn watch still comes first. `considered` shows `in_use` true or false when
+it is known.
+
 A thing can also name an **On-charger sensor** - its battery state from
 iCloud3, the companion app, or any `binary_sensor` that is on while it
 charges. While that reads Charging, the thing does not

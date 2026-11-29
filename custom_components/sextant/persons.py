@@ -13,7 +13,8 @@ hour does not; the watch that just crossed the room does. So:
    what is usually on a body wins: a pet's own tag, a watch, a phone.
    A watch that says it is worn and unlocked beats all of this, and one that
    says it is locked takes no part (watch_adverts.worn_now); the rules here
-   and below guess only for a watch whose lock state is unknown.
+   and below guess only for a watch whose lock state is unknown. Next, an
+   iPhone that says it is in use is in its owner's hand (watch_adverts.in_use_now).
 3. When nothing is on the move, the thing that arrived where it is most
    recently wins: the phone that came downstairs this morning, not the
    watch that has sat on its charger since last night. Class does not
@@ -264,7 +265,8 @@ def pick(things, now: float, stale_after: float, watch_still: float = 14400.0):
     ``things`` are dicts: ent, cls, updated (epoch s),
     arrived (epoch s: when it came within STAY_RADIUS_M of where it is now),
     zone, sub_zone, floor, and for a watch worn (True: on a wrist and unlocked,
-    False: locked, None: unknown). ``watch_still`` is the watch_still_secs tuning.
+    False: locked, None: unknown), for an iPhone in_use (True: unlocked and in use).
+    ``watch_still`` is the watch_still_secs tuning.
     """
     fresh = [
         t for t in things
@@ -273,7 +275,8 @@ def pick(things, now: float, stale_after: float, watch_still: float = 14400.0):
         # A watch that says it is locked is on nobody's wrist; one that says it is worn
         # and unlocked is, whatever its charger sensor last said.
         and t.get("worn") is not False
-        and (t.get("worn") or not t.get("on_charger"))   # a watch on its charger is not on anybody's wrist
+        # On its charger it is on nobody, unless worn, or a phone in use on its cable: they are beside it.
+        and (t.get("worn") or t.get("in_use") or not t.get("on_charger"))
     ]
     if not fresh:
         return None
@@ -287,6 +290,9 @@ def pick(things, now: float, stale_after: float, watch_still: float = 14400.0):
     # A watch worn and unlocked is on its owner (watch_adverts.worn_now): it speaks for them.
     if worn := [t for t in fresh if t.get("worn")]:
         return min(worn, key=key)
+    # Then a phone in use, in their hand. After the watch: its lock shows up to a minute late.
+    if using := [t for t in fresh if t.get("in_use")]:
+        return min(using, key=key)
     best = min(fresh, key=key)
     # Below, a watch's lock state is unknown: guess from stillness and confidence.
     if best.get("cls") == "phone" and key(best)[0]:
@@ -329,7 +335,8 @@ def considered(things, now):
         {"thing": t["ent"], "where": t.get("sub_zone") if t.get("sub_zone") not in (None, "", "unknown") else t.get("zone"),
          "here_since": _iso(t.get("arrived"), now),
          **({"on_charger": True} if t.get("on_charger") else {}),
-         **({"worn": t["worn"]} if t.get("worn") is not None else {})}
+         **({"worn": t["worn"]} if t.get("worn") is not None else {}),
+         **({"in_use": t["in_use"]} if t.get("in_use") is not None else {})}
         for t in things
     ]
 
