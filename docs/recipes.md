@@ -380,8 +380,9 @@ ring_style: arc        # optional: arc (default), comet, scaled or plain
 pulse_minutes: 5       # optional: how long the glow pulses after a room change (default 5; 0 never)
 ```
 
-The confidence ring glows in its colour (not on glance or faces, which have
-no confidence ring). `ring_style` picks how: `arc`, the default, glows along
+The confidence ring glows in its colour (not on faces, whose ring is the
+floor's). Glance has no ring: a bar down the photo's left edge, always full
+height, takes the confidence colour and glows over the photo. `ring_style` (not glance) picks how: `arc`, the default, glows along
 the filled part only; `comet` brightens along the arc to a lit dot at the
 confidence; `scaled` glows all round, brighter the surer Sextant is (an
 unsure ring barely glows); `plain` has no glow. Someone who changed room in
@@ -412,7 +413,8 @@ reduce motion keeps it still. Away has no glow.
   GPS). The other pets
   are tiles, two across, with a photo as large as the dog's (smaller when the card is narrow) and their spot or room and the time there. People listed are not
   drawn; a pet in the same room as one, both placed at least Likely (an amber
-  or green ring, a live fix), shows "with David and Michelle" under it.
+  or green ring, a live fix), shows "with David and Michelle" under it, on
+  more lines when it needs them.
 - `glance`: for a wall panel, read from across the room. People and dogs get
   a wide tile each, with a square photo the tile's height along its left edge,
   then the name, the room large, and a line under it with the time there, the
@@ -420,13 +422,13 @@ reduce motion keeps it still. Away has no glow.
   "Eilee's Room" is "Bedside Table"), and the other people and dogs (pets with a tracker) in the room ("2h · Office Chair · with
   Michelle"); away, that line is the distance and, beside a town, what the phone is doing ("Driving"). The
   other pets are smaller tiles, `columns` across, their room on up to two
-  lines. No confidence ring and no device badge. With `height`, the tiles
+  lines. A bar down the photo's left edge shows the confidence colour; no device badge. With `height`, the tiles
   share it (people's rows taller than pets').
 - `faces`: photos ringed in their floor's colour (grey away), the room under
   each and the name under that; people and dogs above a line, pets below. Each
   group takes the fewest rows `columns` allows and as few columns as fill
   them (five is 3 + 2, not 3 + 1 + 1), the short row centred. With `height`, the photos grow to fill it.
-- In `glance` and `faces` a still pet gets a moon on its photo, and a tag at
+- In `glance` and `faces` a still pet gets a moon (on glance in the tile's corner, on faces on its photo), and a tag at
   20% or less a red badge with the percentage. Picking a person or pet in the
   editor brings its `sensor.<name>_sextant_battery` when there is one.
 - A pet whose collar has motion slots (its sensor's `activity`) gets an icon
