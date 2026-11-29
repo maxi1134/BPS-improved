@@ -21,7 +21,8 @@
  *     - sensor.meg_sextant_pet_location
  *   # pets: the pets only; each dog gets a card of its own (inside, outside or away). People listed
  *   # are not drawn: a pet in a room with one of them shows their face and "with David".
- *   rooms:                       # optional: room occupancy sensors, for modes (rooms layout; rings: a badge)
+ *   rooms:                       # optional: room occupancy sensors, for modes (rooms layout; rings: a badge;
+ *                                # glance: only with mode_style, people only)
  *     - binary_sensor.great_room_sextant_occupancy
  *   mode_in_pill: true           # optional (rings): the mode icon in the time pill, not a badge
  *   hide_time: true              # optional (rings): no time pill under the face
@@ -71,6 +72,7 @@ class SextantWhereCard extends LitElement {
     if (config.layout && !LAYOUTS.includes(config.layout)) throw new Error(`layout: one of ${LAYOUTS.join(", ")}`);
     if (config.ring_style != null && !RING_STYLES.includes(config.ring_style)) throw new Error(`ring_style: one of ${RING_STYLES.join(", ")}`);
     if (config.pulse_minutes != null && !(Number.isFinite(config.pulse_minutes) && config.pulse_minutes >= 0)) throw new Error("pulse_minutes: minutes, 0 or more (0 never pulses)");
+    if (config.rooms != null && !Array.isArray(config.rooms)) throw new Error("rooms: a list of room occupancy sensors");
     if (config.mode_style != null && !MODE_STYLES.includes(config.mode_style)) throw new Error(`mode_style: one of ${MODE_STYLES.join(", ")}`);
     if (config.bar_color != null && !BAR_COLORS.includes(config.bar_color)) throw new Error(`bar_color: one of ${BAR_COLORS.join(", ")}`);
     this._config = { layout: "tiles", ...config };
@@ -247,7 +249,7 @@ class SextantWhereCard extends LitElement {
   // With mode_style and rooms, a person (not a pet) shows their room's mode as a pill by the room or a corner badge.
   _glance(rows) {
     const people = rows.filter(big), pets = rows.filter((r) => !big(r)), company = roomCompany(rows);
-    const ms = this._config.mode_style, roomStates = (this._config.rooms || []).map((id) => this.hass.states[id]);
+    const ms = this._config.mode_style, roomStates = !ms ? [] : (this._config.rooms || []).map((id) => this.hass.states[id]);
     const modeOf = (r) => (ms && !r.pet ? roomMode(r, roomStates) : null);
     const cols = colsOf(this._config.columns, 2), petRows = Math.ceil(pets.length / cols);
     const fill = this._config.height ? `grid-template-rows:${[people.length && `repeat(${people.length}, 3fr)`, petRows && `repeat(${petRows}, 2fr)`].filter(Boolean).join(" ")}` : "";
@@ -259,7 +261,7 @@ class SextantWhereCard extends LitElement {
     const tile = (r, cls, m = modeOf(r)) => html`<button class="gt ${cls} ${r.away ? "away" : ""} ${r.activity?.key === "still" ? "resting" : ""} ${m && ms === "badge" ? "moded" : ""}" @click=${() => this._more(r.id)}>${this._gface(r, false, false, true)}${this._rest(r)}
       ${m && ms === "badge" ? html`<span class="mb" title=${m}><ha-icon icon=${modeIcon(m)}></ha-icon></span>` : nothing}
       <span class="txt">${cls === "big" ? html`<span class="nm">${r.name}</span>` : nothing}
-        ${m && ms === "pill" ? html`<span class="room m" title=${this._where(r, false)}><span class="rt">${this._gwhere(r)}</span><span class="mp"><ha-icon icon=${modeIcon(m)}></ha-icon>${m}</span></span>`
+        ${m && ms === "pill" ? html`<span class="room m" title=${this._where(r, false)}><span class="rt">${this._gwhere(r)}</span><span class="mp"><ha-icon icon=${modeIcon(m)}></ha-icon><span class="mt">${m}</span></span></span>`
           : html`<span class="room" title=${this._where(r, false)}>${this._gwhere(r)}</span>`}
         ${cls === "big" ? (line3(r) ? html`<span class="l3" title=${line3(r)}>${line3(r)}</span>` : nothing)
           : html`<span class="nm">${r.name}${fmtStay(r.stay, true) ? ` · ${fmtStay(r.stay, true)}` : ""}</span>`}</span></button>`;
@@ -441,8 +443,9 @@ class SextantWhereCard extends LitElement {
     .gt.resting .txt { padding-inline-end: 22px; } .gt.big.resting .txt { padding-inline-end: 26px; }
     /* A person's room mode (mode_style): a pill after the room, or a badge in the tile's corner where a pet's moon goes. */
     .gt .room.m { display: flex; align-items: center; gap: 8px; min-width: 0; } .gt .room.m .rt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .mp { display: inline-flex; align-items: center; gap: 4px; flex: none; padding: 2px 9px 2px 7px; border-radius: 12px; font-size: 13px; font-weight: 500; line-height: 18px;
+    .mp { display: inline-flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; max-width: 55%; padding: 2px 9px 2px 7px; border-radius: 12px; font-size: 13px; font-weight: 500; line-height: 18px;
       color: var(--indigo-color, #5c6bc0); background: color-mix(in srgb, var(--indigo-color, #5c6bc0) 13%, transparent); --mdc-icon-size: 16px; }
+    .mp ha-icon { flex: none; } .mp .mt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .gt > .mb { position: absolute; top: 8px; inset-inline-end: 8px; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; color: #fff;
       background: var(--indigo-color, #5c6bc0); box-shadow: 0 1px 3px rgba(0, 0, 0, .25); --mdc-icon-size: 18px; }
     .gt.moded .txt { padding-inline-end: 30px; }
