@@ -381,8 +381,8 @@ pulse_minutes: 5       # optional: how long the glow pulses after a room change 
 ```
 
 The confidence ring glows in its colour (not on faces, whose ring is the
-floor's). On glance the ring is a square frame round the photo, and the glow
-falls inward over the photo's edge (comet has no tip there). `ring_style` picks how: `arc`, the default, glows along
+floor's). Glance has no ring: a bar down the photo's left edge, always full
+height, takes the confidence colour and glows over the photo. `ring_style` (not glance) picks how: `arc`, the default, glows along
 the filled part only; `comet` brightens along the arc to a lit dot at the
 confidence; `scaled` glows all round, brighter the surer Sextant is (an
 unsure ring barely glows); `plain` has no glow. Someone who changed room in
@@ -422,7 +422,7 @@ reduce motion keeps it still. Away has no glow.
   "Eilee's Room" is "Bedside Table"), and the other people and dogs (pets with a tracker) in the room ("2h · Office Chair · with
   Michelle"); away, that line is the distance and, beside a town, what the phone is doing ("Driving"). The
   other pets are smaller tiles, `columns` across, their room on up to two
-  lines. The photo is framed by the confidence ring; no device badge. With `height`, the tiles
+  lines. A bar down the photo's left edge shows the confidence colour; no device badge. With `height`, the tiles
   share it (people's rows taller than pets').
 - `faces`: photos ringed in their floor's colour (grey away), the room under
   each and the name under that; people and dogs above a line, pets below. Each
