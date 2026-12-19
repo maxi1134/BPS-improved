@@ -816,7 +816,7 @@ class FakeRobot:
     status at given simulated times."""
 
     def __init__(self, dock=(0.0, 0.0), speed=300.0, depart_s=6.0, battery=90.0,
-                 refuse=False, never_arrive=False, script=None):
+                 refuse=False, never_arrive=False, script=None, drop_home=0, fail_reads=0):
         self.t = 0.0
         self.pos = list(dock)
         self.dock = dock
@@ -829,6 +829,8 @@ class FakeRobot:
         self.sent_at = None
         self.commands = []
         self.offset = 0.0
+        self.drop_home = drop_home      # this many return_to_base calls are lost
+        self.fail_reads = fail_reads    # this many position reads fail
         self.entities = ev.robot_entities("vacuum.q")
 
     # clock
@@ -880,13 +882,16 @@ class FakeRobot:
             return "none"
         if key == "battery":
             return str(self.battery_level)
-        return None
+        return {"cleaning": "off", "mop_drying": "off", "dock_error": "ok"}.get(key)
 
     def battery(self):
         return ev._state_number(self.state("battery"))
 
     def position(self):
         self.commands.append("position")
+        if self.fail_reads:
+            self.fail_reads -= 1
+            raise RuntimeError("Home Assistant answered 500: map fetch failed")
         return tuple(self.pos)
 
     def goto(self, mm):
@@ -902,6 +907,9 @@ class FakeRobot:
 
     def go_home(self):
         self.commands.append("go_home")
+        if self.drop_home:
+            self.drop_home -= 1
+            return
         self.target, self.sent_at, self.status_now = None, self.t, "returning_home"
 
 
@@ -964,7 +972,7 @@ def test_two_refused_spots_end_it():
     robot = FakeRobot(refuse=True)
     ended, counts, _, _ = _drive(robot)
     assert counts["rejected"] == 2 and "refused two spots" in ended
-    assert robot.commands[-1] == "go_home"
+    assert "go_home" not in robot.commands, "it never left the dock: nothing to send home"
 
 
 def test_a_silent_tag_twice_ends_it():
@@ -983,7 +991,7 @@ def test_a_robot_that_moves_mid_stop_is_not_kept():
 def test_low_battery_ends_it_and_goes_home():
     robot = FakeRobot(battery=30.0)
     ended, counts, stops, _ = _drive(robot)
-    assert "battery" in ended and stops == [] and robot.commands == ["go_home"]
+    assert "battery" in ended and stops == [] and robot.commands == []
 
 
 def test_an_interrupt_still_sends_it_home():
@@ -1073,3 +1081,66 @@ def test_preflight_refuses_a_remapped_robot():
                                       {"registration": ev.registration_fingerprint(reg)},
                                       dt.datetime(2026, 12, 20, 14, 0))
     assert any("moved 0.80 m" in p for p in problems), problems
+
+
+# --- survey review regressions ------------------------------------------------------
+def test_a_person_pausing_the_robot_is_a_takeover():
+    # The survey never pauses; a pause mid-trip is a person (or the robot itself).
+    robot = FakeRobot(script={15.0: ("status", "paused")})
+    ended, counts, stops, _ = _drive(robot, targets=[{"label": "far-1", "zone": "Salon", "mm": [9000, 0]}])
+    assert "paused" in ended and stops == []
+    assert robot.commands == [("goto", (9000, 0))], "nothing sent after the pause"
+
+
+def test_a_dropped_return_to_base_is_sent_again():
+    robot = FakeRobot(drop_home=1)
+    ended, counts, stops, said = _drive(robot, targets=TARGETS[:1])
+    assert robot.commands.count("go_home") == 2 and "  docked." in said
+
+
+def test_a_mop_wash_before_leaving_is_not_a_refusal():
+    # The dock washes for 100 s before the robot leaves: longer than the 75 s
+    # departure window, but it isn't ignoring us.
+    robot = FakeRobot(depart_s=100.0, script={1.0: ("status", "washing_the_mop", 100.0)})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert counts == {"kept": 1, "invalid": 0, "rejected": 0}, ended
+
+
+def test_one_failed_position_read_is_retried_two_end_it():
+    robot = FakeRobot(fail_reads=1)
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert counts["kept"] == 1
+    robot = FakeRobot(fail_reads=2)
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert "couldn't read the robot's position" in ended and robot.commands[-1] == "go_home"
+
+
+def test_a_status_blip_mid_stop_doesnt_spoil_it():
+    robot = FakeRobot(script={60.0: ("status", "unavailable", 66.0)})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert stops[0]["valid"], stops[0]["reason"]
+
+
+def test_a_dead_recording_stops_the_survey():
+    robot = FakeRobot()
+
+    def heard(t0, t1):
+        raise ev.SurveyAbort("stopped", "the BPS recording stopped")
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1], heard=heard)
+    assert ended == "the BPS recording stopped" and robot.commands[-1] == "go_home"
+
+
+def test_an_unreadable_battery_three_times_ends_it():
+    robot = FakeRobot(script={0.0: ("battery", "unavailable")})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS * 2)
+    assert "unreadable" in ended and len(stops) == 2
+
+
+def test_preflight_wants_battery_and_error_readable():
+    problems, _ = _preflight(FakeRobot(script={0.0: ("battery", "unavailable")}))
+    assert any("can't read the battery" in p for p in problems)
+    robot = FakeRobot()
+    real = robot.state
+    robot.state = lambda key: None if key == "error" else real(key)
+    problems, _ = _preflight(robot)
+    assert any("doesn't exist" in p for p in problems)

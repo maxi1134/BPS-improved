@@ -833,17 +833,18 @@ mops. Then drop the flag. It records BPS by itself while it drives, so
 there's no second terminal this time.
 
 It only starts from the dock, charged to at least 60%, with no error on the
-robot or the dock, no open cleaning job, BPS auto calibration paused, the
-robot's map unchanged since you registered, and not at night. Then it asks
-you to type `yes`.
+robot or the dock, no open cleaning job, BPS auto calibration paused, BPS
+already seeing the tag, the robot's map unchanged since you registered, and
+not at night. Then it asks you to type `yes`.
 
 At each spot it waits for the robot to really stop, reads its position,
 listens for 90 seconds, reads it again, and keeps the stop only if the robot
 didn't move and BPS heard the tag. It never sends **Start** (that would clean
 the house). It sends the robot home at the end, on Ctrl-C, on a low battery,
-after 90 minutes, or after two failed spots in a row. If the robot reports an
-error, or something else starts using it (a schedule, the app), it stops
-sending anything and tells you to check on it.
+once a spot finishes past the 90-minute mark, or after two spots in a row that
+it refused, that timed out, or where BPS didn't hear the tag. If the robot
+reports an error, gets paused, or something else starts using it (a
+schedule, the app), it stops sending anything and tells you to check on it.
 
 Keep the computer awake while it runs. If you want a safety net for the day
 it doesn't, add an automation in Home Assistant that sends the vacuum home

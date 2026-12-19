@@ -38,7 +38,8 @@ Ground truth from a robot vacuum
 --------------------------------
 A BLE tag riding on a robot vacuum is a tracker whose true position the robot
 already knows. Parked at a spot, it gives BPS what it has never had: a real
-tracker at a known place. Four more subcommands use that, all read-only:
+tracker at a known place. These subcommands use that, all read-only except
+`survey drive`:
 
   register Line the robot's own map up with a BPS floor, by matching its rooms
            (roborock_custom_map's `rooms` attribute) to the BPS zones of the
@@ -353,7 +354,7 @@ class Recorder:
     """
 
     def __init__(self, base, token, out, interval=1.0, sensor_prefixes=None,
-                 sensor_interval=5.0, say=print):
+                 sensor_interval=5.0, say=print, offset=None):
         self.base, self.token, self.out = base, token, out
         self.interval, self.sensor_interval = interval, sensor_interval
         self.sensor_prefixes = list(sensor_prefixes or [])
@@ -363,12 +364,14 @@ class Recorder:
         self.n_samples = 0
         self.fix_times = {}       # ent -> [HA epoch of each new fix]
         self.fh = None
+        self.offset = offset
 
     def open(self):
         base, token = self.base, self.token
         self.scales = _fetch_scales(base, token)
         self.layout = layout_snapshot(_fetch_layout(base, token))
-        self.offset = _ha_clock_offset(base, token)
+        if self.offset is None:
+            self.offset = _ha_clock_offset(base, token)
         self.started = time.time()
         self.sensors = {}
         if self.sensor_prefixes:
@@ -444,9 +447,10 @@ class Recorder:
             t = self.poll_once(last_updated, state)
             if progress and self.n_samples and self.n_samples % 30 == 0:
                 print(f"  {self.n_samples} samples...", end="\r", flush=True)
-            slept = self.interval - (time.time() - t)
-            if slept > 0:
-                self.stop_event.wait(slept)
+            # Short slices: on Windows an Event.wait doesn't let Ctrl-C in.
+            end = t + self.interval
+            while not self.stop_event.is_set() and time.time() < end:
+                self.stop_event.wait(min(0.25, max(0.0, end - time.time())))
 
     def stop(self):
         self.stop_event.set()
@@ -1775,7 +1779,10 @@ ROBOT_DOCK_BUSY = {"emptying_the_bin", "washing_the_mop", "going_to_wash_the_mop
                    "air_drying_stopping", "attaching_the_mop", "detaching_the_mop",
                    "updating", "back_to_dock_washing_duster"}
 ROBOT_TRAVEL = {"going_to_target", "starting"}
-ROBOT_STOPPED = {"idle", "charger_disconnected", "paused"}
+ROBOT_STOPPED = {"idle", "charger_disconnected"}
+# "paused" is deliberately in no set: the survey never pauses the robot, so a
+# pause is a person (button, app) or the robot after a short error. Either
+# way it's not ours to drive on from - _classify makes it a takeover.
 ROBOT_FAULT = {"error", "charging_problem", "device_offline", "locked", "shutting_down",
                "unknown"}
 
@@ -2070,6 +2077,20 @@ def _check_robot(link, allowed, unknown_since, what):
     return status, kind
 
 
+def _read_position(link, when):
+    """A position read, tried twice (each is a cloud map fetch that can fail).
+    Not knowing where the robot is ends the survey: it is sent home."""
+    for attempt in (1, 2):
+        try:
+            return link.position()
+        except SurveyAbort:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if attempt == 2:
+                raise SurveyAbort("stopped", f"couldn't read the robot's position when {when}: {e}") from e
+    return None
+
+
 def drive_target(link, target, start_mm, opts, emit, say, heard=None):
     """Drive to one target and take a stop there. Returns (outcome, end_mm,
     reason): outcome is "kept", "invalid", "rejected", or "timed_out+" in front
@@ -2098,8 +2119,18 @@ def drive_target(link, target, start_mm, opts, emit, say, heard=None):
             if link.now() > deadline:
                 raise SurveyAbort("stopped", "the dock stayed busy for 5 minutes")
             link.sleep(SURVEY_POLL_S * 2)
-            _status, kind = _check_robot(link, {"docked", "stopped", "dock_busy"}, unknown_since,
-                                         "waiting for the dock")
+            _status, kind = _check_robot(link, {"docked", "stopped", "dock_busy", "travel"},
+                                         unknown_since, "waiting for the dock")
+        if kind == "travel":
+            # A go-to from before the dock phase, setting off late.
+            deadline = link.now() + 90
+            while kind == "travel":
+                if link.now() > deadline:
+                    raise SurveyAbort("takeover", "the robot kept moving on its own for 90 s; "
+                                                  "the survey stops and sends nothing more")
+                link.sleep(SURVEY_POLL_S)
+                _status, kind = _check_robot(link, {"docked", "stopped", "travel"}, unknown_since,
+                                             "waiting for it to stop")
     try:
         link.goto(target["mm"])
     except Exception as e:  # noqa: BLE001
@@ -2107,17 +2138,23 @@ def drive_target(link, target, start_mm, opts, emit, say, heard=None):
     t_cmd = link.now()
 
     departed = False
-    while link.now() - t_cmd < SURVEY_DEPART_S:
+    depart_by = t_cmd + SURVEY_DEPART_S
+    hard_limit = t_cmd + 300
+    while link.now() < depart_by:
         _status, kind = _check_robot(link, {"docked", "stopped", "travel", "dock_busy"},
                                      unknown_since, "setting off")
         if kind == "travel":
             departed = True
             break
+        if kind == "dock_busy":
+            # Washing or emptying before it leaves: that time isn't the robot
+            # ignoring us, so it doesn't count against the departure window.
+            depart_by = min(hard_limit, max(depart_by, link.now() + SURVEY_DEPART_S))
         link.sleep(SURVEY_POLL_S)
     a = None
     if not departed:
         # Never seen travelling: it may have been there already, or ignored us.
-        a = link.position()
+        a = _read_position(link, "checking whether it moved")
         if math.hypot(a[0] - target["mm"][0], a[1] - target["mm"][1]) > 500:
             say(f"  {target['label']}: the robot didn't set off; skipped")
             return "rejected", a, "didn't set off"
@@ -2152,7 +2189,7 @@ def drive_target(link, target, start_mm, opts, emit, say, heard=None):
                 stopped_since = None
             link.sleep(SURVEY_POLL_S)
         link.sleep(10)
-        a = link.position()
+        a = _read_position(link, "it arrived")
 
     t0 = link.ha_now()
     say(f"  {target['label']}: stopped {math.hypot(a[0] - target['mm'][0], a[1] - target['mm'][1]) / 1000:.2f} m "
@@ -2161,12 +2198,12 @@ def drive_target(link, target, start_mm, opts, emit, say, heard=None):
     end = link.now() + dwell
     while link.now() < end:
         _status, kind = _check_robot(link, {"stopped", "travel"}, unknown_since, "listening")
-        if kind != "stopped":
+        if kind == "travel":
             reason = "the robot moved during the stop"
             break
         link.sleep(min(5.0, max(0.0, end - link.now())))
     t1 = link.ha_now()
-    b = link.position()
+    b = _read_position(link, "the stop ended")
     truth_mm, moved, valid = stop_from_reads(a, b)
     if reason:
         valid = False
@@ -2188,6 +2225,36 @@ def drive_target(link, target, start_mm, opts, emit, say, heard=None):
     return outcome, b, reason
 
 
+def _send_home(link, say, attempts=3, wait_s=900):
+    """return_to_base, sent again (up to `attempts` times, 30 s apart) while
+    the robot still sits stopped: HA drops a command sent while the robot is
+    unavailable, and a robot left out sleeps where it is. Waits through
+    status outages; gives up after wait_s and says so."""
+    sent, last = 0, None
+    deadline = link.now() + wait_s
+    while link.now() < deadline:
+        kind = _classify(link.state("status"))
+        if kind in ("docked", "dock_busy") and sent:
+            say("  docked.")
+            return True
+        if kind == "fault":
+            say("  the robot reports a fault on the way home: check on it.")
+            return False
+        if kind == "stopped" and sent < attempts and (last is None or link.now() - last >= 30):
+            try:
+                link.go_home()
+                sent, last = sent + 1, link.now()
+            except Exception as e:  # noqa: BLE001
+                say(f"  return to base failed ({e}); trying again")
+                last = link.now()
+        elif kind in ("docked", "dock_busy") and not sent:
+            say("  already on the dock.")
+            return True
+        link.sleep(SURVEY_POLL_S * 2)
+    say("  COULD NOT GET IT HOME: send it home from the app.")
+    return False
+
+
 def drive_survey(link, targets, dock_mm, opts, emit, say=print, heard=None):
     """Drive the robot through `targets` (already ordered), one stop each, then
     home. Returns (reason it ended, counts). Sends the robot home on every
@@ -2199,12 +2266,17 @@ def drive_survey(link, targets, dock_mm, opts, emit, say=print, heard=None):
     here = dock_mm
     send_home = True
     ended = "all spots done"
+    unread_battery = 0
     try:
         for i, target in enumerate(targets, 1):
             if (link.now() - started) / 60.0 > opts.max_minutes:
                 ended = f"the {opts.max_minutes:g}-minute limit"
                 break
             battery = link.battery()
+            unread_battery = unread_battery + 1 if battery is None else 0
+            if unread_battery >= 3:
+                ended = "the battery level has been unreadable three times in a row"
+                break
             if battery is not None and battery < opts.home_battery:
                 ended = f"battery at {battery:.0f}%"
                 break
@@ -2233,18 +2305,7 @@ def drive_survey(link, targets, dock_mm, opts, emit, say=print, heard=None):
     finally:
         if send_home:
             say("sending the robot home...")
-            try:
-                link.go_home()
-                deadline = link.now() + 600
-                while link.now() < deadline:
-                    if _classify(link.state("status")) in ("docked", "dock_busy"):
-                        say("  docked.")
-                        break
-                    link.sleep(SURVEY_POLL_S * 2)
-                else:
-                    say("  not docked after 10 minutes: check on it.")
-            except Exception as e:  # noqa: BLE001
-                say(f"  COULD NOT SEND IT HOME ({e}): send it home from the app.")
+            _send_home(link, say)
         else:
             say("Not sending anything to the robot. Check on it.")
     return ended, counts
@@ -2261,19 +2322,26 @@ def survey_preflight(link, opts, layout, reg, rooms, plan, now_local):
     elif status not in ROBOT_DOCKED:
         problems.append(f"the robot must start on its dock, charging (it's '{status}')")
     err = link.state("error")
-    if err not in (None, "none"):
+    if err is None:
+        problems.append(f"{link.entities['error']} doesn't exist; can't tell if the robot is in error")
+    elif err != "none":
         problems.append(f"the robot reports an error: {err}")
     dock_err = link.state("dock_error")
     if dock_err not in (None, "ok"):
         (notes if opts.ignore_dock_error else problems).append(
             f"the dock reports {dock_err}" + ("" if opts.ignore_dock_error else
                                               " (sort it out, or --ignore-dock-error)"))
-    if link.state("cleaning") == "on":
+    cleaning = link.state("cleaning")
+    if cleaning is None:
+        notes.append(f"{link.entities['cleaning']} doesn't exist; can't check for an open cleaning job")
+    if cleaning == "on":
         problems.append("a cleaning job is still open; finish or cancel it in the app first")
     if link.state("mop_drying") == "on":
         problems.append("the dock is drying the mops; wait for it to finish")
     battery = link.battery()
-    if battery is not None and battery < opts.min_battery:
+    if battery is None:
+        problems.append(f"can't read the battery ({link.entities['battery']})")
+    elif battery < opts.min_battery:
         problems.append(f"battery at {battery:.0f}%, need {opts.min_battery}%")
     if layout.get("auto_calibration") and not opts.allow_autocal:
         problems.append("BPS auto calibration is on: it changes corrections mid-survey. "
@@ -2369,8 +2437,13 @@ def cmd_survey_drive(args):
     if not info:
         print(f"error: floor '{reg['floor']}' isn't in the BPS layout", file=sys.stderr)
         return 2
-    rooms = _map_rooms(base, token, plan.get("map_entity") or args.map_entity) or {}
-    targets = plan["targets"][:args.max_targets] if args.max_targets else list(plan["targets"])
+    if args.max_targets is not None and args.max_targets < 1:
+        print("error: --max-targets must be 1 or more", file=sys.stderr)
+        return 2
+    rooms = _map_rooms(base, token, args.map_entity or plan.get("map_entity")) or {}
+    targets = list(plan["targets"])
+    if args.max_targets is not None:
+        targets = targets[:args.max_targets]
     if args.revisit and targets:
         targets.append({**targets[0], "label": targets[0]["label"] + "-again"})
     offset = _ha_clock_offset(base, token)
@@ -2379,6 +2452,14 @@ def cmd_survey_drive(args):
     note = _height_note(args.tracker, args.height, snap["tracker_heights"])
     if note:
         notes.append(note)
+    try:
+        live = {row.get("ent") for row in (_get(base + "/api/bps/cords", token) or [])}
+    except Exception:  # noqa: BLE001
+        live = set()
+    if args.tracker not in live:
+        problems.append(f"BPS has no position for '{args.tracker}' (it has: "
+                        f"{', '.join(sorted(t for t in live if t)) or 'none'}); the tracker id is "
+                        "the part before _distance_to_ in its Bermuda sensors")
     for n in notes:
         print(f"note: {n}")
     if problems:
@@ -2405,9 +2486,14 @@ def cmd_survey_drive(args):
     if not args.yes and input("Type yes to start: ").strip().lower() != "yes":
         print("Not driving.")
         return 1
-    rec = Recorder(base, token, args.out, 1.0, args.sensors, 5.0).open()
+    rec = Recorder(base, token, args.out, 1.0, args.sensors, 5.0, offset=offset).open()
     thread = threading.Thread(target=rec.run, daemon=True)
     thread.start()
+
+    def heard(t0, t1):
+        if not thread.is_alive():
+            raise SurveyAbort("stopped", "the BPS recording stopped")
+        return rec.fixes_between(args.tracker, t0, t1)
     opts = argparse.Namespace(**vars(args))
     opts.reg = reg
     try:
@@ -2418,8 +2504,7 @@ def cmd_survey_drive(args):
             emit({"type": "stops-header", "started": time.time(), "url": base, "floor": reg["floor"],
                   "robot": args.robot, "clock_offset": offset, "registration": reg,
                   "plan": args.plan, "auto": True})
-            ended, counts = drive_survey(link, targets, dock_mm, opts, emit, print,
-                                         heard=lambda t0, t1: rec.fixes_between(args.tracker, t0, t1))
+            ended, counts = drive_survey(link, targets, dock_mm, opts, emit, print, heard=heard)
             emit({"type": "survey-end", "ended": ended, **counts})
     finally:
         rec.stop()
