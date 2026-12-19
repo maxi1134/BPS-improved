@@ -724,3 +724,352 @@ def test_a_failed_end_read_is_not_a_calibration_change(tmp_path):
     stops = tmp_path / "s.jsonl"
     stops.write_text(json.dumps(_stop()) + "\n", encoding="utf-8")
     assert ev._score_stop_file(str(rec), str(stops), 30.0)["changed_mid_run"] is False
+
+
+# =========================================================================== #
+# survey: the robot drives itself (plan + drive), against a simulated robot
+# =========================================================================== #
+def _survey_floor():
+    # Two 6 m x 4 m rooms side by side at 80 px/m.
+    return {"scale": FLOOR_SCALE,
+            "zones": [_square("Kitchen", 0, 0, 480, 320), _square("Salon", 480, 0, 960, 320)],
+            "receivers": {"probe_a": {"x": 0.0, "y": 0.0, "height": None, "correction": 1.0}}}
+
+
+def _survey_reg():
+    # px = 0.08 * (x, -y) + (-1000, 2000): robot mm (y-up) onto the floor plan.
+    reg = {"a": [0.08, 0.0], "b": [-1000.0, 2000.0], "flip": True, "floor": "F"}
+    boxes = {}
+    for name, (x0, y0, x1, y1) in {"Kitchen": (0, 0, 480, 320), "Salon": (480, 0, 960, 320)}.items():
+        a = ev.robot_mm_for_px(reg, (x0, y0))
+        b = ev.robot_mm_for_px(reg, (x1, y1))
+        boxes[name] = {"x0": min(a[0], b[0]), "y0": min(a[1], b[1]),
+                       "x1": max(a[0], b[0]), "y1": max(a[1], b[1]), "name": name}
+    reg["pairs"] = [{"name": n, "room": n, "mm": [(b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2],
+                     "px": [0, 0]} for n, b in boxes.items()]
+    return reg, boxes
+
+
+def test_robot_mm_for_px_undoes_the_registration():
+    reg = _true_reg(rot_deg=37.0)
+    for mm in [(25000.0, 26000.0), (10.0, -5.0)]:
+        back = ev.robot_mm_for_px(reg, ev.apply_registration(reg, mm))
+        assert back == pytest.approx(mm)
+
+
+def test_plan_puts_spots_deep_in_each_room_and_apart():
+    reg, rooms = _survey_reg()
+    info = _survey_floor()
+    targets, skipped = ev.plan_targets(reg, info, rooms, spacing_m=1.5, per_room=2, edge_margin_m=0.75)
+    assert not skipped
+    assert sorted({t["zone"] for t in targets}) == ["Kitchen", "Salon"]
+    for t in targets:
+        assert ev.zone_for_point(info["zones"], t["px"]) == t["zone"]
+        assert t["edge_m"] >= 0.75
+        assert ev.apply_registration(reg, t["mm"]) == pytest.approx(t["px"], abs=0.1)
+    for zone in ("Kitchen", "Salon"):
+        a, b = [t for t in targets if t["zone"] == zone]
+        assert math.hypot(a["px"][0] - b["px"][0], a["px"][1] - b["px"][1]) / FLOOR_SCALE >= 1.5
+    assert [t["label"] for t in targets if t["zone"] == "Kitchen"] == ["kitchen-1", "kitchen-2"]
+
+
+def test_plan_skips_a_room_too_narrow_for_the_margin():
+    reg, rooms = _survey_reg()
+    info = _survey_floor()
+    targets, skipped = ev.plan_targets(reg, info, rooms, edge_margin_m=2.5)
+    assert targets == [] and {z for z, _ in skipped} == {"Kitchen", "Salon"}
+
+
+def test_tour_order_untangles_a_crossing():
+    import itertools
+    pts = [(3500, 4500), (1500, 6000), (7500, 2000), (1000, 1000), (0, 6000), (8500, 4500)]
+    start = (0, 0)
+
+    def length(seq):
+        r = [start] + list(seq) + [start]
+        return sum(math.hypot(r[i + 1][0] - r[i][0], r[i + 1][1] - r[i][1]) for i in range(len(r) - 1))
+    best = min(length(p) for p in itertools.permutations(pts))   # 25683 mm
+    tour = ev.order_targets([{"label": str(i), "mm": p} for i, p in enumerate(pts)], start)
+    # Nearest-neighbour alone gives 30526 mm here; 2-opt has to find the best.
+    assert length([t["mm"] for t in tour]) == pytest.approx(best)
+
+
+def test_frame_drift_detects_a_remapped_robot():
+    reg, rooms = _survey_reg()
+    assert ev.frame_drift_m(reg, rooms) == pytest.approx(0.0)
+    moved = {k: {**v, "x0": v["x0"] + 800, "x1": v["x1"] + 800} for k, v in rooms.items()}
+    assert ev.frame_drift_m(reg, moved) == pytest.approx(0.8)
+    assert ev.frame_drift_m(reg, {}) is None
+
+
+def test_plan_svg_is_well_formed_and_escaped():
+    import xml.dom.minidom
+    info = _survey_floor()
+    info["zones"][0]["name"] = "Kids' <room> & co"
+    svg = ev.plan_svg(info, [{"label": "x-1", "px": [100, 100]}], dock_px=(50, 50))
+    xml.dom.minidom.parseString(svg)
+
+
+class FakeRobot:
+    """A Roborock on a simulated clock. It leaves the dock `depart_s` after a
+    go-to, drives at `speed` mm/s, and stops `idle`. `script` can override the
+    status at given simulated times."""
+
+    def __init__(self, dock=(0.0, 0.0), speed=300.0, depart_s=6.0, battery=90.0,
+                 refuse=False, never_arrive=False, script=None):
+        self.t = 0.0
+        self.pos = list(dock)
+        self.dock = dock
+        self.speed, self.depart_s = speed, depart_s
+        self.battery_level = battery
+        self.refuse, self.never_arrive = refuse, never_arrive
+        self.script = script or {}
+        self.status_now = "charging"
+        self.target = None
+        self.sent_at = None
+        self.commands = []
+        self.offset = 0.0
+        self.entities = ev.robot_entities("vacuum.q")
+
+    # clock
+    def now(self):
+        return self.t
+
+    def ha_now(self):
+        return self.t + 1000.0
+
+    def sleep(self, s):
+        self._advance(s)
+
+    def _advance(self, s):
+        end = self.t + s
+        while self.t < end:
+            step = min(1.0, end - self.t)
+            self.t += step
+            if self.target is not None and self.status_now in ("charging", "going_to_target",
+                                                                "idle", "charger_disconnected"):
+                if self.t - self.sent_at >= self.depart_s:
+                    if self.never_arrive:
+                        self.status_now = "going_to_target"
+                        continue
+                    dx, dy = self.target[0] - self.pos[0], self.target[1] - self.pos[1]
+                    dist = math.hypot(dx, dy)
+                    if dist <= self.speed * step:
+                        self.pos = list(self.target)
+                        self.target = None
+                        self.status_now = "idle"
+                    else:
+                        self.pos[0] += dx / dist * self.speed * step
+                        self.pos[1] += dy / dist * self.speed * step
+                        self.status_now = "going_to_target"
+            if self.status_now == "returning_home" and self.t - self.sent_at >= 20:
+                self.status_now, self.pos = "charging", list(self.dock)
+
+    # HA
+    def state(self, key):
+        # script: {from_t: (key, value)} holds from then on, or
+        #         {from_t: (key, value, until_t)} holds for a window only.
+        for when, entry in sorted(self.script.items()):
+            k, value = entry[0], entry[1]
+            until = entry[2] if len(entry) > 2 else float("inf")
+            if k == key and when <= self.t < until:
+                return value
+        if key == "status":
+            return self.status_now
+        if key == "error":
+            return "none"
+        if key == "battery":
+            return str(self.battery_level)
+        return None
+
+    def battery(self):
+        return ev._state_number(self.state("battery"))
+
+    def position(self):
+        self.commands.append("position")
+        return tuple(self.pos)
+
+    def goto(self, mm):
+        self.commands.append(("goto", tuple(mm)))
+        if self.refuse:
+            return
+        self.target, self.sent_at = tuple(mm), self.t
+
+    def stop(self):
+        self.commands.append("stop")
+        self.target = None
+        self.status_now = "idle"
+
+    def go_home(self):
+        self.commands.append("go_home")
+        self.target, self.sent_at, self.status_now = None, self.t, "returning_home"
+
+
+def _opts(**kw):
+    reg, _ = _survey_reg()
+    base = dict(tracker="tag", height=0.1, dwell=90.0, settle=30.0, max_minutes=90.0,
+                home_battery=35.0, reg=reg)
+    base.update(kw)
+    return types.SimpleNamespace(**base)
+
+
+TARGETS = [{"label": "kitchen-1", "zone": "Kitchen", "mm": [3000, 2000]},
+           {"label": "salon-1", "zone": "Salon", "mm": [8000, 2000]}]
+
+
+def _drive(robot, targets=TARGETS, heard=lambda t0, t1: 50, **kw):
+    out, said = [], []
+    ended, counts = ev.drive_survey(robot, targets, tuple(robot.dock), _opts(**kw), out.append,
+                                    said.append, heard)
+    return ended, counts, out, said
+
+
+def test_survey_happy_path_keeps_every_stop_and_goes_home():
+    robot = FakeRobot()
+    ended, counts, stops, _ = _drive(robot)
+    assert ended == "all spots done" and counts == {"kept": 2, "invalid": 0, "rejected": 0}
+    assert [s["label"] for s in stops] == ["kitchen-1", "salon-1"]
+    assert all(s["valid"] and s["source"] == "robot-goto" for s in stops)
+    assert stops[0]["robot_mm_a"] == [3000, 2000] and stops[0]["miss_m"] == 0.0
+    assert stops[0]["t1"] - stops[0]["t0"] >= 90
+    assert robot.commands[-1] == "go_home"
+    sent = {c[0] if isinstance(c, tuple) else c for c in robot.commands}
+    assert sent <= {"goto", "position", "go_home", "stop"}, "never vacuum.start"
+
+
+def test_a_fault_ends_the_survey_and_sends_nothing_more():
+    robot = FakeRobot(script={10.0: ("status", "error")})
+    ended, counts, stops, _ = _drive(robot)
+    assert "reports error" in ended
+    assert "go_home" not in robot.commands and "stop" not in robot.commands
+
+
+def test_someone_else_taking_the_robot_ends_the_survey_quietly():
+    robot = FakeRobot(script={12.0: ("status", "segment_cleaning")})
+    ended, counts, stops, _ = _drive(robot)
+    assert "segment_cleaning" in ended
+    assert robot.commands.count(("goto", (3000, 2000))) == 1
+    assert "go_home" not in robot.commands
+
+
+def test_a_spot_it_never_reaches_is_stopped_and_two_in_a_row_end_it():
+    robot = FakeRobot(never_arrive=True)
+    ended, counts, stops, _ = _drive(robot)
+    assert robot.commands.count("stop") == 2
+    assert "timed out" in ended and robot.commands[-1] == "go_home"
+    assert all(s["timed_out"] for s in stops)
+
+
+def test_two_refused_spots_end_it():
+    robot = FakeRobot(refuse=True)
+    ended, counts, _, _ = _drive(robot)
+    assert counts["rejected"] == 2 and "refused two spots" in ended
+    assert robot.commands[-1] == "go_home"
+
+
+def test_a_silent_tag_twice_ends_it():
+    robot = FakeRobot()
+    ended, counts, stops, _ = _drive(robot, heard=lambda t0, t1: 0)
+    assert "tag still on" in ended
+    assert [s["reason"] for s in stops] == ["tag not heard (0 fixes from BPS)"] * 2
+
+
+def test_a_robot_that_moves_mid_stop_is_not_kept():
+    robot = FakeRobot(script={70.0: ("status", "going_to_target", 75.0)})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert stops[0]["valid"] is False and "moved" in stops[0]["reason"]
+
+
+def test_low_battery_ends_it_and_goes_home():
+    robot = FakeRobot(battery=30.0)
+    ended, counts, stops, _ = _drive(robot)
+    assert "battery" in ended and stops == [] and robot.commands == ["go_home"]
+
+
+def test_an_interrupt_still_sends_it_home():
+    robot = FakeRobot()
+
+    def boom(t0, t1):
+        raise KeyboardInterrupt
+    ended, counts, stops, _ = _drive(robot, heard=boom)
+    assert ended == "interrupted" and robot.commands[-1] == "go_home"
+
+
+def _preflight(robot, **kw):
+    reg, rooms = _survey_reg()
+    opts = types.SimpleNamespace(ignore_dock_error=False, min_battery=60, allow_autocal=False,
+                                 allow_night=False)
+    for k, v in kw.items():
+        setattr(opts, k, v)
+    import datetime as dt
+    layout = {"auto_calibration": kw.pop("autocal", False)}
+    plan = {"registration": ev.registration_fingerprint(reg)}
+    return ev.survey_preflight(robot, opts, layout, reg, rooms, plan, dt.datetime(2026, 12, 20, 14, 0))
+
+
+def test_preflight_passes_a_docked_ready_robot():
+    assert _preflight(FakeRobot()) == ([], [])
+
+
+@pytest.mark.parametrize("script, needle", [
+    ({0.0: ("status", "idle")}, "start on its dock"),
+    ({0.0: ("error", "robot_trapped")}, "robot_trapped"),
+    ({0.0: ("dock_error", "water_empty")}, "water_empty"),
+    ({0.0: ("cleaning", "on")}, "cleaning job"),
+    ({0.0: ("mop_drying", "on")}, "drying the mops"),
+    ({0.0: ("battery", "40")}, "battery at 40%"),
+])
+def test_preflight_refuses(script, needle):
+    problems, _ = _preflight(FakeRobot(script=script))
+    assert any(needle in p for p in problems), problems
+
+
+def test_preflight_dock_error_can_be_waived_and_autocal_refused():
+    problems, notes = _preflight(FakeRobot(script={0.0: ("dock_error", "water_empty")}),
+                                 ignore_dock_error=True)
+    assert problems == [] and any("water_empty" in n for n in notes)
+    robot = FakeRobot()
+    reg, rooms = _survey_reg()
+    import datetime as dt
+    opts = types.SimpleNamespace(ignore_dock_error=False, min_battery=60, allow_autocal=False,
+                                 allow_night=False)
+    plan = {"registration": ev.registration_fingerprint(reg)}
+    problems, _ = ev.survey_preflight(robot, opts, {"auto_calibration": True}, reg, rooms, plan,
+                                      dt.datetime(2026, 12, 20, 14, 0))
+    assert any("auto calibration" in p for p in problems)
+    problems, _ = ev.survey_preflight(robot, opts, {}, reg, rooms, plan, dt.datetime(2026, 12, 20, 23, 0))
+    assert any("night" in p for p in problems)
+    problems, _ = ev.survey_preflight(robot, opts, {}, reg, rooms, {"registration": "other"},
+                                      dt.datetime(2026, 12, 20, 14, 0))
+    assert any("another registration" in p for p in problems)
+
+
+def test_a_brief_idle_mid_trip_is_not_an_arrival():
+    # Roborocks show "idle" for a few seconds mid-job; arriving needs it held.
+    # A 9 m trip takes ~30 s, so a 4 s idle at 12-16 s is mid-way.
+    far = [{"label": "far-1", "zone": "Salon", "mm": [9000, 0]}]
+    robot = FakeRobot(script={12.0: ("status", "idle", 16.0)})
+    ended, counts, stops, _ = _drive(robot, targets=far)
+    assert stops[0]["valid"], stops[0]["reason"]
+    assert stops[0]["robot_mm_a"] == [9000, 0], "read A only once it really arrived"
+
+
+def test_stops_lost_to_movement_are_not_a_missing_tag():
+    # Two stops spoilt by the robot moving: not kept, but the survey goes on.
+    robot = FakeRobot(script={60.0: ("status", "going_to_target", 64.0),
+                              150.0: ("status", "going_to_target", 154.0)})
+    ended, counts, stops, _ = _drive(robot)
+    assert [s["valid"] for s in stops] == [False, False]
+    assert ended == "all spots done"
+
+
+def test_preflight_refuses_a_remapped_robot():
+    reg, rooms = _survey_reg()
+    moved = {k: {**v, "x0": v["x0"] + 800, "x1": v["x1"] + 800} for k, v in rooms.items()}
+    import datetime as dt
+    opts = types.SimpleNamespace(ignore_dock_error=False, min_battery=60, allow_autocal=False,
+                                 allow_night=False)
+    problems, _ = ev.survey_preflight(FakeRobot(), opts, {}, reg, moved,
+                                      {"registration": ev.registration_fingerprint(reg)},
+                                      dt.datetime(2026, 12, 20, 14, 0))
+    assert any("moved 0.80 m" in p for p in problems), problems

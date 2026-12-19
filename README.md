@@ -800,6 +800,64 @@ the two maps is only good to about half a metre. So read a single small error
 with a pinch of salt, and trust comparisons between runs, where that offset
 is the same on both sides.
 
+### Let the robot do it
+
+Parking the robot by hand ten times gets old fast. So now it drives itself.
+
+#### 1: Plan
+
+```bash
+python3 tools/bps_eval.py survey plan --url ... --reg reg.json \
+    --map-entity image.<your_vacuum>_map_0_custom --robot vacuum.<your_vacuum> \
+    --out plan.json --svg plan.svg
+```
+
+It picks up to two spots per room, deep inside each zone (at least 0.75 m
+from its edges) and inside the robot's own idea of that room, then orders
+them into a short tour from the dock. Nothing moves. Open `plan.svg` and
+look at it: room boxes and zones know nothing about furniture, so delete any
+spot that sits under a bed, a table or a sofa from `plan.json`. Rooms too
+narrow for a spot are listed; do those by hand with `mark`.
+
+#### 2: Drive, one spot first
+
+```bash
+python3 tools/bps_eval.py survey drive --url ... --plan plan.json --reg reg.json \
+    --robot vacuum.<your_vacuum> --tracker <tag_tracker> \
+    --out run1.jsonl --stops-out stops1.jsonl --sensors <tag_tracker> --max-targets 1
+```
+
+The first time, run it with `--max-targets 1` and **watch the robot**: check
+that it leaves the dock, gets there, sits still, and doesn't run its fan or
+mops. Then drop the flag. It records BPS by itself while it drives, so
+there's no second terminal this time.
+
+It only starts from the dock, charged to at least 60%, with no error on the
+robot or the dock, no open cleaning job, BPS auto calibration paused, the
+robot's map unchanged since you registered, and not at night. Then it asks
+you to type `yes`.
+
+At each spot it waits for the robot to really stop, reads its position,
+listens for 90 seconds, reads it again, and keeps the stop only if the robot
+didn't move and BPS heard the tag. It never sends **Start** (that would clean
+the house). It sends the robot home at the end, on Ctrl-C, on a low battery,
+after 90 minutes, or after two failed spots in a row. If the robot reports an
+error, or something else starts using it (a schedule, the app), it stops
+sending anything and tells you to check on it.
+
+Keep the computer awake while it runs. If you want a safety net for the day
+it doesn't, add an automation in Home Assistant that sends the vacuum home
+when it has sat idle away from the dock for 15 minutes.
+
+Then score it exactly like a hand-marked run:
+
+```bash
+python3 tools/bps_eval.py score run1.jsonl --stops stops1.jsonl
+```
+
+Run the same plan again later and compare with `--baseline`: the spots keep
+their labels, so the stops pair up. Voila!
+
 ## Floor election by hypothesis competition
 
 Which floor a tracker is on used to be decided by **one number**: the floor

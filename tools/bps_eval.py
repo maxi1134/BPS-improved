@@ -57,6 +57,12 @@ tracker at a known place. Four more subcommands use that, all read-only:
            the right room was reported, and each receiver's distance reading
            against the true distance (pass `record --sensors` for that).
 
+  survey plan / survey drive
+           The same, with the robot driving itself. `plan` picks spots inside
+           each matched room and writes plan.json (and a picture); it moves
+           nothing. `drive` sends the robot to each spot with go-to, takes a
+           stop there, records BPS meanwhile, and sends it home at the end.
+
   python3 bps_eval.py register --url ... --map-entity image.<vacuum>_map --out reg.json
   python3 bps_eval.py record --url ... --out run.jsonl --sensors <tag>
   python3 bps_eval.py mark --url ... --robot vacuum.<vacuum> --reg reg.json \\
@@ -64,8 +70,9 @@ tracker at a known place. Four more subcommands use that, all read-only:
   python3 bps_eval.py score run.jsonl --stops stops.jsonl
 
 The robot's position comes from the `roborock.get_vacuum_current_position`
-action (a read: it fetches the robot's map). Nothing here commands the
-vacuum, and nothing is written to Home Assistant or BPS.
+action (a read: it fetches the robot's map). Only `survey drive` commands the
+vacuum (go-to, stop, return to base - never start, which would clean), and
+nothing is ever written to Home Assistant or BPS.
 
 Typical use
 -----------
@@ -77,11 +84,13 @@ Typical use
   python3 bps_eval.py score after.jsonl --baseline before.jsonl
 
 A long-lived access token (Profile -> Security -> Long-lived access tokens)
-is read from --token or the BPS_TOKEN environment variable. The tool only
-reads (/api/bps/cords, /api/bps/read_text, entity states, and the robot
-position action above); it never writes to HA.
+is read from --token or the BPS_TOKEN environment variable. Apart from
+`survey drive` moving the vacuum, the tool only reads (/api/bps/cords,
+/api/bps/read_text, entity states, and the robot position action above); it
+never writes to HA.
 """
 import argparse
+import datetime
 import email.utils
 import hashlib
 import json
@@ -89,6 +98,7 @@ import math
 import os
 import random
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -333,105 +343,153 @@ def _state_number(state):
     return v if math.isfinite(v) else None
 
 
+class Recorder:
+    """Polls BPS's published fixes (and optionally trackers' Bermuda distance
+    sensors) into a recording file.
+
+    `record` runs it in the foreground. `survey drive` runs it on a thread
+    beside the robot, so a survey can't be run with the recording forgotten,
+    and the two share one clock offset.
+    """
+
+    def __init__(self, base, token, out, interval=1.0, sensor_prefixes=None,
+                 sensor_interval=5.0, say=print):
+        self.base, self.token, self.out = base, token, out
+        self.interval, self.sensor_interval = interval, sensor_interval
+        self.sensor_prefixes = list(sensor_prefixes or [])
+        self.say = say
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.n_samples = 0
+        self.fix_times = {}       # ent -> [HA epoch of each new fix]
+        self.fh = None
+
+    def open(self):
+        base, token = self.base, self.token
+        self.scales = _fetch_scales(base, token)
+        self.layout = layout_snapshot(_fetch_layout(base, token))
+        self.offset = _ha_clock_offset(base, token)
+        self.started = time.time()
+        self.sensors = {}
+        if self.sensor_prefixes:
+            try:
+                self.sensors = _distance_sensor_ids(_get(base + "/api/states", token),
+                                                    set(self.sensor_prefixes))
+            except Exception as e:  # noqa: BLE001
+                print(f"warning: could not list entity states: {e}", file=sys.stderr)
+            missing = set(self.sensor_prefixes) - {t for t, _r in self.sensors.values()}
+            if missing:
+                print(f"warning: no Bermuda distance sensors found for {sorted(missing)} "
+                      "(enabled sensor.<tracker>_distance_to_<receiver> entities are needed)",
+                      file=sys.stderr)
+        if not self.layout["floors"]:
+            print("warning: could not read the BPS layout. Fixes are still recorded, but stops "
+                  "can't be scored against this recording.", file=sys.stderr)
+        self.fh = open(self.out, "w", encoding="utf-8")
+        self._write({
+            "type": "header", "started": self.started, "url": base, "scales": self.scales,
+            "layout": self.layout, "corrections_hash": corrections_hash(self.layout),
+            "clock_offset": self.offset, "sensors": sorted(self.sensors),
+        })
+        return self
+
+    def _write(self, rec):
+        with self.lock:
+            self.fh.write(json.dumps(rec) + "\n")
+
+    def poll_once(self, last_updated, state):
+        base, token = self.base, self.token
+        t = time.time()
+        try:
+            rows = _get(base + "/api/bps/cords", token)
+        except Exception as e:  # noqa: BLE001 - keep recording through blips
+            print(f"  poll error: {e}", file=sys.stderr)
+            rows = None
+        for row in rows or []:
+            ent = row.get("ent")
+            upd = row.get("updated")
+            if ent is None or upd is None or last_updated.get(ent) == upd:
+                continue  # not a new fix for this tracker
+            last_updated[ent] = upd
+            self._write({
+                "ent": ent, "updated": upd,
+                "cords": row.get("cords"), "raw": row.get("raw"),
+                "floor": row.get("floor"), "zone": row.get("zone"),
+                "rms_m": row.get("rms_m"), "conf": row.get("conf"),
+            })
+            with self.lock:
+                self.n_samples += 1
+                if isinstance(upd, (int, float)):
+                    self.fix_times.setdefault(ent, []).append(float(upd))
+        if self.sensors and t >= state["next_sensor_poll"]:
+            state["next_sensor_poll"] = t + self.sensor_interval
+            for eid, (tracker, receiver) in self.sensors.items():
+                try:
+                    st = _get(base + "/api/states/" + eid, token)
+                except Exception:  # noqa: BLE001 - one missed poll is fine
+                    continue
+                # The value in force when polled, stamped on HA's clock (a
+                # Bermuda distance often holds for many seconds, so its own
+                # last_updated says little about "now").
+                self._write({"type": "sensor", "ent": tracker, "receiver": receiver,
+                             "t": time.time() + self.offset, "value": sensor_metres(st)})
+        with self.lock:
+            self.fh.flush()
+        return t
+
+    def run(self, deadline=None, progress=False):
+        """Poll until stop() or the deadline. KeyboardInterrupt propagates."""
+        last_updated, state = {}, {"next_sensor_poll": 0.0}
+        while not self.stop_event.is_set() and (deadline is None or time.time() < deadline):
+            t = self.poll_once(last_updated, state)
+            if progress and self.n_samples and self.n_samples % 30 == 0:
+                print(f"  {self.n_samples} samples...", end="\r", flush=True)
+            slept = self.interval - (time.time() - t)
+            if slept > 0:
+                self.stop_event.wait(slept)
+
+    def stop(self):
+        self.stop_event.set()
+
+    def fixes_between(self, ent, t0, t1):
+        """How many new fixes BPS published for `ent` between two HA times."""
+        with self.lock:
+            return sum(1 for t in self.fix_times.get(ent, []) if t0 <= t <= t1)
+
+    def close(self):
+        end_layout = layout_snapshot(_fetch_layout(self.base, self.token))
+        end_hash = corrections_hash(end_layout) if end_layout["floors"] else None
+        self._write({"type": "footer", "ended": time.time(), "corrections_hash": end_hash})
+        self.fh.close()
+        if end_hash is not None and self.layout["floors"] and \
+                end_hash != corrections_hash(self.layout):
+            print("warning: receiver corrections changed during this recording "
+                  "(auto-calibration?). Stops before and after the change were not "
+                  "scored under the same calibration.", file=sys.stderr)
+
+
 def cmd_record(args):
     token = args.token or os.environ.get("BPS_TOKEN")
     if not token:
         print("error: pass --token or set BPS_TOKEN", file=sys.stderr)
         return 2
-    base = args.url.rstrip("/")
-    scales = _fetch_scales(base, token)
-    layout = layout_snapshot(_fetch_layout(base, token))
-    offset = _ha_clock_offset(base, token)
-    started = time.time()
-
-    sensors = {}
-    if args.sensors:
-        try:
-            sensors = _distance_sensor_ids(_get(base + "/api/states", token), set(args.sensors))
-        except Exception as e:  # noqa: BLE001
-            print(f"warning: could not list entity states: {e}", file=sys.stderr)
-        missing = set(args.sensors) - {t for t, _r in sensors.values()}
-        if missing:
-            print(f"warning: no Bermuda distance sensors found for {sorted(missing)} "
-                  "(enabled sensor.<tracker>_distance_to_<receiver> entities are needed)",
-                  file=sys.stderr)
-    if not layout["floors"]:
-        print("warning: could not read the BPS layout. Fixes are still recorded, but stops "
-              "can't be scored against this recording.", file=sys.stderr)
-    if layout["auto_calibration"]:
+    rec = Recorder(args.url.rstrip("/"), token, args.out, args.interval,
+                   args.sensors, args.sensor_interval).open()
+    if rec.layout["auto_calibration"]:
         print("note: auto-calibration is ON, so corrections can change mid-recording. "
               "Pause it for a survey you want to compare against another.")
-
-    last_updated = {}          # ent -> last `updated` written (dedup key)
-    n_samples = 0
-    deadline = started + args.duration if args.duration else None
-    next_sensor_poll = 0.0
-
-    with open(args.out, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({
-            "type": "header", "started": started, "url": base, "scales": scales,
-            "layout": layout, "corrections_hash": corrections_hash(layout),
-            "clock_offset": offset, "sensors": sorted(sensors),
-        }) + "\n")
-        fh.flush()
-        print(f"recording -> {args.out}  (scales: {scales or 'none - pixel units'})")
-        if sensors:
-            print(f"  and {len(sensors)} distance sensors every {args.sensor_interval:g}s")
-        print("Ctrl-C to stop." if not deadline else f"stops after {args.duration}s.")
-        try:
-            while deadline is None or time.time() < deadline:
-                t = time.time()
-                try:
-                    rows = _get(base + "/api/bps/cords", token)
-                except Exception as e:  # noqa: BLE001 - keep recording through blips
-                    print(f"  poll error: {e}", file=sys.stderr)
-                    rows = None
-                for row in rows or []:
-                    ent = row.get("ent")
-                    upd = row.get("updated")
-                    if ent is None or upd is None or last_updated.get(ent) == upd:
-                        continue  # not a new fix for this tracker
-                    last_updated[ent] = upd
-                    fh.write(json.dumps({
-                        "ent": ent, "updated": upd,
-                        "cords": row.get("cords"), "raw": row.get("raw"),
-                        "floor": row.get("floor"), "zone": row.get("zone"),
-                        "rms_m": row.get("rms_m"), "conf": row.get("conf"),
-                    }) + "\n")
-                    n_samples += 1
-                if sensors and t >= next_sensor_poll:
-                    next_sensor_poll = t + args.sensor_interval
-                    for eid, (tracker, receiver) in sensors.items():
-                        try:
-                            st = _get(base + "/api/states/" + eid, token)
-                        except Exception:  # noqa: BLE001 - one missed poll is fine
-                            continue
-                        # The value in force when polled, stamped on HA's clock
-                        # (a Bermuda distance often holds for many seconds, so
-                        # its own last_updated says little about "now").
-                        fh.write(json.dumps({
-                            "type": "sensor", "ent": tracker, "receiver": receiver,
-                            "t": time.time() + offset,
-                            "value": sensor_metres(st),
-                        }) + "\n")
-                fh.flush()
-                if n_samples and n_samples % 30 == 0:
-                    print(f"  {n_samples} samples...", end="\r", flush=True)
-                slept = args.interval - (time.time() - t)
-                if slept > 0:
-                    time.sleep(slept)
-        except KeyboardInterrupt:
-            print("\nstopped.")
-        end_layout = layout_snapshot(_fetch_layout(base, token))
-        end_hash = corrections_hash(end_layout) if end_layout["floors"] else None
-        fh.write(json.dumps({"type": "footer", "ended": time.time(),
-                             "corrections_hash": end_hash}) + "\n")
-    if end_hash is not None and layout["floors"] and end_hash != corrections_hash(layout):
-        print("warning: receiver corrections changed during this recording "
-              "(auto-calibration?). Stops before and after the change were not "
-              "scored under the same calibration.", file=sys.stderr)
-    print(f"done: {n_samples} deduped samples over "
-          f"{time.time() - started:.0f}s -> {args.out}")
+    deadline = rec.started + args.duration if args.duration else None
+    print(f"recording -> {args.out}  (scales: {rec.scales or 'none - pixel units'})")
+    if rec.sensors:
+        print(f"  and {len(rec.sensors)} distance sensors every {args.sensor_interval:g}s")
+    print("Ctrl-C to stop." if not deadline else f"stops after {args.duration}s.")
+    try:
+        rec.run(deadline, progress=True)
+    except KeyboardInterrupt:
+        print("\nstopped.")
+    rec.close()
+    print(f"done: {rec.n_samples} deduped samples over "
+          f"{time.time() - rec.started:.0f}s -> {args.out}")
     return 0
 
 
@@ -1689,6 +1747,690 @@ def cmd_mark(args):
             return 0
 
 
+# --------------------------------------------------------------------------- #
+# Robot survey: the robot drives itself to planned spots (go-to)
+# --------------------------------------------------------------------------- #
+# Everything else in this tool only reads. `survey drive` is the exception: it
+# commands the vacuum (go-to, stop, return to base), and nothing else. It never
+# sends vacuum.start, which with no job running starts a full clean.
+SURVEY_SPACING_M = 1.5
+SURVEY_EDGE_MARGIN_M = 0.75    # from a zone's edges: walls, doorways, the next room
+SURVEY_BOX_MARGIN_MM = 300     # inside the robot's own box for the room
+SURVEY_PER_ROOM = 2
+SURVEY_DWELL_S = 90.0          # STOP_SETTLE_S of it settles, the rest counts
+SURVEY_MIN_BATTERY = 60
+SURVEY_HOME_BATTERY = 35
+SURVEY_MAX_MINUTES = 90
+SURVEY_READ_GAP_S = 20.0       # each position read is a cloud map fetch
+SURVEY_POLL_S = 3.0
+SURVEY_DEPART_S = 75.0
+SURVEY_ARRIVE_HOLD_S = 10.0    # mid-job the robot can show idle for ~6 s
+SURVEY_MIN_FIXES = 3           # fixes BPS must publish during a stop: is the tag heard?
+SURVEY_FRAME_TOL_M = 0.3       # the robot's map moved: register again
+
+# Values of the Roborock status sensor (python-roborock RoborockStateCode).
+# The vacuum entity can't be used: it reads "cleaning" during a go-to.
+ROBOT_DOCKED = {"charging", "charging_complete"}
+ROBOT_DOCK_BUSY = {"emptying_the_bin", "washing_the_mop", "going_to_wash_the_mop",
+                   "air_drying_stopping", "attaching_the_mop", "detaching_the_mop",
+                   "updating", "back_to_dock_washing_duster"}
+ROBOT_TRAVEL = {"going_to_target", "starting"}
+ROBOT_STOPPED = {"idle", "charger_disconnected", "paused"}
+ROBOT_FAULT = {"error", "charging_problem", "device_offline", "locked", "shutting_down",
+               "unknown"}
+
+
+class SurveyAbort(Exception):
+    """Ends a survey. kind "fault" (the robot reports a problem: a person has
+    to look) and "takeover" (someone else is driving it) send nothing more;
+    "stopped" sends the robot home."""
+
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+def registration_fingerprint(reg):
+    """Identifies a registration, so a plan can't be driven with another."""
+    return hashlib.sha1(json.dumps([reg.get("floor"), reg.get("a"), reg.get("b"),
+                                    reg.get("flip")]).encode("utf-8")).hexdigest()[:12]
+
+
+def robot_mm_for_px(reg, px):
+    """Floor-plan pixels -> robot millimetres: apply_registration backwards."""
+    a = complex(reg["a"][0], reg["a"][1])
+    b = complex(reg["b"][0], reg["b"][1])
+    z = (complex(px[0], px[1]) - b) / a
+    return (z.real, -z.imag) if reg["flip"] else (z.real, z.imag)
+
+
+def _slug(name):
+    return "".join(ch if ch.isalnum() else "-" for ch in str(name).lower()).strip("-") or "room"
+
+
+def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SURVEY_PER_ROOM,
+                 edge_margin_m=SURVEY_EDGE_MARGIN_M, box_margin_mm=SURVEY_BOX_MARGIN_MM,
+                 step_m=0.25):
+    """Pick go-to targets, room by room.
+
+    For each room the registration matched, a candidate is a point inside the
+    BPS zone, at least edge_margin_m from its edges (walls, doorways, the room
+    next door), that also falls inside the robot's own box for that room. The
+    deepest one comes first, then the one farthest from those already chosen,
+    while it is at least spacing_m away. Room boxes and zones know nothing
+    about furniture: the plan is a proposal for a person to look at, and a
+    stop's truth is always where the robot actually stopped.
+
+    Returns (targets, skipped): targets carry a stable label (zone-1, zone-2)
+    so a second run pairs with the first.
+    """
+    scale = floor_info["scale"]
+    zones = {z["name"]: z for z in floor_info.get("zones") or [] if not z.get("no_go")}
+    boxes = {r["name"]: r["box"] for r in robot_rooms(rooms)}
+    targets, skipped = [], []
+    for pair in reg.get("pairs", []):
+        if "room" not in pair:
+            continue  # a pin, not a room
+        name = pair["name"]
+        zone, box = zones.get(name), boxes.get(pair["room"])
+        if zone is None or box is None:
+            skipped.append((name, "the zone or the robot's room is gone; register again"))
+            continue
+        poly = zone_points(zone)
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        step = step_m * scale
+        m = box_margin_mm
+        cands = []
+        x = min(xs) + step / 2
+        while x < max(xs):
+            y = min(ys) + step / 2
+            while y < max(ys):
+                pt = (x, y)
+                if _point_in_polygon(pt, poly):
+                    edge = _poly_edge_distance(pt, poly) / scale
+                    if edge >= edge_margin_m:
+                        mm = robot_mm_for_px(reg, pt)
+                        if box[0] + m <= mm[0] <= box[2] - m and box[1] + m <= mm[1] <= box[3] - m:
+                            cands.append((edge, pt, mm))
+                y += step
+            x += step
+        if not cands:
+            skipped.append((name, f"no spot {edge_margin_m:g} m from its edges inside the "
+                                  "robot's room: mark it by hand"))
+            continue
+        cands.sort(key=lambda c: (-c[0], c[1]))
+        chosen = [cands[0]]
+        while len(chosen) < per_room:
+            best = max(cands, key=lambda c: min(math.hypot(c[1][0] - k[1][0], c[1][1] - k[1][1])
+                                                for k in chosen))
+            far = min(math.hypot(best[1][0] - k[1][0], best[1][1] - k[1][1]) for k in chosen) / scale
+            if far < spacing_m:
+                break
+            chosen.append(best)
+        for i, (edge, pt, mm) in enumerate(chosen, 1):
+            targets.append({"label": f"{_slug(name)}-{i}", "zone": name, "room": pair["room"],
+                            "px": [round(pt[0], 1), round(pt[1], 1)],
+                            "mm": [int(round(mm[0])), int(round(mm[1]))],
+                            "edge_m": round(edge, 2)})
+    return targets, skipped
+
+
+def order_targets(targets, start_mm):
+    """A short tour from start_mm and back: nearest neighbour, then 2-opt.
+    Straight lines in robot millimetres - the robot plans its own way."""
+    def d(a, b):
+        return math.hypot(a[0] - b[0], a[1] - b[1])
+    rest, route, cur = list(targets), [], start_mm
+    while rest:
+        nxt = min(rest, key=lambda t: (d(cur, t["mm"]), t["label"]))
+        route.append(nxt)
+        rest.remove(nxt)
+        cur = nxt["mm"]
+    n = len(route)
+    improved = True
+    while improved:
+        improved = False
+        pts = [start_mm] + [t["mm"] for t in route] + [start_mm]
+        for i in range(1, n):
+            for j in range(i + 1, n + 1):
+                if d(pts[i - 1], pts[j]) + d(pts[i], pts[j + 1]) < \
+                        d(pts[i - 1], pts[i]) + d(pts[j], pts[j + 1]) - 1e-6:
+                    route[i - 1:j] = reversed(route[i - 1:j])
+                    improved = True
+                    break
+            if improved:
+                break
+    return route
+
+
+def plan_svg(floor_info, targets, dock_px=None):
+    """A picture of the plan in floor-plan pixels, to look at before driving:
+    zones, receivers, the dock, and the numbered spots in driving order."""
+    pts = [p for z in floor_info.get("zones") or [] for p in z.get("cords") or []]
+    pts += [(r["x"], r["y"]) for r in (floor_info.get("receivers") or {}).values()]
+    pts += [tuple(t["px"]) for t in targets] + ([tuple(dock_px)] if dock_px else [])
+    if not pts:
+        return "<svg xmlns='http://www.w3.org/2000/svg'/>"
+    pad = 40
+    x0, y0 = min(p[0] for p in pts) - pad, min(p[1] for p in pts) - pad
+    w, h = max(p[0] for p in pts) + pad - x0, max(p[1] for p in pts) + pad - y0
+    r = max(6.0, (floor_info.get("scale") or 40) * 0.25)
+    out = [f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='{x0:.0f} {y0:.0f} {w:.0f} {h:.0f}' "
+           "width='100%' style='background:#fff;font-family:sans-serif'>"]
+    for z in floor_info.get("zones") or []:
+        poly = zone_points(z)
+        if len(poly) < 3:
+            continue
+        fill = "#f2c4c4" if z.get("no_go") else "#e8eef5"
+        out.append("<polygon points='" + " ".join(f"{x:.1f},{y:.1f}" for x, y in poly) +
+                   f"' fill='{fill}' stroke='#8a99aa' stroke-width='2'/>")
+        cx, cy = polygon_centroid(poly)
+        out.append(f"<text x='{cx:.0f}' y='{cy:.0f}' font-size='{r * 1.6:.0f}' fill='#556' "
+                   f"text-anchor='middle'>{_xml(z.get('name'))}</text>")
+    for rid, rx in (floor_info.get("receivers") or {}).items():
+        out.append(f"<rect x='{rx['x'] - r / 2:.1f}' y='{rx['y'] - r / 2:.1f}' width='{r:.1f}' "
+                   f"height='{r:.1f}' fill='#334'><title>{_xml(rid)}</title></rect>")
+    route = ([tuple(dock_px)] if dock_px else []) + [tuple(t["px"]) for t in targets]
+    if len(route) > 1:
+        out.append("<polyline points='" + " ".join(f"{x:.1f},{y:.1f}" for x, y in route) +
+                   "' fill='none' stroke='#d9822b' stroke-width='3' stroke-dasharray='10 6'/>")
+    if dock_px:
+        out.append(f"<rect x='{dock_px[0] - r:.1f}' y='{dock_px[1] - r:.1f}' width='{2 * r:.1f}' "
+                   f"height='{2 * r:.1f}' fill='#2b8a3e'><title>dock</title></rect>")
+    for i, t in enumerate(targets, 1):
+        x, y = t["px"]
+        out.append(f"<circle cx='{x:.1f}' cy='{y:.1f}' r='{r:.1f}' fill='#d9822b'>"
+                   f"<title>{_xml(t['label'])}</title></circle>")
+        out.append(f"<text x='{x:.1f}' y='{y + r * 0.45:.1f}' font-size='{r * 1.2:.0f}' "
+                   f"fill='#fff' text-anchor='middle'>{i}</text>")
+    out.append("</svg>")
+    return "\n".join(out)
+
+
+def _xml(text):
+    return (str(text).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace("'", "&apos;"))
+
+
+def frame_drift_m(reg, rooms):
+    """How far, at most, the robot's rooms have moved since registering (m).
+    A robot that re-mapped the house has new millimetres: every target would
+    land in the wrong place. None when no room can be compared."""
+    boxes = {r["name"]: r["box"] for r in robot_rooms(rooms)}
+    worst = None
+    for pair in reg.get("pairs", []):
+        box = boxes.get(pair.get("room"))
+        if box is None or "mm" not in pair:
+            continue
+        cx, cy = (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0
+        moved = math.hypot(cx - pair["mm"][0], cy - pair["mm"][1]) / 1000.0
+        worst = moved if worst is None else max(worst, moved)
+    return worst
+
+
+def robot_entities(vacuum):
+    """The Roborock entities a survey watches, named after the vacuum entity."""
+    oid = vacuum.split(".", 1)[1]
+    return {"status": f"sensor.{oid}_status", "battery": f"sensor.{oid}_battery",
+            "error": f"sensor.{oid}_vacuum_error", "dock_error": f"sensor.{oid}_dock_dock_error",
+            "cleaning": f"binary_sensor.{oid}_cleaning",
+            "mop_drying": f"binary_sensor.{oid}_dock_mop_drying"}
+
+
+class RobotLink:
+    """The survey's only line to the robot, over HA's REST API."""
+
+    def __init__(self, base, token, vacuum, offset=0.0, service=DEFAULT_POSITION_SERVICE):
+        self.base, self.token, self.vacuum = base, token, vacuum
+        self.offset, self.service = offset, service
+        self.entities = robot_entities(vacuum)
+        self._last_read = None
+
+    def now(self):
+        return time.time()
+
+    def ha_now(self):
+        return time.time() + self.offset
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+    def state(self, key):
+        """An entity's state string, or None when it doesn't exist."""
+        try:
+            st = _get(self.base + "/api/states/" + self.entities[key], self.token)
+        except Exception:  # noqa: BLE001 - one missed poll is not a verdict
+            return "unreachable"
+        return (st or {}).get("state")
+
+    def battery(self):
+        return _state_number(self.state("battery"))
+
+    def position(self):
+        if self._last_read is not None:
+            wait = SURVEY_READ_GAP_S - (self.now() - self._last_read)
+            if wait > 0:
+                self.sleep(wait)
+        try:
+            return _robot_position(self.base, self.token, self.vacuum, self.service)
+        finally:
+            self._last_read = self.now()
+
+    def _call(self, domain, service, data, timeout=60):
+        _request("POST", f"{self.base}/api/services/{domain}/{service}", self.token,
+                 {"entity_id": self.vacuum, **data}, timeout)
+
+    def goto(self, mm):
+        # Waits for the integration's own refresh after the command: give it time.
+        self._call("roborock", "set_vacuum_goto_position", {"x": int(mm[0]), "y": int(mm[1])})
+
+    def stop(self):
+        self._call("vacuum", "stop", {})
+
+    def go_home(self):
+        self._call("vacuum", "return_to_base", {})
+
+
+def _classify(status):
+    if status in ROBOT_FAULT:
+        return "fault"
+    if status in ROBOT_TRAVEL:
+        return "travel"
+    if status in ROBOT_STOPPED:
+        return "stopped"
+    if status in ROBOT_DOCKED:
+        return "docked"
+    if status in ROBOT_DOCK_BUSY:
+        return "dock_busy"
+    if status in (None, "unavailable", "unreachable"):
+        return "unknown"
+    return "other"
+
+
+def _check_robot(link, allowed, unknown_since, what):
+    """Poll the status once; raise unless it is one of `allowed` classes.
+    'unknown' (unavailable, unreachable) is tolerated for 120 s."""
+    status = link.state("status")
+    kind = _classify(status)
+    err = link.state("error")
+    if kind == "fault" or (err not in (None, "none", "unreachable", "unavailable", "unknown")):
+        raise SurveyAbort("fault", f"the robot reports {status}" +
+                          (f" ({err})" if err not in (None, "none") else "") + f" while {what}")
+    if kind == "unknown":
+        unknown_since[0] = unknown_since[0] or link.now()
+        if link.now() - unknown_since[0] > 120:
+            raise SurveyAbort("stopped", f"lost the robot's status for 2 minutes while {what}")
+        return status, kind
+    unknown_since[0] = None
+    if kind not in allowed:
+        raise SurveyAbort("takeover", f"the robot went '{status}' while {what}, on its own or "
+                                      "because someone else is using it; the survey stops and "
+                                      "sends nothing more")
+    return status, kind
+
+
+def drive_target(link, target, start_mm, opts, emit, say, heard=None):
+    """Drive to one target and take a stop there. Returns (outcome, end_mm,
+    reason): outcome is "kept", "invalid", "rejected", or "timed_out+" in front
+    of kept/invalid. Raises SurveyAbort to end the whole survey."""
+    unknown_since = [None]
+    dwell = opts.dwell
+    _status, kind = _check_robot(link, {"docked", "stopped", "dock_busy", "travel"}, unknown_since,
+                                 "waiting to set off")
+    if kind == "travel":
+        # Still finishing the last go-to (a stop it was spoilt by moving
+        # leaves it mid-way). Give it time to stop; still moving after that
+        # is somebody else's doing.
+        say("  the robot is still moving; waiting for it to stop...")
+        deadline = link.now() + 90
+        while kind == "travel":
+            if link.now() > deadline:
+                raise SurveyAbort("takeover", "the robot kept moving on its own for 90 s; "
+                                              "the survey stops and sends nothing more")
+            link.sleep(SURVEY_POLL_S)
+            _status, kind = _check_robot(link, {"docked", "stopped", "travel"}, unknown_since,
+                                         "waiting for it to stop")
+    if kind == "dock_busy":
+        say("  the dock is busy; waiting...")
+        deadline = link.now() + 300
+        while kind == "dock_busy":
+            if link.now() > deadline:
+                raise SurveyAbort("stopped", "the dock stayed busy for 5 minutes")
+            link.sleep(SURVEY_POLL_S * 2)
+            _status, kind = _check_robot(link, {"docked", "stopped", "dock_busy"}, unknown_since,
+                                         "waiting for the dock")
+    try:
+        link.goto(target["mm"])
+    except Exception as e:  # noqa: BLE001
+        raise SurveyAbort("stopped", f"the go-to was refused: {e}") from e
+    t_cmd = link.now()
+
+    departed = False
+    while link.now() - t_cmd < SURVEY_DEPART_S:
+        _status, kind = _check_robot(link, {"docked", "stopped", "travel", "dock_busy"},
+                                     unknown_since, "setting off")
+        if kind == "travel":
+            departed = True
+            break
+        link.sleep(SURVEY_POLL_S)
+    a = None
+    if not departed:
+        # Never seen travelling: it may have been there already, or ignored us.
+        a = link.position()
+        if math.hypot(a[0] - target["mm"][0], a[1] - target["mm"][1]) > 500:
+            say(f"  {target['label']}: the robot didn't set off; skipped")
+            return "rejected", a, "didn't set off"
+
+    timed_out = False
+    if departed:
+        dist_m = math.hypot(target["mm"][0] - start_mm[0], target["mm"][1] - start_mm[1]) / 1000.0
+        timeout = min(600.0, 120.0 + dist_m / 0.2)
+        stopped_since = None
+        while True:
+            if link.now() - t_cmd > timeout:
+                timed_out = True
+                say(f"  {target['label']}: still going after {timeout:.0f} s; stopping it here")
+                try:
+                    link.stop()
+                except Exception as e:  # noqa: BLE001
+                    raise SurveyAbort("stopped", f"could not stop the robot: {e}") from e
+                end = link.now() + 20
+                while link.now() < end:
+                    _status, kind = _check_robot(link, {"travel", "stopped"}, unknown_since,
+                                                 "stopping")
+                    if kind == "stopped":
+                        break
+                    link.sleep(SURVEY_POLL_S)
+                break
+            _status, kind = _check_robot(link, {"travel", "stopped"}, unknown_since, "travelling")
+            if kind == "stopped":
+                stopped_since = stopped_since or link.now()
+                if link.now() - stopped_since >= SURVEY_ARRIVE_HOLD_S:
+                    break
+            else:
+                stopped_since = None
+            link.sleep(SURVEY_POLL_S)
+        link.sleep(10)
+        a = link.position()
+
+    t0 = link.ha_now()
+    say(f"  {target['label']}: stopped {math.hypot(a[0] - target['mm'][0], a[1] - target['mm'][1]) / 1000:.2f} m "
+        f"from the target; listening {dwell:.0f} s")
+    reason = None
+    end = link.now() + dwell
+    while link.now() < end:
+        _status, kind = _check_robot(link, {"stopped", "travel"}, unknown_since, "listening")
+        if kind != "stopped":
+            reason = "the robot moved during the stop"
+            break
+        link.sleep(min(5.0, max(0.0, end - link.now())))
+    t1 = link.ha_now()
+    b = link.position()
+    truth_mm, moved, valid = stop_from_reads(a, b)
+    if reason:
+        valid = False
+    elif not valid:
+        reason = f"robot moved {moved:.2f} m during the stop"
+    fixes = heard(t0 + opts.settle, t1) if heard else None
+    if valid and fixes is not None and fixes < SURVEY_MIN_FIXES:
+        valid, reason = False, f"tag not heard ({fixes} fixes from BPS)"
+    reg = opts.reg
+    emit({"type": "stop", "label": target["label"], "tracker": opts.tracker, "floor": reg["floor"],
+          "truth_px": list(apply_registration(reg, truth_mm)), "height_m": opts.height,
+          "t0": t0, "t1": t1, "source": "robot-goto", "robot_mm_a": list(a), "robot_mm_b": list(b),
+          "moved_m": round(moved, 3), "valid": valid, "reason": reason,
+          "target_mm": list(target["mm"]),
+          "miss_m": round(math.hypot(a[0] - target["mm"][0], a[1] - target["mm"][1]) / 1000.0, 2),
+          "timed_out": timed_out})
+    say(f"  {target['label']}: {'kept' if valid else 'NOT kept: ' + reason}")
+    outcome = ("timed_out+" if timed_out else "") + ("kept" if valid else "invalid")
+    return outcome, b, reason
+
+
+def drive_survey(link, targets, dock_mm, opts, emit, say=print, heard=None):
+    """Drive the robot through `targets` (already ordered), one stop each, then
+    home. Returns (reason it ended, counts). Sends the robot home on every
+    ending except a fault (a person has to look) or a takeover (someone else
+    has it)."""
+    counts = {"kept": 0, "invalid": 0, "rejected": 0}
+    streak = {"rejected": 0, "timed_out": 0, "deaf": 0}
+    started = link.now()
+    here = dock_mm
+    send_home = True
+    ended = "all spots done"
+    try:
+        for i, target in enumerate(targets, 1):
+            if (link.now() - started) / 60.0 > opts.max_minutes:
+                ended = f"the {opts.max_minutes:g}-minute limit"
+                break
+            battery = link.battery()
+            if battery is not None and battery < opts.home_battery:
+                ended = f"battery at {battery:.0f}%"
+                break
+            say(f"[{i}/{len(targets)}] {target['label']} ({target['zone']})")
+            outcome, here, reason = drive_target(link, target, here, opts, emit, say, heard)
+            kept = outcome.endswith("kept")
+            if outcome == "rejected":
+                counts["rejected"] += 1
+                streak["rejected"] += 1
+            else:
+                counts["kept" if kept else "invalid"] += 1
+                streak["rejected"] = 0
+            streak["timed_out"] = streak["timed_out"] + 1 if outcome.startswith("timed_out") else 0
+            deaf = bool(reason) and reason.startswith("tag not heard")
+            streak["deaf"] = streak["deaf"] + 1 if deaf else 0
+            for key, why in (("rejected", "the robot refused two spots in a row"),
+                             ("timed_out", "two spots in a row timed out"),
+                             ("deaf", "two stops in a row weren't kept: is the tag still on?")):
+                if streak[key] >= 2:
+                    raise SurveyAbort("stopped", why)
+    except SurveyAbort as e:
+        ended = str(e)
+        send_home = e.kind == "stopped"
+    except KeyboardInterrupt:
+        ended = "interrupted"
+    finally:
+        if send_home:
+            say("sending the robot home...")
+            try:
+                link.go_home()
+                deadline = link.now() + 600
+                while link.now() < deadline:
+                    if _classify(link.state("status")) in ("docked", "dock_busy"):
+                        say("  docked.")
+                        break
+                    link.sleep(SURVEY_POLL_S * 2)
+                else:
+                    say("  not docked after 10 minutes: check on it.")
+            except Exception as e:  # noqa: BLE001
+                say(f"  COULD NOT SEND IT HOME ({e}): send it home from the app.")
+        else:
+            say("Not sending anything to the robot. Check on it.")
+    return ended, counts
+
+
+def survey_preflight(link, opts, layout, reg, rooms, plan, now_local):
+    """Everything that has to hold before the robot moves. Returns
+    (problems, notes): any problem refuses the run."""
+    problems, notes = [], []
+    status = link.state("status")
+    if status is None:
+        problems.append(f"{link.entities['status']} doesn't exist: is this a Roborock on "
+                        "Home Assistant's own Roborock integration?")
+    elif status not in ROBOT_DOCKED:
+        problems.append(f"the robot must start on its dock, charging (it's '{status}')")
+    err = link.state("error")
+    if err not in (None, "none"):
+        problems.append(f"the robot reports an error: {err}")
+    dock_err = link.state("dock_error")
+    if dock_err not in (None, "ok"):
+        (notes if opts.ignore_dock_error else problems).append(
+            f"the dock reports {dock_err}" + ("" if opts.ignore_dock_error else
+                                              " (sort it out, or --ignore-dock-error)"))
+    if link.state("cleaning") == "on":
+        problems.append("a cleaning job is still open; finish or cancel it in the app first")
+    if link.state("mop_drying") == "on":
+        problems.append("the dock is drying the mops; wait for it to finish")
+    battery = link.battery()
+    if battery is not None and battery < opts.min_battery:
+        problems.append(f"battery at {battery:.0f}%, need {opts.min_battery}%")
+    if layout.get("auto_calibration") and not opts.allow_autocal:
+        problems.append("BPS auto calibration is on: it changes corrections mid-survey. "
+                        "Pause it in the panel (or --allow-autocal)")
+    drift = frame_drift_m(reg, rooms)
+    if drift is None:
+        problems.append("none of the registered rooms are on the robot's map now; register again")
+    elif drift > SURVEY_FRAME_TOL_M:
+        problems.append(f"the robot's rooms moved {drift:.2f} m since registering (re-mapped?); "
+                        "register and plan again")
+    if plan.get("registration") != registration_fingerprint(reg):
+        problems.append("the plan was made with another registration; plan again")
+    hour = now_local.hour
+    if (hour >= 22 or hour < 7) and not opts.allow_night:
+        problems.append("it's night (22:00-07:00); --allow-night to run anyway")
+    return problems, notes
+
+
+def _map_rooms(base, token, map_entity):
+    state = _get(base + "/api/states/" + map_entity, token) or {}
+    return (state.get("attributes") or {}).get("rooms")
+
+
+def cmd_survey_plan(args):
+    token = _token(args)
+    if not token:
+        return 2
+    base = args.url.rstrip("/")
+    with open(args.reg, encoding="utf-8") as fh:
+        reg = json.load(fh)
+    snap = layout_snapshot(_fetch_layout(base, token))
+    info = snap["floors"].get(reg["floor"])
+    if not info or not info.get("scale"):
+        print(f"error: floor '{reg['floor']}' (from {args.reg}) isn't in the BPS layout, or has no "
+              "scale", file=sys.stderr)
+        return 2
+    rooms = _map_rooms(base, token, args.map_entity)
+    if not rooms:
+        print(f"error: {args.map_entity} has no `rooms` attribute", file=sys.stderr)
+        return 1
+    drift = frame_drift_m(reg, rooms)
+    if drift is None or drift > SURVEY_FRAME_TOL_M:
+        print("error: the robot's map doesn't match the registration any more "
+              f"({'no rooms in common' if drift is None else f'rooms moved {drift:.2f} m'}); "
+              "run `register` again", file=sys.stderr)
+        return 1
+    dock_mm = None
+    if args.robot:
+        try:
+            dock_mm = _robot_position(base, token, args.robot, args.position_service)
+        except Exception as e:  # noqa: BLE001
+            print(f"warning: couldn't read the docked robot ({e}); ordering from the first room",
+                  file=sys.stderr)
+    targets, skipped = plan_targets(reg, info, rooms, args.spacing, args.per_room, args.edge_margin)
+    if not targets:
+        print("no spot in any room qualifies; try a smaller --edge-margin", file=sys.stderr)
+        return 1
+    start = dock_mm or targets[0]["mm"]
+    targets = order_targets(targets, start)
+    plan = {"version": 1, "created": time.time(), "floor": reg["floor"],
+            "registration": registration_fingerprint(reg), "map_entity": args.map_entity,
+            "dock_mm": list(dock_mm) if dock_mm else None, "targets": targets,
+            "skipped": [{"zone": z, "why": w} for z, w in skipped]}
+    with open(args.out, "w", encoding="utf-8") as fh:
+        json.dump(plan, fh, indent=2)
+    dock_px = apply_registration(reg, dock_mm) if dock_mm else None
+    if args.svg:
+        with open(args.svg, "w", encoding="utf-8") as fh:
+            fh.write(plan_svg(info, targets, dock_px))
+    print(f"{len(targets)} spots on '{reg['floor']}', in driving order:")
+    for i, t in enumerate(targets, 1):
+        print(f"  {i:>2}. {t['label']:<20} {t['zone']:<16} {t['edge_m']:.2f} m from the zone's edges")
+    for z, w in skipped:
+        print(f"  skipped {z}: {w}")
+    print(f"\nplan written to {args.out}" + (f", picture in {args.svg}" if args.svg else ""))
+    print("Look at it before driving: room boxes and zones know nothing about furniture. "
+          "Delete any spot under a bed, table or sofa from the plan file.")
+    return 0
+
+
+def cmd_survey_drive(args):
+    token = _token(args)
+    if not token:
+        return 2
+    base = args.url.rstrip("/")
+    with open(args.reg, encoding="utf-8") as fh:
+        reg = json.load(fh)
+    with open(args.plan, encoding="utf-8") as fh:
+        plan = json.load(fh)
+    layout = _fetch_layout(base, token)
+    snap = layout_snapshot(layout)
+    info = snap["floors"].get(reg["floor"])
+    if not info:
+        print(f"error: floor '{reg['floor']}' isn't in the BPS layout", file=sys.stderr)
+        return 2
+    rooms = _map_rooms(base, token, plan.get("map_entity") or args.map_entity) or {}
+    targets = plan["targets"][:args.max_targets] if args.max_targets else list(plan["targets"])
+    if args.revisit and targets:
+        targets.append({**targets[0], "label": targets[0]["label"] + "-again"})
+    offset = _ha_clock_offset(base, token)
+    link = RobotLink(base, token, args.robot, offset, args.position_service)
+    problems, notes = survey_preflight(link, args, snap, reg, rooms, plan, datetime.datetime.now())
+    note = _height_note(args.tracker, args.height, snap["tracker_heights"])
+    if note:
+        notes.append(note)
+    for n in notes:
+        print(f"note: {n}")
+    if problems:
+        print("Not driving:")
+        for p in problems:
+            print(f"  - {p}")
+        return 1
+    try:
+        dock_mm = link.position()
+    except Exception as e:  # noqa: BLE001
+        print(f"error: couldn't read the robot's position: {e}", file=sys.stderr)
+        return 1
+    if plan.get("dock_mm") and math.hypot(dock_mm[0] - plan["dock_mm"][0],
+                                          dock_mm[1] - plan["dock_mm"][1]) / 1000 > SURVEY_FRAME_TOL_M:
+        print("Not driving: the dock isn't where the plan has it (re-mapped, or the dock moved). "
+              "Register and plan again.")
+        return 1
+    minutes = len(targets) * (args.dwell + 90) / 60.0
+    print(f"\nAbout to drive {args.robot} to {len(targets)} spot(s), about {minutes:.0f} minutes, "
+          "then back to the dock.")
+    print("  - the tag sits flat on top, off the lidar turret")
+    print("  - doors are open, nothing on the floor it can catch on, someone is home")
+    print("  - no Roborock app schedule starts in the meantime")
+    if not args.yes and input("Type yes to start: ").strip().lower() != "yes":
+        print("Not driving.")
+        return 1
+    rec = Recorder(base, token, args.out, 1.0, args.sensors, 5.0).open()
+    thread = threading.Thread(target=rec.run, daemon=True)
+    thread.start()
+    opts = argparse.Namespace(**vars(args))
+    opts.reg = reg
+    try:
+        with open(args.stops_out, "a", encoding="utf-8") as fh:
+            def emit(r):
+                fh.write(json.dumps(r) + "\n")
+                fh.flush()
+            emit({"type": "stops-header", "started": time.time(), "url": base, "floor": reg["floor"],
+                  "robot": args.robot, "clock_offset": offset, "registration": reg,
+                  "plan": args.plan, "auto": True})
+            ended, counts = drive_survey(link, targets, dock_mm, opts, emit, print,
+                                         heard=lambda t0, t1: rec.fixes_between(args.tracker, t0, t1))
+            emit({"type": "survey-end", "ended": ended, **counts})
+    finally:
+        rec.stop()
+        thread.join(timeout=10)
+        rec.close()
+    print(f"\nSurvey ended: {ended}. {counts['kept']} stops kept, {counts['invalid']} not kept, "
+          f"{counts['rejected']} spots refused.")
+    print(f"Score it: python3 bps_eval.py score {args.out} --stops {args.stops_out}")
+    return 0
+
+
 def load_stops(path):
     stops = []
     with open(path, encoding="utf-8") as fh:
@@ -1885,6 +2627,51 @@ def build_parser():
     m.add_argument("--settle", type=float, default=STOP_SETTLE_S, help=argparse.SUPPRESS)
     m.add_argument("--position-service", default=DEFAULT_POSITION_SERVICE)
     m.set_defaults(func=cmd_mark)
+
+    sv = sub.add_parser("survey", help="the robot drives itself to planned spots (plan, then drive)")
+    svs = sv.add_subparsers(dest="survey_cmd", required=True)
+    sp = svs.add_parser("plan", help="pick spots and write plan.json (moves nothing)")
+    sp.add_argument("--url", required=True)
+    sp.add_argument("--token", help="long-lived access token (or set BPS_TOKEN)")
+    sp.add_argument("--reg", required=True, help="registration from `register`")
+    sp.add_argument("--map-entity", required=True,
+                    help="the Roborock Custom Map image entity, e.g. image.<vacuum>_map_0_custom")
+    sp.add_argument("--robot", help="vacuum entity: read the docked robot to order the tour from the dock")
+    sp.add_argument("--out", required=True, help="plan JSON to write")
+    sp.add_argument("--svg", help="also draw the plan into this SVG file")
+    sp.add_argument("--spacing", type=float, default=SURVEY_SPACING_M, help="m between spots in a room")
+    sp.add_argument("--per-room", type=int, default=SURVEY_PER_ROOM)
+    sp.add_argument("--edge-margin", type=float, default=SURVEY_EDGE_MARGIN_M,
+                    help="m from a zone's edges (walls, doorways)")
+    sp.add_argument("--position-service", default=DEFAULT_POSITION_SERVICE)
+    sp.set_defaults(func=cmd_survey_plan)
+
+    sd = svs.add_parser("drive", help="drive the robot through a plan (COMMANDS THE VACUUM)")
+    sd.add_argument("--url", required=True)
+    sd.add_argument("--token", help="long-lived access token (or set BPS_TOKEN)")
+    sd.add_argument("--plan", required=True)
+    sd.add_argument("--reg", required=True, help="the registration the plan was made with")
+    sd.add_argument("--robot", required=True, help="vacuum entity, e.g. vacuum.<vacuum>")
+    sd.add_argument("--map-entity", help="map entity (default: the plan's)")
+    sd.add_argument("--tracker", required=True, help="the BPS tracker of the tag on the robot")
+    sd.add_argument("--height", type=float, default=0.1, help="the tag's height above the floor, m")
+    sd.add_argument("--out", required=True, help="recording to write (fixes, and --sensors)")
+    sd.add_argument("--stops-out", required=True, help="stops JSONL (appended to)")
+    sd.add_argument("--sensors", nargs="+", metavar="TRACKER",
+                    help="also log these trackers' Bermuda distance sensors")
+    sd.add_argument("--max-targets", type=int, help="drive only the first N spots (try 1 first)")
+    sd.add_argument("--revisit", action="store_true", help="end with the first spot again")
+    sd.add_argument("--dwell", type=float, default=SURVEY_DWELL_S, help="s at each spot")
+    sd.add_argument("--settle", type=float, default=STOP_SETTLE_S, help=argparse.SUPPRESS)
+    sd.add_argument("--min-battery", type=float, default=SURVEY_MIN_BATTERY)
+    sd.add_argument("--home-battery", type=float, default=SURVEY_HOME_BATTERY)
+    sd.add_argument("--max-minutes", type=float, default=SURVEY_MAX_MINUTES)
+    sd.add_argument("--allow-autocal", action="store_true", help="drive with BPS auto calibration on")
+    sd.add_argument("--allow-night", action="store_true", help="drive between 22:00 and 07:00")
+    sd.add_argument("--ignore-dock-error", action="store_true", help="drive despite a dock error")
+    sd.add_argument("--yes", action="store_true", help="don't ask before driving")
+    sd.add_argument("--position-service", default=DEFAULT_POSITION_SERVICE)
+    sd.set_defaults(func=cmd_survey_drive)
 
     t = sub.add_parser("selftest", help="ground-truthed receiver self-localization accuracy (no beacon needed)")
     t.add_argument("--url", required=True, help="HA base URL, e.g. http://homeassistant.local:8123")
