@@ -344,7 +344,7 @@ def test_clock_offset_from_the_date_header():
 def _floor_info():
     return {"scale": FLOOR_SCALE,
             "zones": [_square("Kitchen", 0, 0, 400, 400), _square("Salon", 400, 0, 800, 400)],
-            "receivers": {"probe_a": {"x": 0.0, "y": 0.0, "height": 2.1, "correction": 1.0},
+            "receivers": {"probe_a": {"x": 0.0, "y": 0.0, "height": 2.1, "correction": 1.25},
                           "probe_b": {"x": 800.0, "y": 0.0, "height": None, "correction": 1.0}}}
 
 
@@ -381,10 +381,12 @@ def test_receiver_readings_are_compared_with_the_true_distance():
     rows = [{"ent": "tag", "receiver": "probe_a", "t": 1040.0 + i, "value": 10.0} for i in range(5)]
     rows += [{"ent": "tag", "receiver": "probe_b", "t": 1040.0 + i, "value": 8.0} for i in range(5)]
     rows += [{"ent": "tag", "receiver": "probe_a", "t": 1010.0, "value": 99.0}]   # before settle
-    res = ev.score_stop(stop, [_fix(1050, 240, 320)], rows, _floor_info())
+    res = ev.score_stop(stop, [_fix(1050, 240, 320)], rows, _floor_info(), tracker_factor=0.9)
     a = res["receivers"]["probe_a"]
     assert a["height_known"] and a["true_m"] == pytest.approx(math.hypot(5.0, 2.0))
     assert a["ratio"] == pytest.approx(10.0 / math.hypot(5.0, 2.0))
+    # What BPS solves with: the reading x the receiver's correction x the tracker's trim.
+    assert a["applied_ratio"] == pytest.approx(10.0 * 1.25 * 0.9 / math.hypot(5.0, 2.0))
     b = res["receivers"]["probe_b"]
     assert not b["height_known"], "no mount height: the truth is only horizontal"
     assert b["true_m"] == pytest.approx(math.hypot(7.0, 4.0))
@@ -400,6 +402,8 @@ def test_stop_summary_and_skips():
     out = ev.score_stops(stops, header, fixes, rows)
     assert [s["label"] for s in out["stops"]] == ["1", "2"]
     assert dict(out["skipped"]) == {"3": "robot moved", "4": "no fixes after the settle time"}
+    unknown = ev.score_stops([_stop("9", tracker="typo")], header, fixes, rows)
+    assert "has no fixes in this recording" in unknown["skipped"][0][1]
     s = out["summary"]["tag"]
     assert s["stops"] == 2 and s["zone_ok"] == 1 and s["zone_n"] == 2
     assert s["ratios"]["probe_a"]["stops"] == 1
@@ -408,7 +412,8 @@ def test_stop_summary_and_skips():
 
 def test_paired_comparison_is_by_label_and_deterministic():
     def run(errors, zone):
-        return {"stops": [{"label": str(i), "tracker": "tag", "error": e, "zone_ok": z}
+        return {"stops": [{"label": str(i), "tracker": "tag", "error": e, "zone_ok": z,
+                           "floor_ok": True, "truth_px": [0, 0], "scale": 80.0}
                           for i, (e, z) in enumerate(zip(errors, zone))]}
     after = run([1.0, 1.2, 0.8, 1.1, 0.9, 1.0], [True, True, True, False, True, True])
     before = run([2.0, 2.1, 1.9, 2.2, 1.8, 2.0], [False, True, True, True, True, True])
@@ -528,9 +533,11 @@ def test_mark_by_hand_under_a_receiver():
 
 def test_score_refuses_runs_under_different_corrections(tmp_path, capsys):
     def write(name, h):
+        info = _floor_info()
+        info["receivers"]["probe_a"]["correction"] = 1.0 if h == "aaa" else 1.4
         rec = tmp_path / f"{name}.jsonl"
         rec.write_text("\n".join(json.dumps(r) for r in [
-            {"type": "header", "layout": {"floors": {"F": _floor_info()}}, "corrections_hash": h},
+            {"type": "header", "layout": {"floors": {"F": info}}, "corrections_hash": h},
             _fix(1050, 240, 320)]) + "\n", encoding="utf-8")
         stops = tmp_path / f"{name}.stops.jsonl"
         stops.write_text(json.dumps(_stop()) + "\n", encoding="utf-8")
@@ -539,6 +546,7 @@ def test_score_refuses_runs_under_different_corrections(tmp_path, capsys):
     b, b_stops = write("b", "bbb")
     argv = ["score", a, "--stops", a_stops, "--baseline", b, "--baseline-stops", b_stops]
     assert ev.main(argv) == 2
+    assert "probe_a" in capsys.readouterr().err, "the refusal names what differs"
     assert ev.main(argv + ["--ab"]) == 0
     assert "against" in capsys.readouterr().out
 
@@ -555,7 +563,7 @@ def test_record_writes_layout_sensors_and_footer(tmp_path, monkeypatch):
         if url.endswith("/api/states"):
             return [{"entity_id": "sensor.tag_distance_to_probe_a"}]
         if url.endswith("/api/states/sensor.tag_distance_to_probe_a"):
-            return {"state": "3.25"}
+            return {"state": "10", "attributes": {"unit_of_measurement": "ft"}}
         raise AssertionError(url)
     monkeypatch.setattr(ev, "_get", fake_get)
     monkeypatch.setattr(ev, "_ha_clock_offset", lambda base, token: 0.0)
@@ -565,7 +573,8 @@ def test_record_writes_layout_sensors_and_footer(tmp_path, monkeypatch):
     header, fixes, sensors, footer = ev.load_recording_full(str(out))
     assert header["layout"]["floors"]["F"]["receivers"]["probe_a"]["correction"] == 1.1
     assert header["sensors"] == ["sensor.tag_distance_to_probe_a"]
-    assert sensors["tag"][0]["receiver"] == "probe_a" and sensors["tag"][0]["value"] == 3.25
+    assert sensors["tag"][0]["receiver"] == "probe_a"
+    assert sensors["tag"][0]["value"] == pytest.approx(3.048), "feet are logged as metres"
     assert len(fixes["tag"]) == 1, "the same fix polled twice is one fix"
     assert footer["corrections_hash"] == header["corrections_hash"]
 
@@ -591,3 +600,127 @@ def test_register_end_to_end_from_files(tmp_path):
             "--rooms-file", str(tmp_path / "rooms.json"), "--out", str(out2)]
     assert ev.main(args) == 1 and not out2.exists()
     assert ev.main(args + ["--force"]) == 0 and out2.exists()
+
+
+# --- review regressions ------------------------------------------------------------
+def test_a_stop_on_the_wrong_floor_is_a_failure_not_a_skip():
+    # Stop 2: every fix after the settle is on the wrong floor; stop 3: all
+    # but one. Both are failures, and neither may simply disappear.
+    stops = [_stop("1"), _stop("2", t0=2000, t1=2100), _stop("3", t0=3000, t1=3100)]
+    fixes = {"tag": [_fix(1050 + i, 240, 320) for i in range(10)] +
+                    [_fix(2050 + i, 240, 320, floor="Up") for i in range(10)] +
+                    [_fix(3050 + i, 240, 320, floor="Up") for i in range(9)] +
+                    [_fix(3060, 241, 320)]}
+    out = ev.score_stops(stops, {"layout": {"floors": {"F": _floor_info()}}}, fixes, {})
+    assert [s["label"] for s in out["stops"]] == ["1", "2", "3"], "nothing skipped"
+    for bad in out["stops"][1:]:
+        assert bad["floor_ok"] is False and bad["zone_ok"] is False
+    s = out["summary"]["tag"]
+    assert s["wrong_floor_stops"] == 2 and s["zone_ok"] == 1 and s["zone_n"] == 3
+    assert s["error_median"] == pytest.approx(0.0), "the wrong-floor stop is not averaged in"
+
+
+def test_a_floor_gone_wrong_counts_against_the_change():
+    def run(floor_ok):
+        return {"stops": [{"label": "1", "tracker": "tag", "error": 0.1 if floor_ok else None,
+                           "zone_ok": floor_ok, "floor_ok": floor_ok,
+                           "truth_px": [0, 0], "scale": 80.0}]}
+    cmp = ev.paired_compare(run(False), run(True))
+    assert cmp["floor_worse"] == 1 and cmp["pairs"] == 0
+
+
+def test_room_accuracy_skips_truths_it_cannot_judge():
+    info = _floor_info()
+    outside = ev.score_stop(_stop(truth=(900.0, 900.0)), [_fix(1050, 900, 900)], [], info)
+    assert outside["zone_truth"] == "unknown" and outside["zone_ok"] is None
+    # 0.25 m (20 px) inside the Kitchen/Salon wall: within the line-up's error.
+    edge = ev.score_stop(_stop(truth=(380.0, 200.0)), [_fix(1050, 380, 200)], [], info)
+    assert edge["zone_ok"] is None and "edge" in edge["zone_note"]
+
+
+def test_a_tie_between_rooms_is_not_a_pass():
+    fixes = [_fix(1050, 240, 320, zone="Kitchen"), _fix(1051, 240, 320, zone="Salon")]
+    assert ev.score_stop(_stop(), fixes, [], _floor_info())["zone_ok"] is False
+
+
+def test_receivers_near_the_truth_are_not_scored():
+    # 0.5 m from probe_b (no mount height, so the truth is flat): the map
+    # line-up's own ~0.5 m error would be the whole distance.
+    rows = [{"ent": "tag", "receiver": "probe_b", "t": 1050.0 + i, "value": 1.0} for i in range(4)]
+    res = ev.score_stop(_stop(truth=(760.0, 0.0)), [_fix(1050, 760, 0)], rows, _floor_info())
+    assert res["receivers"]["probe_b"]["ratio"] is None
+
+
+def test_median_interval_needs_six_pairs():
+    assert ev.median_interval([-1.0] * 5) is None
+    assert ev.median_interval([-3, -2, -1, -1, -2, -4]) == (-4, -1)
+    assert ev.median_interval([-1, 2]) is None, "two stops never give a verdict"
+
+
+def test_pairs_at_different_spots_are_not_compared():
+    a = {"stops": [{"label": "1", "tracker": "tag", "error": 0.5, "zone_ok": True,
+                    "floor_ok": True, "truth_px": [0, 0], "scale": 80.0}]}
+    b = {"stops": [{"label": "1", "tracker": "tag", "error": 2.5, "zone_ok": True,
+                    "floor_ok": True, "truth_px": [400, 0], "scale": 80.0}]}
+    cmp = ev.paired_compare(a, b)
+    assert cmp["mismatched"] == ["1"] and cmp["pairs"] == 0
+
+
+def test_a_re_marked_stop_replaces_the_earlier_one():
+    stops = [_stop("1", t0=1), _stop("2"), _stop("1", t0=3), _stop("1", valid=False)]
+    kept, repeated = ev.dedupe_stops(stops)
+    assert [(s["label"], s["t0"]) for s in kept if s["valid"]] == [("2", 1000.0), ("1", 3)]
+    assert repeated == [("1", "tag")]
+
+
+def test_numbering_carries_on_and_a_redo_keeps_its_label():
+    assert ev.next_stop_number([{"label": "3"}, {"label": "kitchen"}, {"label": "12"}]) == 13
+    assert ev.next_stop_number([]) == 1
+    # Stop 5 is thrown out (moved), so the next prompt offers 5 again.
+    out = _mark(["", "", "", "", "q"], [(1000, 2000), (1000, 2500), (1000, 2000), (1000, 2000)])
+    assert [(s["label"], s["valid"]) for s in out] == [("1", False), ("1", True)]
+
+
+def test_a_tracker_height_bps_doesnt_know_is_flagged():
+    assert ev._height_note("tag", 0.1, {"tag": 0.1}) is None
+    assert "0.1 m" in ev._height_note("tag", 0.1, {})
+    assert ev._height_note("phone", 1.0, {}) is None
+
+
+def test_sensor_units_follow_bps():
+    assert ev.sensor_metres({"state": "3", "attributes": {"unit_of_measurement": "m"}}) == 3.0
+    assert ev.sensor_metres({"state": "10", "attributes": {"unit_of_measurement": "ft"}}) == pytest.approx(3.048)
+    assert ev.sensor_metres({"state": "250", "attributes": {"unit_of_measurement": "cm"}}) == pytest.approx(2.5)
+    assert ev.sensor_metres({"state": "unavailable"}) is None
+    assert ev.sensor_metres(None) is None
+
+
+def test_ha_error_messages_are_kept(monkeypatch):
+    import io
+    import urllib.error
+
+    def fail(*a, **k):
+        raise urllib.error.HTTPError("http://ha", 400, "Bad Request", {},
+                                     io.BytesIO(b'{"message": "Service does not support responses"}'))
+    monkeypatch.setattr(ev.urllib.request, "urlopen", fail)
+    with pytest.raises(RuntimeError, match="does not support responses"):
+        ev._request("POST", "http://ha/api/services/x/y?return_response", "t", {})
+
+
+def test_calibration_differences_only_for_the_trackers_scored():
+    a = {"floors": {"F": {"receivers": {"r": {"correction": 1.0}}}}, "tracker_ref_offsets": {"other": 3}}
+    b = {"floors": {"F": {"receivers": {"r": {"correction": 1.0}}}}, "tracker_ref_offsets": {}}
+    assert ev.calibration_differences(a, b, {"tag"}) == [], "another tracker's trim is irrelevant"
+    assert ev.calibration_differences(a, b, {"other"})
+    b["floors"]["F"]["receivers"]["r"]["correction"] = 2.0
+    assert "1 receiver correction" in ev.calibration_differences(a, b, {"tag"})[0]
+
+
+def test_a_failed_end_read_is_not_a_calibration_change(tmp_path):
+    rec = tmp_path / "r.jsonl"
+    rec.write_text("\n".join(json.dumps(r) for r in [
+        {"type": "header", "layout": {"floors": {"F": _floor_info()}}, "corrections_hash": "abc"},
+        _fix(1050, 240, 320), {"type": "footer", "corrections_hash": None}]) + "\n", encoding="utf-8")
+    stops = tmp_path / "s.jsonl"
+    stops.write_text(json.dumps(_stop()) + "\n", encoding="utf-8")
+    assert ev._score_stop_file(str(rec), str(stops), 30.0)["changed_mid_run"] is False

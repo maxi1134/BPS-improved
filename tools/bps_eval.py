@@ -143,9 +143,18 @@ def _request(method, url, token, body=None, timeout=10):
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, method=method, headers={
         "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        text = resp.read().decode("utf-8").strip()
-        headers = dict(resp.headers.items())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            text = resp.read().decode("utf-8").strip()
+            headers = dict(resp.headers.items())
+    except urllib.error.HTTPError as e:
+        # HA explains a refused call in the body ("Service does not support
+        # responses", "Entity ... not found"); the status line alone doesn't.
+        try:
+            detail = json.loads(e.read().decode("utf-8") or "{}").get("message")
+        except Exception:  # noqa: BLE001
+            detail = None
+        raise RuntimeError(f"Home Assistant answered {e.code}: {detail or e.reason}") from e
     return (json.loads(text) if text else None), headers
 
 
@@ -299,6 +308,23 @@ def _distance_sensor_ids(states, prefixes):
     return out
 
 
+_LENGTH_TO_M = {"m": 1.0, "cm": 0.01, "mm": 0.001, "km": 1000.0,
+                "ft": 0.3048, "in": 0.0254, "yd": 0.9144, "mi": 1609.344}
+
+
+def sensor_metres(state):
+    """A distance sensor's state in metres. Bermuda reports in the user's
+    unit; BPS converts a known length unit to metres and takes anything else
+    as metres already, and so does this."""
+    if not isinstance(state, dict):
+        return None
+    value = _state_number(state.get("state"))
+    if value is None:
+        return None
+    unit = (state.get("attributes") or {}).get("unit_of_measurement")
+    return value * _LENGTH_TO_M.get(unit, 1.0)
+
+
 def _state_number(state):
     try:
         v = float(state)
@@ -329,6 +355,9 @@ def cmd_record(args):
             print(f"warning: no Bermuda distance sensors found for {sorted(missing)} "
                   "(enabled sensor.<tracker>_distance_to_<receiver> entities are needed)",
                   file=sys.stderr)
+    if not layout["floors"]:
+        print("warning: could not read the BPS layout. Fixes are still recorded, but stops "
+              "can't be scored against this recording.", file=sys.stderr)
     if layout["auto_calibration"]:
         print("note: auto-calibration is ON, so corrections can change mid-recording. "
               "Pause it for a survey you want to compare against another.")
@@ -383,7 +412,7 @@ def cmd_record(args):
                         fh.write(json.dumps({
                             "type": "sensor", "ent": tracker, "receiver": receiver,
                             "t": time.time() + offset,
-                            "value": _state_number((st or {}).get("state")),
+                            "value": sensor_metres(st),
                         }) + "\n")
                 fh.flush()
                 if n_samples and n_samples % 30 == 0:
@@ -394,9 +423,10 @@ def cmd_record(args):
         except KeyboardInterrupt:
             print("\nstopped.")
         end_layout = layout_snapshot(_fetch_layout(base, token))
+        end_hash = corrections_hash(end_layout) if end_layout["floors"] else None
         fh.write(json.dumps({"type": "footer", "ended": time.time(),
-                             "corrections_hash": corrections_hash(end_layout)}) + "\n")
-    if corrections_hash(end_layout) != corrections_hash(layout) and end_layout["floors"]:
+                             "corrections_hash": end_hash}) + "\n")
+    if end_hash is not None and layout["floors"] and end_hash != corrections_hash(layout):
         print("warning: receiver corrections changed during this recording "
               "(auto-calibration?). Stops before and after the change were not "
               "scored under the same calibration.", file=sys.stderr)
@@ -869,7 +899,32 @@ def _mode(values):
     return max(counts, key=lambda k: (counts[k], str(k))) if counts else None
 
 
-def score_stop(stop, fixes, sensor_rows, floor_info, settle_s=STOP_SETTLE_S):
+# Nearer than this to a receiver, the ~0.5 m line-up between the two maps is
+# a large share of the true distance, and the ratio says more about the
+# line-up than about the receiver.
+RATIO_MIN_TRUTH_M = 2.0
+# A truth this close to a room's edge is within the line-up's own error of
+# the next room, so whether BPS named "the right room" there is a coin toss.
+ZONE_EDGE_MARGIN_M = 0.5
+SIGN_TEST_MIN_PAIRS = 6
+
+
+def _zone_edge_distance(zones, name, pt):
+    for z in zones:
+        if z.get("name") == name:
+            poly = zone_points(z)
+            if len(poly) >= 3:
+                return _poly_edge_distance(pt, poly)
+    return None
+
+
+def tracker_trim_factor(layout, tracker):
+    """BPS's distance factor for a tracker's ref-power trim: 10^(dB/30)."""
+    off = ((layout or {}).get("tracker_ref_offsets") or {}).get(tracker)
+    return 10.0 ** (off / 30.0) if isinstance(off, (int, float)) else 1.0
+
+
+def score_stop(stop, fixes, sensor_rows, floor_info, settle_s=STOP_SETTLE_S, tracker_factor=1.0):
     """Score one ground-truth stop.
 
     fixes are the tracker's recorded BPS fixes and sensor_rows its recorded
@@ -877,10 +932,16 @@ def score_stop(stop, fixes, sensor_rows, floor_info, settle_s=STOP_SETTLE_S):
     `settle_s` counts: Bermuda smooths over ~15 cycles and BPS's Kalman filter
     then has to walk over from wherever the tracker was before.
 
-    Per receiver it compares the published (filtered) distance - what BPS
-    actually trilaterates with - against the true 3-D distance. A ratio above
-    1 reads long. Without the receiver's mount height that truth is only the
-    horizontal distance, and the row says so.
+    The floor comes first. If most fixes in the window are on another floor,
+    the stop is a failure - wrong floor is wrong room, whatever the few
+    right-floor fixes say - and it stays in the results as one.
+
+    Per receiver, two ratios against the true 3-D distance (above 1 reads
+    long): Bermuda's own reading, and that reading after BPS's correction for
+    the receiver and the tracker's trim - the distance BPS actually solves
+    with. The first says what correction a receiver needs, the second whether
+    the one it has does its job. Without the receiver's mount height the
+    truth is only horizontal, and the row says so.
     """
     t0 = float(stop["t0"]) + settle_s
     t1 = float(stop["t1"])
@@ -900,16 +961,39 @@ def score_stop(stop, fixes, sensor_rows, floor_info, settle_s=STOP_SETTLE_S):
         return out
 
     pub, raw = errors("cords"), errors("raw")
-    zone_truth = zone_for_point(floor_info.get("zones") or [], truth)
-    zone_reported = _mode(f.get("zone") for f in on_floor)
+    floor_share = len(on_floor) / len(window) if window else None
+    floor_ok = floor_share is not None and floor_share >= 0.5
+
+    zones = floor_info.get("zones") or []
+    zone_truth = zone_for_point(zones, truth)
+    zone_note = None
+    if zone_truth == "unknown":
+        zone_note = "truth is outside every room"
+    elif floor_info.get("scale"):
+        edge = _zone_edge_distance(zones, zone_truth, truth)
+        if edge is not None and edge / floor_info["scale"] < ZONE_EDGE_MARGIN_M:
+            zone_note = f"truth within {ZONE_EDGE_MARGIN_M:g} m of a room edge"
+    names = [f.get("zone") for f in on_floor]
+    zone_share = sum(1 for z in names if z == zone_truth) / len(names) if names else None
+    if not window:
+        zone_ok = None
+    elif not floor_ok:
+        zone_ok = False
+    elif zone_note:
+        zone_ok = None
+    else:
+        zone_ok = zone_share > 0.5
+
     result = {
         "label": stop.get("label"), "tracker": stop.get("tracker"), "floor": stop["floor"],
-        "units": units, "n": len(on_floor), "wrong_floor": len(window) - len(on_floor),
+        "truth_px": list(truth), "scale": floor_info.get("scale"), "units": units,
+        "n_window": len(window), "n": len(on_floor), "wrong_floor": len(window) - len(on_floor),
+        "floor_share": floor_share, "floor_ok": floor_ok,
         "error": percentile(pub, 50) if pub else None,
         "error_p90": percentile(pub, 90) if pub else None,
         "raw_error": percentile(raw, 50) if raw else None,
-        "zone_truth": zone_truth, "zone_reported": zone_reported,
-        "zone_ok": (zone_reported == zone_truth) if on_floor else None,
+        "zone_truth": zone_truth, "zone_reported": _mode(names), "zone_share": zone_share,
+        "zone_ok": zone_ok, "zone_note": zone_note,
         "receivers": {},
     }
     height = stop.get("height_m")
@@ -925,20 +1009,28 @@ def score_stop(stop, fixes, sensor_rows, floor_info, settle_s=STOP_SETTLE_S):
         horizontal = math.hypot(rx["x"] - truth[0], rx["y"] - truth[1]) / floor_info["scale"]
         known_height = isinstance(rx.get("height"), (int, float)) and isinstance(height, (int, float))
         true_m = math.hypot(horizontal, rx["height"] - height) if known_height else horizontal
+        corr = rx.get("correction")
+        corr = float(corr) if isinstance(corr, (int, float)) and corr > 0 else 1.0
         reading = percentile(values, 50)
+        applied = reading * corr * tracker_factor
+        usable = true_m >= RATIO_MIN_TRUTH_M
         result["receivers"][receiver] = {
-            "reading_m": reading, "true_m": true_m, "height_known": known_height,
-            "ratio": reading / true_m if true_m >= 0.5 else None,
+            "reading_m": reading, "applied_m": applied, "correction": corr,
+            "true_m": true_m, "height_known": known_height,
+            "ratio": reading / true_m if usable else None,
+            "applied_ratio": applied / true_m if usable else None,
         }
     return result
 
 
 def score_stops(stops, header, fixes_by_ent, sensors_by_ent, settle_s=STOP_SETTLE_S):
-    """Score every valid stop, then summarise per tracker: median and p90 of the
-    per-stop errors, how often the right room was reported, and each receiver's
-    median reading/true ratio across stops (with its dB equivalent at BPS's
-    attenuation 3: 30*log10(ratio), positive = reads long)."""
-    floors = (header.get("layout") or {}).get("floors") or {}
+    """Score every valid stop, then summarise per tracker: how many stops BPS
+    put on the wrong floor, the median and p90 error over the stops it got the
+    floor right, how often it named the right room, and each receiver's
+    median ratios across stops (with dB equivalents at BPS's attenuation 3:
+    30*log10(ratio), positive = reads long)."""
+    layout = header.get("layout") or {}
+    floors = layout.get("floors") or {}
     scales = header.get("scales") or {}
     per_stop, skipped = [], []
     for stop in stops:
@@ -948,29 +1040,42 @@ def score_stops(stops, header, fixes_by_ent, sensors_by_ent, settle_s=STOP_SETTL
         info = dict(floors.get(stop.get("floor")) or {})
         if not info.get("scale") and scales.get(stop.get("floor")):
             info["scale"] = scales[stop["floor"]]
-        res = score_stop(stop, fixes_by_ent.get(stop.get("tracker"), []),
-                         sensors_by_ent.get(stop.get("tracker"), []), info, settle_s)
-        if res["n"] == 0:
-            skipped.append((stop.get("label"), "no fixes after the settle time"))
+        tracker = stop.get("tracker")
+        res = score_stop(stop, fixes_by_ent.get(tracker, []), sensors_by_ent.get(tracker, []),
+                         info, settle_s, tracker_trim_factor(layout, tracker))
+        if res["n_window"] == 0:
+            if fixes_by_ent.get(tracker):
+                why = "no fixes after the settle time"
+            else:
+                why = f"tracker '{tracker}' has no fixes in this recording (it has: {sorted(fixes_by_ent)})"
+            skipped.append((stop.get("label"), why))
             continue
         per_stop.append(res)
     summary = {}
     for res in per_stop:
-        s = summary.setdefault(res["tracker"], {"stops": 0, "errors": [], "raw": [], "zone_ok": 0,
-                                                "zone_n": 0, "ratios": {}, "units": res["units"]})
+        s = summary.setdefault(res["tracker"], {
+            "stops": 0, "wrong_floor_stops": 0, "errors": [], "raw": [], "zone_ok": 0,
+            "zone_n": 0, "zone_unscored": 0, "ratios": {}, "units": res["units"]})
         s["stops"] += 1
-        if res["error"] is not None:
+        if not res["floor_ok"]:
+            s["wrong_floor_stops"] += 1
+        elif res["error"] is not None:
             s["errors"].append(res["error"])
-        if res["raw_error"] is not None:
-            s["raw"].append(res["raw_error"])
-        if res["zone_ok"] is not None:
+            if res["raw_error"] is not None:
+                s["raw"].append(res["raw_error"])
+        if res["zone_ok"] is None:
+            s["zone_unscored"] += 1
+        else:
             s["zone_n"] += 1
             s["zone_ok"] += 1 if res["zone_ok"] else 0
         for receiver, r in res["receivers"].items():
-            if r["ratio"] is not None:
-                s["ratios"].setdefault(receiver, {"values": [], "height_known": True})
-                s["ratios"][receiver]["values"].append(r["ratio"])
-                s["ratios"][receiver]["height_known"] &= r["height_known"]
+            if r["ratio"] is None:
+                continue
+            slot = s["ratios"].setdefault(receiver, {"raw": [], "applied": [], "height_known": True,
+                                                     "correction": r["correction"]})
+            slot["raw"].append(r["ratio"])
+            slot["applied"].append(r["applied_ratio"])
+            slot["height_known"] &= r["height_known"]
     for s in summary.values():
         errs, raws = s.pop("errors"), s.pop("raw")
         s["error_median"] = percentile(errs, 50) if errs else None
@@ -978,39 +1083,102 @@ def score_stops(stops, header, fixes_by_ent, sensors_by_ent, settle_s=STOP_SETTL
         s["raw_median"] = percentile(raws, 50) if raws else None
         s["zone_accuracy"] = s["zone_ok"] / s["zone_n"] if s["zone_n"] else None
         for r in s["ratios"].values():
-            values = r.pop("values")
-            ratio = percentile(values, 50)
-            r.update({"ratio": ratio, "db": 30.0 * math.log10(ratio), "stops": len(values)})
+            raw_values, applied_values = r.pop("raw"), r.pop("applied")
+            ratio, applied = percentile(raw_values, 50), percentile(applied_values, 50)
+            r.update({"ratio": ratio, "db": 30.0 * math.log10(ratio),
+                      "applied_ratio": applied, "applied_db": 30.0 * math.log10(applied),
+                      "stops": len(raw_values)})
     return {"stops": per_stop, "skipped": skipped, "summary": summary}
 
 
-def paired_compare(current, baseline, n_boot=2000, seed=1):
-    """Compare two stop scorings stop by stop (matched on label and tracker).
+def median_interval(values, level=0.95):
+    """A distribution-free interval for the median of `values` (sign-test
+    order statistics), or None when there are too few for `level` - fewer
+    than 6 at 95%. It says honestly when one survey can't tell you anything,
+    where a bootstrap on 2 values happily invents an interval."""
+    n = len(values)
+    s = sorted(values)
+    k_best, cdf = None, 0.0
+    for k in range(0, (n + 1) // 2):
+        cdf += math.comb(n, k) / 2.0 ** n
+        if 1.0 - 2.0 * cdf >= level:
+            k_best = k
+        else:
+            break
+    return None if k_best is None else (s[k_best], s[n - 1 - k_best])
 
-    Returns the median per-stop error change (negative = better now), a 95%
-    bootstrap interval for it, and how many stops changed room right/wrong.
-    With fewer than ~8 pairs the interval is wide on purpose: that's how much
-    one survey can tell you.
+
+def paired_compare(current, baseline, max_apart_m=1.0):
+    """Compare two stop scorings stop by stop, matched on label and tracker.
+
+    Stops whose truths are more than max_apart_m apart are not the same spot
+    (a label reused for somewhere else) and are listed, not compared. A
+    floor that went right or wrong is counted on its own; errors are
+    compared only where both runs had the floor right. Returns the median
+    error change (negative = better now) with its 95% interval - None when
+    fewer than 6 stops pair up.
     """
     base = {(s["label"], s["tracker"]): s for s in baseline["stops"]}
-    deltas, better, worse = [], 0, 0
+    deltas, mismatched = [], []
+    counts = {"zone_better": 0, "zone_worse": 0, "floor_better": 0, "floor_worse": 0}
     for s in current["stops"]:
         b = base.get((s["label"], s["tracker"]))
         if b is None:
             continue
-        if s["error"] is not None and b["error"] is not None:
+        scale = s.get("scale") or 1.0
+        if math.hypot(s["truth_px"][0] - b["truth_px"][0],
+                      s["truth_px"][1] - b["truth_px"][1]) / scale > max_apart_m:
+            mismatched.append(s["label"])
+            continue
+        if s["floor_ok"] != b["floor_ok"]:
+            counts["floor_better" if s["floor_ok"] else "floor_worse"] += 1
+        elif s["floor_ok"] and s["error"] is not None and b["error"] is not None:
             deltas.append(s["error"] - b["error"])
         if s["zone_ok"] is not None and b["zone_ok"] is not None and s["zone_ok"] != b["zone_ok"]:
-            better += 1 if s["zone_ok"] else 0
-            worse += 0 if s["zone_ok"] else 1
-    out = {"pairs": len(deltas), "zone_better": better, "zone_worse": worse}
-    if not deltas:
-        return out
-    rng = random.Random(seed)
-    boots = sorted(percentile([rng.choice(deltas) for _ in deltas], 50) for _ in range(n_boot))
-    out.update({"median_change": percentile(deltas, 50),
-                "ci95": (percentile(boots, 2.5), percentile(boots, 97.5))})
+            counts["zone_better" if s["zone_ok"] else "zone_worse"] += 1
+    out = {"pairs": len(deltas), "mismatched": mismatched, **counts}
+    if deltas:
+        out["median_change"] = percentile(deltas, 50)
+        out["ci95"] = median_interval(deltas)
     return out
+
+
+def dedupe_stops(stops):
+    """Keep the last valid stop per (label, tracker) - a re-marked stop
+    replaces the earlier one - and report which keys were repeated."""
+    kept, seen, repeated = [], {}, []
+    for stop in stops:
+        if not stop.get("valid", True):
+            kept.append(stop)
+            continue
+        key = (stop.get("label"), stop.get("tracker"))
+        if key in seen:
+            repeated.append(key)
+            kept[seen[key]] = None
+        seen[key] = len(kept)
+        kept.append(stop)
+    return [s for s in kept if s is not None], repeated
+
+
+def calibration_differences(layout_a, layout_b, trackers):
+    """What calibration differs between two recordings, for the trackers being
+    scored: receiver corrections, and those trackers' trims. [] if nothing."""
+    diffs = []
+    fa, fb = (layout_a or {}).get("floors") or {}, (layout_b or {}).get("floors") or {}
+    for fname in sorted(set(fa) | set(fb)):
+        ra = (fa.get(fname) or {}).get("receivers") or {}
+        rb = (fb.get(fname) or {}).get("receivers") or {}
+        changed = sorted(r for r in set(ra) | set(rb)
+                         if (ra.get(r) or {}).get("correction") != (rb.get(r) or {}).get("correction"))
+        if changed:
+            diffs.append(f"{len(changed)} receiver correction(s) on '{fname}' "
+                         f"(e.g. {', '.join(changed[:3])})")
+    oa = (layout_a or {}).get("tracker_ref_offsets") or {}
+    ob = (layout_b or {}).get("tracker_ref_offsets") or {}
+    for t in sorted(trackers):
+        if oa.get(t) != ob.get(t):
+            diffs.append(f"the trim of '{t}' ({oa.get(t)} vs {ob.get(t)} dB)")
+    return diffs
 
 
 def stop_from_reads(read_a, read_b, max_move_m=STOP_MAX_MOVE_M):
@@ -1342,20 +1510,58 @@ def _parse_place(text, receivers):
     return None, None
 
 
-def mark_session(opts, floor, floor_info, reg, read_robot, ha_now, ask, emit, say=print):
+def _height_note(tracker, height, tracker_heights):
+    """A warning when BPS projects this tracker's readings for a different
+    carry height than the one it is being marked at, else None."""
+    bps = (tracker_heights or {}).get(tracker)
+    bps = bps if isinstance(bps, (int, float)) else DEFAULT_TRACKER_HEIGHT_M
+    if abs(bps - height) <= 0.2:
+        return None
+    return (f"note: BPS assumes {tracker} is carried at {bps:g} m, but it is being marked at "
+            f"{height:g} m. Set its Tracker height in the panel (and Save) first, or BPS "
+            "projects its readings for the wrong height and the scores show that.")
+
+
+def next_stop_number(stops):
+    """1 + the highest numeric label already in a stops file, so a second
+    session appending to the same file doesn't reuse "1", "2", ..."""
+    numbers = [int(s["label"]) for s in stops
+               if isinstance(s.get("label"), str) and s["label"].isdigit()]
+    return max(numbers) + 1 if numbers else 1
+
+
+def mark_session(opts, floor, floor_info, reg, read_robot, ha_now, ask, emit, say=print,
+                 start=1, tracker_heights=None):
     """Mark stops interactively. Pure apart from the callables, so it can be
     driven by a test: read_robot() -> (x, y) mm, ha_now() -> HA epoch,
-    ask(prompt) -> str, emit(record)."""
+    ask(prompt) -> str, emit(record).
+
+    The default label only moves on when a stop is kept, so a stop thrown
+    out (the robot moved, a read failed) is simply redone under the same
+    label - which is what pairs it with the same spot in another run.
+    """
     settle = getattr(opts, "settle", STOP_SETTLE_S)
     robot_height = opts.height if opts.height is not None else 0.1
     manual_height = opts.height if opts.height is not None else DEFAULT_TRACKER_HEIGHT_M
-    n = 0
+    for tracker, height in ((opts.tracker, robot_height if read_robot else manual_height),
+                            (opts.then, opts.then_height)):
+        note = _height_note(tracker, height, tracker_heights) if tracker else None
+        if note:
+            say(note)
+
+    def short(seconds):
+        if seconds < settle + 15:
+            say(f"  note: only {max(0.0, seconds - settle):.0f} s of that counts after the "
+                f"{settle:.0f} s settle; longer stops score better.")
+
+    number = start
     while True:
         prompt = ("\nPark the robot, wait until it has stopped. " if read_robot else "\n")
-        label = ask(f"{prompt}Stop {n + 1} label (Enter = {n + 1}, q = quit): ").strip()
+        label = ask(f"{prompt}Stop label (Enter = {number}, q = quit): ").strip()
         if label.lower() in ("q", "quit", "exit"):
             break
-        label = label or str(n + 1)
+        default = not label
+        label = label or str(number)
         if read_robot:
             try:
                 a = read_robot()
@@ -1372,11 +1578,10 @@ def mark_session(opts, floor, floor_info, reg, read_robot, ha_now, ask, emit, sa
             try:
                 b = read_robot()
             except Exception as e:  # noqa: BLE001
-                say(f"  could not read the robot at the end ({e}): stop not kept.")
+                say(f"  could not read the robot at the end ({e}): not kept, redo it.")
                 emit({"type": "stop", "label": label, "tracker": opts.tracker, "floor": floor,
                       "t0": t0, "t1": t1, "source": "robot", "valid": False,
                       "reason": "no position at the end", "robot_mm_a": list(a)})
-                n += 1
                 continue
             truth_mm, moved, valid = stop_from_reads(a, b)
             truth_px = apply_registration(reg, truth_mm)
@@ -1386,8 +1591,11 @@ def mark_session(opts, floor, floor_info, reg, read_robot, ha_now, ask, emit, sa
                     "moved_m": round(moved, 3), "valid": valid,
                     "reason": None if valid else f"robot moved {moved:.2f} m during the stop"}
             emit(stop)
-            say(f"  {'kept' if valid else 'NOT kept: ' + stop['reason']}  ({t1 - t0:.0f} s)")
-            if valid and opts.then:
+            say(f"  {'kept' if valid else 'NOT kept: ' + stop['reason'] + ', redo it'}  ({t1 - t0:.0f} s)")
+            if not valid:
+                continue
+            short(t1 - t0)
+            if opts.then:
                 ask(f"  Now hold {opts.then} about {opts.then_height:g} m above the robot. "
                     "Enter to start... ")
                 t0b = ha_now()
@@ -1405,6 +1613,8 @@ def mark_session(opts, floor, floor_info, reg, read_robot, ha_now, ask, emit, sa
                       "t0": t0b, "t1": t1b, "source": "over-robot", "valid": ok,
                       "reason": None if ok else f"robot moved {still:.2f} m meanwhile"})
                 say(f"  {opts.then}: {'kept' if ok else 'NOT kept, the robot moved'}  ({t1b - t0b:.0f} s)")
+                if ok:
+                    short(t1b - t0b)
         else:
             truth_px, source = _parse_place(
                 ask("  Where? 'x,y' in floor-plan px, or a receiver id to stand under: "),
@@ -1420,10 +1630,11 @@ def mark_session(opts, floor, floor_info, reg, read_robot, ha_now, ask, emit, sa
                   "truth_px": list(truth_px), "height_m": manual_height, "t0": t0, "t1": t1,
                   "source": source, "valid": True, "reason": None})
             say(f"  kept ({t1 - t0:.0f} s)")
-        if t1 - t0 < settle + 15:
-            say(f"  note: only {max(0.0, t1 - t0 - settle):.0f} s of that counts after the "
-                f"{settle:.0f} s settle; longer stops score better.")
-        n += 1
+            short(t1 - t0)
+        if default:
+            number += 1
+        elif label.isdigit():
+            number = max(number, int(label) + 1)
     return 0
 
 
@@ -1439,12 +1650,23 @@ def cmd_mark(args):
             return 2
         with open(args.reg, encoding="utf-8") as fh:
             reg = json.load(fh)
-    snap = layout_snapshot(_fetch_layout(base, token))
+    layout = _fetch_layout(base, token)
+    snap = layout_snapshot(layout)
     floor = reg["floor"] if reg else _pick_floor(snap, args.floor)
     info = snap["floors"].get(floor) if floor else None
     if info is None:
         print(f"error: floor not found (floors: {sorted(snap['floors'])}); pass --floor", file=sys.stderr)
         return 2
+    try:
+        live = {row.get("ent") for row in (_get(base + "/api/bps/cords", token) or [])}
+    except Exception:  # noqa: BLE001 - a check only
+        live = set()
+    for tracker in (args.tracker, args.then):
+        if tracker and live and tracker not in live:
+            print(f"warning: BPS has no position for '{tracker}' right now (it has: "
+                  f"{', '.join(sorted(t for t in live if t))}). The tracker id is the part "
+                  "before _distance_to_ in its Bermuda sensors.", file=sys.stderr)
+    start = next_stop_number(load_stops(args.out)) if os.path.exists(args.out) else 1
     offset = _ha_clock_offset(base, token)
     read_robot = None
     if args.robot:
@@ -1460,7 +1682,8 @@ def cmd_mark(args):
         print("Keep `record` running in another terminal for the whole session.")
         try:
             return mark_session(args, floor, info, reg, read_robot,
-                                lambda: time.time() + offset, input, emit)
+                                lambda: time.time() + offset, input, emit,
+                                start=start, tracker_heights=snap["tracker_heights"])
         except (KeyboardInterrupt, EOFError):
             print("\nstopped.")
             return 0
@@ -1484,18 +1707,29 @@ def load_stops(path):
 
 def _score_stop_file(rec_path, stops_path, settle):
     header, fixes, sensors, footer = load_recording_full(rec_path)
-    result = score_stops(load_stops(stops_path), header, fixes, sensors, settle)
-    result["corrections_hash"] = header.get("corrections_hash")
-    result["changed_mid_run"] = bool(footer.get("corrections_hash")) and \
-        footer.get("corrections_hash") != header.get("corrections_hash")
+    stops, repeated = dedupe_stops(load_stops(stops_path))
+    for label, tracker in repeated:
+        print(f"note: stop '{label}' for {tracker} was marked more than once in {stops_path}; "
+              "the last one is used.", file=sys.stderr)
+    result = score_stops(stops, header, fixes, sensors, settle)
+    result["layout"] = header.get("layout") or {}
+    end_hash = footer.get("corrections_hash")
+    result["changed_mid_run"] = bool(end_hash) and end_hash != header.get("corrections_hash")
     return result
 
 
 def _print_stops(result):
     for s in result["stops"]:
+        if not s["floor_ok"]:
+            print(f"  stop {s['label']:<6} {s['tracker']:<28} WRONG FLOOR: {s['wrong_floor']} of "
+                  f"{s['n_window']} fixes on another floor")
+            continue
         err = f"{s['error']:.2f}" if s["error"] is not None else "-"
         raw = f"{s['raw_error']:.2f}" if s["raw_error"] is not None else "-"
-        room = "ok" if s["zone_ok"] else f"said {s['zone_reported']}"
+        if s["zone_ok"] is None:
+            room = f"not scored ({s['zone_note']})"
+        else:
+            room = "ok" if s["zone_ok"] else f"said {s['zone_reported']}"
         extra = f", {s['wrong_floor']} fixes on another floor" if s["wrong_floor"] else ""
         print(f"  stop {s['label']:<6} {s['tracker']:<28} error {err} {s['units']} "
               f"(raw {raw}), {s['zone_truth']}: {room}, {s['n']} fixes{extra}")
@@ -1503,17 +1737,27 @@ def _print_stops(result):
         print(f"  stop {label}: skipped, {why}")
     for tracker, s in result["summary"].items():
         print(f"\n=== {tracker}: {s['stops']} stops ===")
+        if s["wrong_floor_stops"]:
+            print(f"  WRONG FLOOR on {s['wrong_floor_stops']} of {s['stops']} stops "
+                  "(those count as wrong room, and stay out of the error numbers)")
         if s["error_median"] is not None:
             print(f"  error median {s['error_median']:.2f} {s['units']}, p90 {s['error_p90']:.2f} "
                   f"(raw median {_fmt(s['raw_median'])})")
         if s["zone_accuracy"] is not None:
-            print(f"  right room {s['zone_ok']}/{s['zone_n']} ({s['zone_accuracy'] * 100:.0f}%)")
+            print(f"  right room {s['zone_ok']}/{s['zone_n']} ({s['zone_accuracy'] * 100:.0f}%)"
+                  + (f", {s['zone_unscored']} stops too close to a room edge to judge"
+                     if s["zone_unscored"] else ""))
         if s["ratios"]:
-            print("  receiver distance reading vs truth (what BPS trilaterates with):")
-            ordered = sorted(s["ratios"].items(), key=lambda kv: -abs(kv[1]["db"]))
+            print(f"  receivers, distance against the truth (stops >= {RATIO_MIN_TRUTH_M:g} m away):")
+            print(f"    {'receiver':<36} {'Bermuda':>16} {'after BPS correction':>24}")
+            ordered = sorted(s["ratios"].items(), key=lambda kv: -abs(kv[1]["applied_db"]))
             for receiver, r in ordered:
-                flag = "" if r["height_known"] else "  (no mount height: horizontal truth)"
-                print(f"    {receiver:<36} x{r['ratio']:.2f} ({r['db']:+.1f} dB) over {r['stops']} stops{flag}")
+                flag = "" if r["height_known"] else "  no mount height: horizontal truth"
+                print(f"    {receiver:<36} x{r['ratio']:.2f} ({r['db']:+5.1f} dB)"
+                      f"   x{r['applied_ratio']:.2f} ({r['applied_db']:+5.1f} dB, corr {r['correction']:.2f})"
+                      f"  {r['stops']} stops{flag}")
+            print("    x1.00 is right. Above reads long, below short. The Bermuda column is the "
+                  "correction a receiver needs; the other column is what's left after the one it has.")
 
 
 def _cmd_score_stops(args):
@@ -1525,29 +1769,39 @@ def _cmd_score_stops(args):
                   file=sys.stderr)
             return 2
         baseline = _score_stop_file(args.baseline, args.baseline_stops, args.settle)
-        same = result["corrections_hash"] == baseline["corrections_hash"]
-        if not same and not args.ab:
-            print("error: the two runs used different receiver corrections. If that difference "
-                  "IS the comparison (corrections on vs reset), pass --ab; otherwise pause "
-                  "auto-calibration and re-run.", file=sys.stderr)
+        trackers = {s["tracker"] for s in result["stops"]} | {s["tracker"] for s in baseline["stops"]}
+        diffs = calibration_differences(result["layout"], baseline["layout"], trackers)
+        if diffs and not args.ab:
+            print("error: the two runs used different calibration: " + "; ".join(diffs) + ". If that "
+                  "difference IS the comparison (corrections on vs reset), pass --ab; otherwise pause "
+                  "auto calibration and re-run.", file=sys.stderr)
             return 2
-        if same and args.ab:
-            print("note: --ab given, but both runs used the same corrections.")
+        if not diffs and args.ab:
+            print("note: --ab given, but both runs used the same calibration.")
     for r, name in ((result, args.file), (baseline, args.baseline)):
         if r and r["changed_mid_run"]:
-            print(f"warning: corrections changed during {name} (auto-calibration?)", file=sys.stderr)
+            print(f"warning: corrections changed during {name} (auto calibration?)", file=sys.stderr)
+    cmp = paired_compare(result, baseline) if baseline else None
     if args.json:
-        cmp = paired_compare(result, baseline) if baseline else None
         print(json.dumps({"file": result, "baseline": baseline, "compare": cmp}, indent=2, default=list))
         return 0
     _print_stops(result)
     if baseline:
-        cmp = paired_compare(result, baseline)
-        print(f"\n=== against {args.baseline} ({cmp['pairs']} stops in both) ===")
+        print(f"\n=== against {args.baseline} ({cmp['pairs']} stops compared) ===")
+        if cmp["mismatched"]:
+            print(f"  not compared, a different spot under the same label: {', '.join(cmp['mismatched'])}")
         if "median_change" in cmp:
-            lo, hi = cmp["ci95"]
-            verdict = ("better" if hi < 0 else "worse" if lo > 0 else "no clear difference")
-            print(f"  median error change {cmp['median_change']:+.2f} (95% {lo:+.2f} .. {hi:+.2f}): {verdict}")
+            if cmp["ci95"] is None:
+                verdict = (f"too few stops for a verdict ({cmp['pairs']}; "
+                           f"{SIGN_TEST_MIN_PAIRS} needed)")
+                print(f"  median error change {cmp['median_change']:+.2f}: {verdict}")
+            else:
+                lo, hi = cmp["ci95"]
+                verdict = "better" if hi < 0 else "worse" if lo > 0 else "no clear difference"
+                print(f"  median error change {cmp['median_change']:+.2f} "
+                      f"(95% {lo:+.2f} .. {hi:+.2f}): {verdict}")
+        print(f"  floor now right where it was wrong: {cmp['floor_better']}, now wrong where it was "
+              f"right: {cmp['floor_worse']}")
         print(f"  room now right where it was wrong: {cmp['zone_better']}, now wrong where it was "
               f"right: {cmp['zone_worse']}")
     return 0
@@ -1566,8 +1820,8 @@ def build_parser():
     r.add_argument("--interval", type=float, default=1.0, help="poll interval s (default 1)")
     r.add_argument("--duration", type=float, default=0, help="stop after N s (default: until Ctrl-C)")
     r.add_argument("--sensors", nargs="+", metavar="TRACKER",
-                   help="also log these trackers' Bermuda distance sensors (the filtered "
-                        "distances BPS trilaterates with), for per-receiver scoring")
+                   help="also log these trackers' Bermuda distance sensors, for "
+                        "per-receiver scoring")
     r.add_argument("--sensor-interval", type=float, default=5.0,
                    help="distance-sensor poll interval s (default 5)")
     r.set_defaults(func=cmd_record)
@@ -1590,7 +1844,8 @@ def build_parser():
     g.add_argument("--url", help="HA base URL")
     g.add_argument("--token", help="long-lived access token (or set BPS_TOKEN)")
     g.add_argument("--layout-file", help="read the BPS layout from a file instead of --url")
-    g.add_argument("--map-entity", help="roborock_custom_map image entity, e.g. image.qrevo_map")
+    g.add_argument("--map-entity",
+                   help="the Roborock Custom Map image entity, e.g. image.<vacuum>_map_0_custom")
     g.add_argument("--rooms-file", help="read the rooms from a JSON file instead of --map-entity")
     g.add_argument("--floor", help="BPS floor name (default: the only floor)")
     g.add_argument("--alias", action="append", metavar="ROBOT=ZONE",
