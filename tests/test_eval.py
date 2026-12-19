@@ -191,3 +191,403 @@ def test_selftest_stats_empty_has_no_cep():
     s = ev.selftest_stats({"counts": {"placed": 5, "solved": 0, "unsolved": 5},
                           "receivers": [], "unsolved": []})
     assert s["solved"] == 0 and "cep50" not in s
+
+
+# =========================================================================== #
+# Robot-vacuum ground truth (register / mark / score --stops)
+# =========================================================================== #
+import cmath  # noqa: E402
+import types  # noqa: E402
+
+import pytest  # noqa: E402
+
+FLOOR_SCALE = 80.0  # px per metre on the fake floor
+
+
+def _true_reg(rot_deg=30.0, px_per_m=FLOOR_SCALE, shift=(400.0, 900.0), flip=True):
+    a = (px_per_m / 1000.0) * cmath.exp(1j * math.radians(rot_deg))
+    return {"a": [a.real, a.imag], "b": list(shift), "flip": flip}
+
+
+def _rooms_and_zones(reg, names=("Kitchen", "Salon", "Bedroom", "Bathroom", "Hallway")):
+    """Robot room boxes (mm) and the BPS zones they map onto through `reg`
+    (square rooms, so box centre = centroid on both sides)."""
+    rooms, zones = {}, []
+    centres = [(20000, 21000), (26000, 21500), (23000, 25500), (28500, 26000), (20500, 26500)]
+    for i, (name, (cx, cy)) in enumerate(zip(names, centres)):
+        rooms[str(i + 1)] = {"x0": cx - 1500, "y0": cy - 1200, "x1": cx + 1500, "y1": cy + 1200,
+                             "number": i + 1, "name": name}
+        corners = [(cx - 1500, cy - 1200), (cx + 1500, cy - 1200), (cx + 1500, cy + 1200), (cx - 1500, cy + 1200)]
+        pts = [ev.apply_registration(reg, c) for c in corners]
+        zones.append({"name": name, "cords": pts, "poly": True, "no_go": False})
+    return rooms, zones
+
+
+# --- registration ------------------------------------------------------------
+def test_similarity_fit_recovers_a_known_registration():
+    reg = _true_reg(rot_deg=-2.0)
+    rooms, zones = _rooms_and_zones(reg)
+    pairs, unmatched, unmatched_zones = ev.match_rooms(rooms, zones, zone_point="centroid")
+    assert len(pairs) == 5 and not unmatched and not unmatched_zones
+    rep = ev.registration_report(pairs, FLOOR_SCALE)
+    assert rep["rms_m"] < 1e-6
+    assert abs(rep["rotation_deg"] - (-2.0)) < 1e-6
+    assert abs(rep["px_per_m"] - FLOOR_SCALE) < 1e-6
+    assert ev.registration_problems(rep, ev.registration_report(pairs, FLOOR_SCALE, flip=False)) == []
+    # And it maps an arbitrary robot point where the true registration does.
+    got = ev.apply_registration(rep, (24321.0, 22222.0))
+    want = ev.apply_registration(reg, (24321.0, 22222.0))
+    assert math.hypot(got[0] - want[0], got[1] - want[1]) < 1e-6
+
+
+def test_a_swapped_room_name_is_caught_by_leave_one_out():
+    reg = _true_reg()
+    rooms, zones = _rooms_and_zones(reg)
+    rooms["1"]["name"], rooms["2"]["name"] = rooms["2"]["name"], rooms["1"]["name"]
+    pairs, _, _ = ev.match_rooms(rooms, zones)
+    rep = ev.registration_report(pairs, FLOOR_SCALE)
+    problems = ev.registration_problems(rep)
+    assert any("wrong room match" in p for p in problems), problems
+
+
+def test_a_mirrored_floor_plan_is_flagged():
+    # The floor plan was drawn mirrored: the true map has no y-flip.
+    reg = _true_reg(flip=False)
+    rooms, zones = _rooms_and_zones(reg)
+    pairs, _, _ = ev.match_rooms(rooms, zones)
+    rep = ev.registration_report(pairs, FLOOR_SCALE, flip=True)
+    mirrored = ev.registration_report(pairs, FLOOR_SCALE, flip=False)
+    assert any("MIRRORED" in p for p in ev.registration_problems(rep, mirrored))
+
+
+def test_a_wrong_floor_scale_is_flagged_and_can_be_held():
+    reg = _true_reg(px_per_m=FLOOR_SCALE * 1.25)   # the floor's scale is 25% off
+    rooms, zones = _rooms_and_zones(reg)
+    pairs, _, _ = ev.match_rooms(rooms, zones)
+    rep = ev.registration_report(pairs, FLOOR_SCALE)
+    assert any("scale" in p for p in ev.registration_problems(rep))
+    held = ev.registration_report(pairs, FLOOR_SCALE, scale=FLOOR_SCALE / 1000.0)
+    assert abs(held["px_per_m"] - FLOOR_SCALE) < 1e-9
+    assert not any("scale" in p for p in ev.registration_problems(held, fixed_scale=True))
+
+
+def test_too_few_rooms_cannot_be_checked():
+    reg = _true_reg()
+    rooms, zones = _rooms_and_zones(reg, names=("Kitchen", "Salon"))
+    pairs, _, _ = ev.match_rooms(rooms, zones)
+    assert any("3 or more" in p for p in ev.registration_problems(ev.registration_report(pairs, FLOOR_SCALE)))
+    assert ev.registration_problems(None)  # nothing to fit at all
+
+
+def test_room_matching_ignores_case_and_punctuation_and_takes_aliases():
+    reg = _true_reg()
+    rooms, zones = _rooms_and_zones(reg)
+    rooms["1"]["name"] = "KITCHEN!"
+    rooms["2"]["name"] = "Living room"          # the BPS zone is "Salon"
+    zones.append({"name": "Pit", "cords": zones[0]["cords"], "poly": True, "no_go": True})
+    rooms["9"] = {"x0": 0, "y0": 0, "x1": 1, "y1": 1, "name": "Pit"}
+    pairs, unmatched, unmatched_zones = ev.match_rooms(rooms, zones, aliases={"Living room": "Salon"})
+    assert {p["name"] for p in pairs} == {"Kitchen", "Salon", "Bedroom", "Bathroom", "Hallway"}
+    assert unmatched == ["Pit"], "a no-go zone is never a match"
+    assert unmatched_zones == []
+
+
+def test_rooms_attribute_shapes():
+    assert ev.robot_rooms({"16": {"x0": 1, "y0": 2, "x1": 3, "y1": 4, "name": "A"}}) == \
+        [{"name": "A", "box": (1.0, 2.0, 3.0, 4.0)}]
+    assert ev.robot_rooms([{"x0": 1, "y0": 2, "x1": 3, "y1": 4, "name": "A"},
+                           {"x0": 1, "y0": 2, "x1": 3, "y1": 4},            # unnamed
+                           {"x0": "?", "y0": 2, "x1": 3, "y1": 4, "name": "B"}]) == \
+        [{"name": "A", "box": (1.0, 2.0, 3.0, 4.0)}]
+
+
+# --- zones: the room BPS would report ------------------------------------------
+def _square(name, x0, y0, x1, y1, **kw):
+    return {"name": name, "cords": [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], "poly": True, **kw}
+
+
+def test_zone_lookup_follows_bps_rules():
+    # The no-go zone is listed FIRST, so skipping it is what makes "A" win.
+    zones = [_square("Hole", 40, 40, 60, 60, no_go=True),
+             _square("A", 0, 0, 100, 100), _square("B", 110, 0, 210, 100)]
+    assert ev.zone_for_point(zones, (50, 20)) == "A"
+    assert ev.zone_for_point(zones, (100, 50)) == "A", "the boundary counts"
+    assert ev.zone_for_point(zones, (107, 50)) == "B", "in both 5% buffers: nearest edge wins"
+    assert ev.zone_for_point(zones, (500, 500)) == "unknown"
+    assert ev.zone_for_point(zones, (50, 50)) == "A", "no-go zones are never reported"
+
+
+def test_legacy_rectangles_are_reordered_like_bps():
+    # Four corners in scan order (a bow-tie if joined as listed); BPS sorts
+    # them around the centre, so the point must still be inside.
+    legacy = {"name": "Old", "cords": [(0, 0), (100, 0), (0, 100), (100, 100)], "poly": False}
+    assert ev.zone_for_point([legacy], (50, 80)) == "Old"
+    assert ev.polygon_centroid(ev.zone_points(legacy)) == pytest.approx((50.0, 50.0))
+
+
+# --- stops ---------------------------------------------------------------------
+def test_a_robot_that_moved_is_not_a_stop():
+    truth, moved, ok = ev.stop_from_reads((1000, 1000), (1000, 1100))
+    assert ok and abs(moved - 0.1) < 1e-9 and truth == (1000.0, 1050.0)
+    assert not ev.stop_from_reads((1000, 1000), (1000, 1200))[2]
+
+
+def test_clock_offset_from_the_date_header():
+    # Server says 12:00:10 (true time somewhere in .0-.999, so .5 is the centre);
+    # the request went out at local 12:00:00 and came back 1 s later.
+    import email.utils as eu
+    sent = 1_700_000_000.0
+    date = eu.formatdate(sent + 10.0, usegmt=True)
+    assert ev.clock_offset_from_date(date, sent, sent + 1.0) == pytest.approx(10.0)
+
+
+def _floor_info():
+    return {"scale": FLOOR_SCALE,
+            "zones": [_square("Kitchen", 0, 0, 400, 400), _square("Salon", 400, 0, 800, 400)],
+            "receivers": {"probe_a": {"x": 0.0, "y": 0.0, "height": 2.1, "correction": 1.0},
+                          "probe_b": {"x": 800.0, "y": 0.0, "height": None, "correction": 1.0}}}
+
+
+def _stop(label="1", t0=1000.0, t1=1120.0, truth=(240.0, 320.0), tracker="tag", floor="F", **kw):
+    return {"type": "stop", "label": label, "tracker": tracker, "floor": floor,
+            "truth_px": list(truth), "height_m": 0.1, "t0": t0, "t1": t1, "valid": True, **kw}
+
+
+def _fix(t, x, y, floor="F", zone="Kitchen", raw=None):
+    return {"ent": "tag", "updated": float(t), "cords": [x, y], "raw": list(raw or (x, y)),
+            "floor": floor, "zone": zone}
+
+
+def test_a_stop_scores_only_after_the_settle_time():
+    # Before the settle the tracker is still arriving (far away); after it,
+    # it sits 1 m (80 px) from the truth.
+    fixes = [_fix(1000 + i, 1000, 1000, zone="Salon") for i in range(0, 30)] + \
+            [_fix(1030 + i, 320, 320) for i in range(0, 90)]
+    res = ev.score_stop(_stop(), fixes, [], _floor_info(), settle_s=30.0)
+    assert res["n"] == 90
+    assert res["error"] == pytest.approx(1.0)
+    assert res["zone_truth"] == "Kitchen" and res["zone_ok"] is True
+
+
+def test_fixes_on_another_floor_are_counted_not_scored():
+    fixes = [_fix(1040 + i, 240, 320) for i in range(10)] + \
+            [_fix(1060 + i, 240, 320, floor="Upstairs") for i in range(5)]
+    res = ev.score_stop(_stop(), fixes, [], _floor_info())
+    assert res["n"] == 10 and res["wrong_floor"] == 5 and res["error"] == pytest.approx(0.0)
+
+
+def test_receiver_readings_are_compared_with_the_true_distance():
+    stop = _stop(truth=(240.0, 320.0))           # 3 m, 4 m from probe_a -> 5 m flat
+    rows = [{"ent": "tag", "receiver": "probe_a", "t": 1040.0 + i, "value": 10.0} for i in range(5)]
+    rows += [{"ent": "tag", "receiver": "probe_b", "t": 1040.0 + i, "value": 8.0} for i in range(5)]
+    rows += [{"ent": "tag", "receiver": "probe_a", "t": 1010.0, "value": 99.0}]   # before settle
+    res = ev.score_stop(stop, [_fix(1050, 240, 320)], rows, _floor_info())
+    a = res["receivers"]["probe_a"]
+    assert a["height_known"] and a["true_m"] == pytest.approx(math.hypot(5.0, 2.0))
+    assert a["ratio"] == pytest.approx(10.0 / math.hypot(5.0, 2.0))
+    b = res["receivers"]["probe_b"]
+    assert not b["height_known"], "no mount height: the truth is only horizontal"
+    assert b["true_m"] == pytest.approx(math.hypot(7.0, 4.0))
+
+
+def test_stop_summary_and_skips():
+    stops = [_stop("1"), _stop("2", t0=2000, t1=2100, truth=(600, 200)),
+             _stop("3", valid=False, reason="robot moved"), _stop("4", t0=5000, t1=5100)]
+    fixes = {"tag": [_fix(1050 + i, 320, 320) for i in range(10)] +
+                    [_fix(2050 + i, 200, 200, zone="Kitchen") for i in range(10)]}
+    rows = {"tag": [{"ent": "tag", "receiver": "probe_a", "t": 1050.0 + i, "value": 6.0} for i in range(4)]}
+    header = {"layout": {"floors": {"F": _floor_info()}}}
+    out = ev.score_stops(stops, header, fixes, rows)
+    assert [s["label"] for s in out["stops"]] == ["1", "2"]
+    assert dict(out["skipped"]) == {"3": "robot moved", "4": "no fixes after the settle time"}
+    s = out["summary"]["tag"]
+    assert s["stops"] == 2 and s["zone_ok"] == 1 and s["zone_n"] == 2
+    assert s["ratios"]["probe_a"]["stops"] == 1
+    assert s["ratios"]["probe_a"]["db"] == pytest.approx(30 * math.log10(s["ratios"]["probe_a"]["ratio"]))
+
+
+def test_paired_comparison_is_by_label_and_deterministic():
+    def run(errors, zone):
+        return {"stops": [{"label": str(i), "tracker": "tag", "error": e, "zone_ok": z}
+                          for i, (e, z) in enumerate(zip(errors, zone))]}
+    after = run([1.0, 1.2, 0.8, 1.1, 0.9, 1.0], [True, True, True, False, True, True])
+    before = run([2.0, 2.1, 1.9, 2.2, 1.8, 2.0], [False, True, True, True, True, True])
+    cmp = ev.paired_compare(after, before)
+    assert cmp["pairs"] == 6 and cmp["median_change"] == pytest.approx(-1.0)
+    assert cmp["ci95"][1] < 0, "every stop improved: the interval is all below 0"
+    assert cmp["zone_better"] == 1 and cmp["zone_worse"] == 1
+    assert ev.paired_compare(after, before) == cmp
+
+
+# --- recordings: new row types must not disturb the old scorer -------------------
+def test_sensor_and_footer_rows_are_not_fixes(tmp_path):
+    p = tmp_path / "rec.jsonl"
+    rows = [{"type": "header", "scales": {"F": SCALE}},
+            _sample(1, 100, 100), _sample(2, 100, 100),
+            {"type": "sensor", "ent": "beacon", "receiver": "r", "t": 1.5, "value": 3.0},
+            {"type": "footer", "corrections_hash": "x"}]
+    p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    header, by_ent = ev.load_recording(str(p))
+    assert len(by_ent["beacon"]) == 2
+    _h, fixes, sensors, footer = ev.load_recording_full(str(p))
+    assert len(sensors["beacon"]) == 1 and footer["corrections_hash"] == "x"
+
+
+def test_layout_snapshot_and_corrections_hash():
+    layout = {"floor": [{"name": "F", "scale": 80, "zones": [{"entity_id": "Z", "cords": [
+                  {"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 1, "y": 1}], "poly": True}],
+              "receivers": [{"entity_id": "r1", "cords": {"x": 1, "y": 2}, "correction": 1.2},
+                            {"entity_id": "bad"}]}],
+              "auto_calibration": True, "tracker_heights": {"tag": 0.1}}
+    snap = ev.layout_snapshot(layout)
+    assert snap["floors"]["F"]["receivers"] == {"r1": {"x": 1.0, "y": 2.0, "height": None, "correction": 1.2}}
+    assert snap["auto_calibration"] is True
+    h = ev.corrections_hash(snap)
+    layout["floor"][0]["zones"][0]["entity_id"] = "Renamed"
+    assert ev.corrections_hash(ev.layout_snapshot(layout)) == h, "zones are not calibration"
+    layout["floor"][0]["receivers"][0]["correction"] = 1.3
+    assert ev.corrections_hash(ev.layout_snapshot(layout)) != h
+
+
+def test_parse_layout_accepts_every_source():
+    inner = {"floor": [{"name": "F"}]}
+    assert ev.parse_layout({"coordinates": json.dumps(inner)}) == inner      # read_text
+    assert ev.parse_layout({"coordinates": ""}) == {}                         # fresh install
+    assert ev.parse_layout({"version": 1, "data": inner}) == inner            # .storage/bps
+
+
+def test_distance_sensor_discovery():
+    states = [{"entity_id": "sensor.tag_distance_to_probe_a"},
+              {"entity_id": "sensor.phone_distance_to_probe_a"},
+              {"entity_id": "sensor.tag_battery"}, {"entity_id": "light.x"}]
+    assert ev._distance_sensor_ids(states, {"tag"}) == {"sensor.tag_distance_to_probe_a": ("tag", "probe_a")}
+
+
+# --- end to end with fakes -------------------------------------------------------
+def test_robot_position_reads_the_service_response(monkeypatch):
+    calls = []
+
+    def fake_request(method, url, token, body=None, timeout=10):
+        calls.append((method, url, body))
+        return {"changed_states": [], "service_response": {"vacuum.q": {"x": 25605, "y": 26027}}}, {}
+    monkeypatch.setattr(ev, "_request", fake_request)
+    assert ev._robot_position("http://ha", "t", "vacuum.q") == (25605.0, 26027.0)
+    assert calls == [("POST", "http://ha/api/services/roborock/get_vacuum_current_position"
+                              "?return_response", {"entity_id": "vacuum.q"})]
+    monkeypatch.setattr(ev, "_request", lambda *a, **k: ({"service_response": {}}, {}))
+    with pytest.raises(RuntimeError):
+        ev._robot_position("http://ha", "t", "vacuum.q")
+
+
+def _mark(answers, reads, opts=None, floor_info=None):
+    reg = {"a": [FLOOR_SCALE / 1000.0, 0.0], "b": [0.0, 0.0], "flip": False}
+    script = iter(answers)
+    positions = iter(reads or [])
+    clock = iter(range(1000, 100000, 60))
+    out = []
+
+    def read_robot():
+        p = next(positions)
+        if isinstance(p, Exception):
+            raise p
+        return p
+    o = types.SimpleNamespace(tracker="tag", height=None, then=None, then_height=1.0, settle=30.0)
+    for k, v in (opts or {}).items():
+        setattr(o, k, v)
+    ev.mark_session(o, "F", floor_info or _floor_info(), reg,
+                    read_robot if reads is not None else None,
+                    lambda: float(next(clock)), lambda _p: next(script), out.append, say=lambda *_: None)
+    return out
+
+
+def test_mark_keeps_a_parked_stop_and_drops_a_moved_one():
+    out = _mark(["", "", "", "", "q"], [(1000, 2000), (1000, 2050), (1000, 2000), (1000, 2500)])
+    assert [s["valid"] for s in out] == [True, False]
+    assert out[0]["truth_px"] == pytest.approx([80.0, 162.0]) and out[0]["height_m"] == 0.1
+    assert out[0]["t1"] > out[0]["t0"] and "moved" in out[1]["reason"]
+
+
+def test_mark_survives_a_failed_read():
+    out = _mark(["", "", "q"], [(1000, 2000), RuntimeError("cloud down")])
+    assert len(out) == 1 and out[0]["valid"] is False
+
+
+def test_mark_then_a_phone_over_the_robot():
+    out = _mark(["kitchen", "", "", "", "q"], [(1000, 2000), (1000, 2000), (1000, 2000)],
+                opts={"then": "phone"})
+    assert [(s["tracker"], s["source"], s["height_m"]) for s in out] == \
+        [("tag", "robot", 0.1), ("phone", "over-robot", 1.0)]
+    assert out[1]["truth_px"] == out[0]["truth_px"] and out[1]["label"] == "kitchen"
+
+
+def test_mark_by_hand_under_a_receiver():
+    out = _mark(["", "probe_a", "", "", "q"], None)
+    assert out[0]["truth_px"] == [0.0, 0.0] and out[0]["source"] == "receiver"
+    assert out[0]["height_m"] == 1.0
+
+
+def test_score_refuses_runs_under_different_corrections(tmp_path, capsys):
+    def write(name, h):
+        rec = tmp_path / f"{name}.jsonl"
+        rec.write_text("\n".join(json.dumps(r) for r in [
+            {"type": "header", "layout": {"floors": {"F": _floor_info()}}, "corrections_hash": h},
+            _fix(1050, 240, 320)]) + "\n", encoding="utf-8")
+        stops = tmp_path / f"{name}.stops.jsonl"
+        stops.write_text(json.dumps(_stop()) + "\n", encoding="utf-8")
+        return str(rec), str(stops)
+    a, a_stops = write("a", "aaa")
+    b, b_stops = write("b", "bbb")
+    argv = ["score", a, "--stops", a_stops, "--baseline", b, "--baseline-stops", b_stops]
+    assert ev.main(argv) == 2
+    assert ev.main(argv + ["--ab"]) == 0
+    assert "against" in capsys.readouterr().out
+
+
+def test_record_writes_layout_sensors_and_footer(tmp_path, monkeypatch):
+    layout = {"floor": [{"name": "F", "scale": 80, "zones": [],
+                         "receivers": [{"entity_id": "probe_a", "cords": {"x": 1, "y": 1}, "correction": 1.1}]}]}
+
+    def fake_get(url, token, timeout=10):
+        if url.endswith("/api/bps/read_text"):
+            return {"coordinates": json.dumps(layout)}
+        if url.endswith("/api/bps/cords"):
+            return [{"ent": "tag", "updated": 5.0, "cords": [1, 2], "raw": [1, 2], "floor": "F"}]
+        if url.endswith("/api/states"):
+            return [{"entity_id": "sensor.tag_distance_to_probe_a"}]
+        if url.endswith("/api/states/sensor.tag_distance_to_probe_a"):
+            return {"state": "3.25"}
+        raise AssertionError(url)
+    monkeypatch.setattr(ev, "_get", fake_get)
+    monkeypatch.setattr(ev, "_ha_clock_offset", lambda base, token: 0.0)
+    out = tmp_path / "rec.jsonl"
+    assert ev.main(["record", "--url", "http://ha", "--token", "t", "--out", str(out),
+                    "--duration", "0.05", "--interval", "0.01", "--sensors", "tag"]) == 0
+    header, fixes, sensors, footer = ev.load_recording_full(str(out))
+    assert header["layout"]["floors"]["F"]["receivers"]["probe_a"]["correction"] == 1.1
+    assert header["sensors"] == ["sensor.tag_distance_to_probe_a"]
+    assert sensors["tag"][0]["receiver"] == "probe_a" and sensors["tag"][0]["value"] == 3.25
+    assert len(fixes["tag"]) == 1, "the same fix polled twice is one fix"
+    assert footer["corrections_hash"] == header["corrections_hash"]
+
+
+def test_register_end_to_end_from_files(tmp_path):
+    reg = _true_reg(rot_deg=-2.0)
+    rooms, zones = _rooms_and_zones(reg)
+    layout = {"floor": [{"name": "Home", "scale": FLOOR_SCALE, "receivers": [], "zones": [
+        {"entity_id": z["name"], "poly": True, "cords": [{"x": x, "y": y} for x, y in z["cords"]]}
+        for z in zones]}]}
+    (tmp_path / "layout.json").write_text(json.dumps({"data": layout}), encoding="utf-8")
+    (tmp_path / "rooms.json").write_text(json.dumps({"attributes": {"rooms": rooms}}), encoding="utf-8")
+    out = tmp_path / "reg.json"
+    assert ev.main(["register", "--layout-file", str(tmp_path / "layout.json"),
+                    "--rooms-file", str(tmp_path / "rooms.json"), "--out", str(out)]) == 0
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["floor"] == "Home" and written["problems"] == []
+    # A bad match writes nothing unless forced.
+    rooms["1"]["name"], rooms["2"]["name"] = rooms["2"]["name"], rooms["1"]["name"]
+    (tmp_path / "rooms.json").write_text(json.dumps(rooms), encoding="utf-8")
+    out2 = tmp_path / "reg2.json"
+    args = ["register", "--layout-file", str(tmp_path / "layout.json"),
+            "--rooms-file", str(tmp_path / "rooms.json"), "--out", str(out2)]
+    assert ev.main(args) == 1 and not out2.exists()
+    assert ev.main(args + ["--force"]) == 0 and out2.exists()
