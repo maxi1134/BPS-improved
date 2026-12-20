@@ -1,0 +1,1417 @@
+"""The robot survey inside BPS (custom_components/bps/survey.py).
+
+A fake Home Assistant (state machine, entity registry, services, background
+tasks, shutdown jobs) drives a simulated Roborock on a simulated clock, so a
+whole two-spot survey - drive, listen, score, persist - runs in milliseconds.
+The robot moves only when the run's link sleeps; BPS's tag fix follows it at
+a fixed 8 px (0.1 m at 80 px/m) offset, once per simulated second.
+"""
+import asyncio
+import copy
+import dataclasses
+import datetime
+import json
+import math
+import re
+import types
+from pathlib import Path
+
+import pytest
+
+import bps
+from bps import calibration as cal_mod
+from bps import survey
+from bps import survey_core as core
+from conftest import make_hass
+from homeassistant.helpers import entity_registry as er
+
+
+VAC = "vacuum.robo"
+SLUG = "duid123"
+STATUS_EID = "sensor.robo_state_renamed"      # renamed by the user: not sensor.robo_status
+MAP_EID = "image.robo_map_0_custom"
+UPSTAIRS_EID = "image.robo_upstairs_custom"
+TRACKER = "tag"
+SCALE = 80.0
+QUARTER = 0.25
+# Robot mm (y up) -> floor-plan px (y down): px = 0.08 * (x, -y) + (-1000, 2000).
+REG_TRUE = {"a": [0.08, 0.0], "b": [-1000.0, 2000.0], "flip": True}
+ZONES_PX = {"Kitchen": (0, 0, 480, 320), "Salon": (480, 0, 960, 320), "Hall": (0, 320, 480, 560)}
+RECEIVERS_PX = {"probe_a": (0.0, 0.0), "probe_b": (960.0, 0.0)}
+DOCK = (16000.0, 19000.0)                      # px (280, 480): in the Hall
+NOON = datetime.datetime(2026, 12, 20, 12, 0, 0)
+
+
+@dataclasses.dataclass
+class Room:
+    """vacuum_map_parser's Room: what roborock_custom_map puts in `rooms`."""
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    number: int
+    name: str
+    pos_x: float = 0.0
+    pos_y: float = 0.0
+
+
+def _box_mm(box):
+    a = core.robot_mm_for_px(REG_TRUE, (box[0], box[1]))
+    b = core.robot_mm_for_px(REG_TRUE, (box[2], box[3]))
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
+
+
+def make_rooms():
+    return {16 + i: Room(*_box_mm(box), number=16 + i, name=name)
+            for i, (name, box) in enumerate(ZONES_PX.items())}
+
+
+def make_layout():
+    return {
+        "floor": [{
+            "name": "F", "scale": SCALE,
+            "zones": [{"entity_id": name, "zone_id": name.lower(), "poly": True,
+                       "cords": [{"x": x0, "y": y0}, {"x": x1, "y": y0}, {"x": x1, "y": y1},
+                                 {"x": x0, "y": y1}]}
+                      for name, (x0, y0, x1, y1) in ZONES_PX.items()],
+            "receivers": [{"entity_id": rx, "cords": {"x": x, "y": y}, "height": 2.0, "correction": 1.0}
+                          for rx, (x, y) in RECEIVERS_PX.items()],
+        }],
+        "tracker_heights": {TRACKER: 0.1},
+        "auto_calibration": True,
+    }
+
+
+def _zone_at(px):
+    for name, (x0, y0, x1, y1) in ZONES_PX.items():
+        if x0 <= px[0] <= x1 and y0 <= px[1] <= y1:
+            return name
+    return "unknown"
+
+
+# --------------------------------------------------------------------------- #
+# Fake Home Assistant
+# --------------------------------------------------------------------------- #
+def _entry(eid, platform, uid, disabled_by=None):
+    return types.SimpleNamespace(entity_id=eid, platform=platform, unique_id=uid,
+                                 disabled_by=disabled_by, name=None, original_name=None)
+
+
+def registry_entries():
+    return [
+        _entry(VAC, "roborock", SLUG),
+        _entry(STATUS_EID, "roborock", f"status_{SLUG}"),
+        _entry("sensor.robo_battery", "roborock", f"battery_{SLUG}"),
+        _entry("sensor.robo_vacuum_error", "roborock", f"vacuum_error_{SLUG}"),
+        _entry("sensor.robo_dock_dock_error", "roborock", f"dock_error_{SLUG}"),
+        _entry("binary_sensor.robo_cleaning", "roborock", f"in_cleaning_{SLUG}"),
+        # no dry_status entry: that role falls back to the name guess
+        _entry("select.robo_selected_map", "roborock", f"selected_map_{SLUG}"),
+        _entry(MAP_EID, "roborock_custom_map", f"{SLUG}_custom_map_Map 0"),
+        _entry(UPSTAIRS_EID, "roborock_custom_map", f"{SLUG}_custom_map_Upstairs"),
+        _entry("image.other_map_0_custom", "roborock_custom_map", "otherslug_custom_map_Map 0"),
+        _entry("vacuum.other_brand", "ecovacs", "eco1"),
+        _entry("sensor.tag_distance_to_probe_a", "bermuda", "tag-a"),
+        _entry("sensor.tag_distance_to_probe_b", "bermuda", "tag-b"),
+        _entry("sensor.phone_distance_to_probe_a", "bermuda", "phone-a"),
+        _entry("sensor.mmwave_distance_to_detection_object", "esphome", "mmw"),
+    ]
+
+
+class FakeEntityRegistry:
+    def __init__(self, entries):
+        self.entities = {e.entity_id: e for e in entries}
+
+    def async_get(self, entity_id):
+        return self.entities.get(entity_id)
+
+    def async_get_entity_id(self, domain, platform, unique_id):
+        for e in self.entities.values():
+            if e.entity_id.split(".")[0] == domain and e.platform == platform \
+                    and e.unique_id == unique_id:
+                return e.entity_id
+        return None
+
+
+class FakeStates:
+    def __init__(self):
+        self._states = {}
+
+    def set(self, entity_id, state, **attributes):
+        self._states[entity_id] = types.SimpleNamespace(entity_id=entity_id, state=state,
+                                                        attributes=attributes)
+
+    def get(self, entity_id):
+        return self._states.get(entity_id)
+
+    def async_all(self, domain=None):
+        return [s for eid, s in self._states.items() if domain is None or eid.split(".")[0] == domain]
+
+
+class World:
+    """The simulated house: a Roborock (the FakeRobot model of test_eval) and
+    BPS's fix for the tag riding on it."""
+
+    def __init__(self, hass, dock=DOCK, speed=300.0, depart_s=6.0, battery=90.0):
+        self.hass = hass
+        self.t = 0.0
+        self.epoch = 1.7e9
+        self.dock = tuple(dock)
+        self.pos = list(dock)
+        self.speed, self.depart_s, self.battery = speed, depart_s, battery
+        self.status = "charging"
+        self.target = None
+        self.sent_at = None
+        self.commands = []              # (t, name, args)
+        self.vacuum_state = None        # None: follows the robot; "unavailable" forces it
+        self.tag_live = True
+        self.noise = (8.0, 0.0)         # BPS puts the tag 0.1 m east of the truth
+        self.publish()
+
+    # clock
+    def now(self):
+        return self.t
+
+    def ha_now(self):
+        return self.epoch + self.t
+
+    async def pause(self, seconds):
+        self.advance(seconds)
+        await asyncio.sleep(0)
+
+    def advance(self, seconds):
+        # Whole quarters, rounded up: exact in floating point, and always
+        # moving, so a sleep's "time left" can't get stuck at 1e-15.
+        for _ in range(max(1, math.ceil(seconds / QUARTER - 1e-9))):
+            self.t += QUARTER
+            self._robot(QUARTER)
+            if self.t == int(self.t):
+                self._fix()
+        self.publish_states()
+
+    def _robot(self, step):
+        if self.target is not None and self.status in ("charging", "going_to_target", "idle",
+                                                        "charger_disconnected"):
+            if self.t - self.sent_at >= self.depart_s:
+                dx, dy = self.target[0] - self.pos[0], self.target[1] - self.pos[1]
+                dist = math.hypot(dx, dy)
+                if dist <= self.speed * step:
+                    self.pos, self.target, self.status = list(self.target), None, "idle"
+                else:
+                    self.pos[0] += dx / dist * self.speed * step
+                    self.pos[1] += dy / dist * self.speed * step
+                    self.status = "going_to_target"
+        if self.status == "returning_home" and self.t - self.sent_at >= 20:
+            self.status, self.pos = "charging", list(self.dock)
+
+    def px(self):
+        return core.apply_registration(REG_TRUE, self.pos)
+
+    def _fix(self):
+        bucket = self.hass.data.setdefault("bps", {})
+        if not self.tag_live:
+            bucket["apitricords"] = []
+            return
+        tx, ty = self.px()
+        cords = [tx + self.noise[0], ty + self.noise[1]]
+        # A new list each time, as BPS swaps them.
+        bucket["apitricords"] = [{
+            "ent": TRACKER, "cords": cords, "raw": [tx + 2 * self.noise[0], ty], "zone": _zone_at(cords),
+            "floor": "F", "radii": [], "floors": {"F": 1.0}, "rms_m": 0.3, "conf": 0.9,
+            "updated": self.ha_now()}]
+
+    def publish(self):
+        self._fix()
+        self.publish_states()
+
+    def publish_states(self):
+        st = self.hass.states
+        st.set(STATUS_EID, self.status)
+        st.set("sensor.robo_battery", str(self.battery))
+        st.set("sensor.robo_vacuum_error", "none")
+        st.set("sensor.robo_dock_dock_error", "ok")
+        st.set("binary_sensor.robo_cleaning", "off")
+        st.set("binary_sensor.robo_dock_mop_drying", "off")
+        vac = self.vacuum_state or ("docked" if self.status == "charging" else "cleaning")
+        st.set(VAC, vac, friendly_name="Robo")
+        tx, ty = self.px()
+        for rx, (x, y) in RECEIVERS_PX.items():
+            horizontal = math.hypot(tx - x, ty - y) / SCALE
+            st.set(f"sensor.{TRACKER}_distance_to_{rx}", f"{math.hypot(horizontal, 1.9):.2f}",
+                   unit_of_measurement="m")
+
+    # robot commands
+    def goto(self, mm):
+        self.commands.append((self.t, "goto", tuple(mm)))
+        self.target, self.sent_at = tuple(float(v) for v in mm), self.t
+
+    def stop(self):
+        self.commands.append((self.t, "stop", None))
+        self.target, self.status = None, "idle"
+
+    def go_home(self):
+        self.commands.append((self.t, "go_home", None))
+        self.target, self.sent_at, self.status = None, self.t, "returning_home"
+
+    def names(self):
+        return [c[1] for c in self.commands]
+
+
+class FakeServices:
+    """HA's service registry, just enough for Roborock and vacuum, with HA's
+    rules: a response-only action needs return_response, the others refuse
+    it, and an unavailable entity is skipped (silently, without a response)."""
+
+    def __init__(self, world):
+        self.world = world
+        self.registered = {("roborock", "set_vacuum_goto_position"),
+                           ("roborock", "get_vacuum_current_position"),
+                           ("vacuum", "stop"), ("vacuum", "return_to_base")}
+        self.calls = []
+        self.hang = False
+
+    def has_service(self, domain, service):
+        return (domain, service) in self.registered
+
+    async def async_call(self, domain, service, service_data=None, blocking=False, context=None,
+                         target=None, return_response=False):
+        data = service_data
+        self.calls.append((domain, service, dict(data), context, return_response, data))
+        # HA merges the target into the dict it is given: a link reusing one
+        # dict would carry this into its next call.
+        data["merged_by_ha"] = True
+        if self.hang:
+            await asyncio.Event().wait()
+        await asyncio.sleep(0)
+        w = self.world
+        if (domain, service) == ("roborock", "get_vacuum_current_position"):
+            assert blocking and return_response, "a response-only action"
+            if w.vacuum_state == "unavailable":
+                raise RuntimeError("Service call requested response data but did not match any entities")
+            w.commands.append((w.t, "position", None))
+            return {data["entity_id"]: {"x": int(round(w.pos[0])), "y": int(round(w.pos[1]))}}
+        assert not return_response, f"{domain}.{service} returns nothing"
+        if w.vacuum_state == "unavailable":
+            return None
+        if (domain, service) == ("roborock", "set_vacuum_goto_position"):
+            w.goto((data["x"], data["y"]))
+        elif (domain, service) == ("vacuum", "stop"):
+            w.stop()
+        elif (domain, service) == ("vacuum", "return_to_base"):
+            w.go_home()
+        w.publish_states()
+        return None
+
+
+ADMIN = types.SimpleNamespace(id="admin-user", is_admin=True)
+USER = types.SimpleNamespace(id="plain-user", is_admin=False)
+_BAD_JSON = object()
+
+
+class Req:
+    """aiohttp request stand-in: app["hass"], json(), query, request["hass_user"]."""
+
+    def __init__(self, hass, body=None, user=ADMIN, query=None):
+        self.app = {"hass": hass}
+        self._body = body
+        self._user = user
+        self.query = query or {}
+
+    async def json(self):
+        if self._body is _BAD_JSON:
+            raise ValueError("bad json")
+        return self._body
+
+    def get(self, key, default=None):
+        return self._user if key == "hass_user" else default
+
+
+async def _yield(_seconds):
+    await asyncio.sleep(0)
+
+
+class Env:
+    def __init__(self, tmp_path, monkeypatch, **world_kw):
+        self.tmp_path = tmp_path
+        hass = self.hass = make_hass(tmp_path)
+        hass.data["bps_initialized"] = True
+        hass.states = FakeStates()
+        self.registry = FakeEntityRegistry(registry_entries())
+        monkeypatch.setattr(er, "async_get", lambda h: self.registry, raising=False)
+        # Daytime, whatever the clock says: the preflight refuses nights.
+        monkeypatch.setattr(survey.dt_util, "now", lambda: NOON)
+        self.world = World(hass, **world_kw)
+        hass.services = FakeServices(self.world)
+        hass.bus = types.SimpleNamespace(async_listen_once=lambda *a, **k: (lambda: None))
+        hass.shutdown_jobs = []
+
+        def add_shutdown_job(job, *args):
+            hass.shutdown_jobs.append(job)
+            return lambda: hass.shutdown_jobs.remove(job)
+        hass.async_add_shutdown_job = add_shutdown_job
+
+        def background(coro, name, eager_start=True):
+            return asyncio.get_running_loop().create_task(coro, name=name)
+        hass.async_create_background_task = background
+        hass.states.set("select.robo_selected_map", "Map 0")
+        hass.states.set(MAP_EID, "2026-12-20T10:00:00", rooms=make_rooms(), friendly_name="Robo map")
+        hass.states.set(UPSTAIRS_EID, "2026-12-20T10:00:00", rooms={}, friendly_name="Upstairs")
+        hass.states.set("sensor.phone_distance_to_probe_a", "3.0", unit_of_measurement="m")
+        hass.states.set("sensor.mmwave_distance_to_detection_object", "1.0")
+        self.mgr = survey.get_survey_manager(hass)
+        self.mgr.link_options = {"clock": self.world.now, "wall": self.world.ha_now,
+                                 "pause": self.world.pause}
+        self.mgr.recorder_options = {"wall": self.world.ha_now, "pause": _yield}
+
+    async def setup(self):
+        await bps.save_bps_data(self.hass, make_layout())
+
+    async def post(self, action, user=ADMIN, **body):
+        res = await survey.BPSSurveyAPI().post(Req(self.hass, {"action": action, **body}, user))
+        return res.status, res.json_body
+
+    async def get(self, user=ADMIN, **query):
+        res = await survey.BPSSurveyAPI().get(Req(self.hass, None, user, query))
+        return res.status, res.json_body
+
+    async def ready(self, **plan):
+        """Robot and tag picked, map lined up, spots planned."""
+        for action, body in (("settings", {"vacuum": VAC, "tracker": TRACKER}), ("register", {}),
+                             ("plan", {"per_room": 1, **plan})):
+            status, res = await self.post(action, **body)
+            assert status == 200, (action, res)
+        return res
+
+    def stored(self):
+        return self.hass._store_backing.get("bps_survey")
+
+
+async def run_until(cond, limit=500000):
+    for _ in range(limit):
+        if cond():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("never happened")
+
+
+# --------------------------------------------------------------------------- #
+# Discovery and rooms
+# --------------------------------------------------------------------------- #
+def test_discovery_goes_through_the_registry_and_falls_back_to_names(tmp_path, monkeypatch):
+    env = Env(tmp_path, monkeypatch)
+    hass = env.hass
+    roles = survey.robot_entities_for(hass, VAC)
+    assert roles["status"] == STATUS_EID                        # renamed, found by unique id
+    assert roles["battery"] == "sensor.robo_battery"
+    assert roles["mop_drying"] == "binary_sensor.robo_dock_mop_drying"   # not registered: name guess
+    # A vacuum the registry doesn't know: every role by name, like the CLI.
+    assert survey.robot_entities_for(hass, "vacuum.ghost") == core.robot_entities("vacuum.ghost")
+
+    vacuums = survey.discover_vacuums(hass)
+    assert [v["entity_id"] for v in vacuums] == [VAC]           # not the ecovacs one
+    vac = vacuums[0]
+    assert vac["name"] == "Robo" and vac["status"] == "charging" and vac["battery"] == 90.0
+    assert vac["entities"] == roles
+    # Its own maps only (not another robot's), the select's current one selected.
+    assert [(m["entity_id"], m["selected"]) for m in vac["maps"]] == [(MAP_EID, True),
+                                                                       (UPSTAIRS_EID, False)]
+    # Bermuda's distance sensors only: the mmWave look-alike is not a tracker.
+    assert sorted({t for t, _rx in survey.bermuda_distance_sensors(hass).values()}) == ["phone", "tag"]
+    assert survey.bermuda_distance_sensors(hass, "tag") == {
+        "sensor.tag_distance_to_probe_a": ("tag", "probe_a"),
+        "sensor.tag_distance_to_probe_b": ("tag", "probe_b")}
+
+    # No go-to/position actions (Roborock not loaded, or too old): no candidates.
+    hass.services.registered.discard(("roborock", "get_vacuum_current_position"))
+    assert survey.discover_vacuums(hass) == []
+
+
+def test_maps_fall_back_to_image_entities_named_after_the_vacuum(tmp_path, monkeypatch):
+    env = Env(tmp_path, monkeypatch)
+    for eid in (MAP_EID, UPSTAIRS_EID):
+        del env.registry.entities[eid]
+    env.hass.states.set("image.robo_kitchen_photo", "x")      # no rooms: not a map
+    maps = survey.vacuum_maps(env.hass, VAC)
+    assert [m["entity_id"] for m in maps] == [MAP_EID, UPSTAIRS_EID]
+
+
+def test_rooms_from_dataclass_objects_become_plain_dicts(tmp_path, monkeypatch):
+    rooms = make_rooms()                                        # {int: Room}, as in-process
+    as_json = {str(k): dataclasses.asdict(v) for k, v in rooms.items()}
+    out = survey.normalize_rooms(rooms)
+    assert set(out) == {"16", "17", "18"}
+    assert out["16"] == {"x0": 12500.0, "y0": 21000.0, "x1": 18500.0, "y1": 25000.0,
+                         "name": "Kitchen", "number": 16}
+    assert core.robot_rooms(out) == core.robot_rooms(as_json)
+    # Copies: the live objects change under us (the entity renames rooms on
+    # every attribute read), the normalised rooms don't.
+    rooms[16].name = "Unknown"
+    rooms[16].x0 = 0.0
+    assert out["16"]["name"] == "Kitchen" and out["16"]["x0"] == 12500.0
+    assert survey.normalize_rooms(list(rooms.values()))["0"]["name"] == "Unknown"
+    assert survey.normalize_rooms(None) == {} and survey.normalize_rooms("rooms") == {}
+    odd = survey.normalize_rooms({1: types.SimpleNamespace(x0=object(), name=5)})
+    assert odd["1"] == {"x0": None, "y0": None, "x1": None, "y1": None, "name": None, "number": None}
+
+    env = Env(tmp_path, monkeypatch)
+    assert survey.map_rooms(env.hass, MAP_EID) == survey.normalize_rooms(make_rooms())
+    assert survey.map_rooms(env.hass, UPSTAIRS_EID) is None    # no rooms
+    assert survey.map_rooms(env.hass, "image.nothing") is None
+
+
+# --------------------------------------------------------------------------- #
+# The endpoint: status shape, admin gating, settings
+# --------------------------------------------------------------------------- #
+STATUS_KEYS = {"state", "is_admin", "settings", "candidates", "registration", "pins", "aliases",
+               "plan", "calibration_hold", "interrupted", "run", "runs"}
+
+
+def test_status_payload_shape(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        status, body = await env.get()
+        assert status == 200 and set(body) == STATUS_KEYS
+        json.dumps(body, allow_nan=False)
+        assert body["state"] == "idle" and body["is_admin"] is True
+        # Defaults: the only vacuum, its selected map, the only floor; no tag.
+        assert body["settings"] == {"vacuum": VAC, "map_entity": MAP_EID, "tracker": None, "floor": "F"}
+        cand = body["candidates"]
+        assert set(cand) == {"vacuums", "trackers", "floors"}
+        assert set(cand["vacuums"][0]) == {"entity_id", "name", "status", "battery", "maps", "entities"}
+        assert set(cand["vacuums"][0]["maps"][0]) == {"entity_id", "name", "selected"}
+        assert cand["trackers"] == [{"ent": "phone", "height": None}, {"ent": "tag", "height": 0.1}]
+        assert cand["floors"] == ["F"]
+        assert body["registration"] is None and body["plan"] is None and body["run"] is None
+        assert body["pins"] == [] and body["aliases"] == {} and body["runs"] == []
+        assert body["calibration_hold"] is False and body["interrupted"] is None
+
+        body = await env.ready()
+        assert set(body) == STATUS_KEYS
+        json.dumps(body, allow_nan=False)
+        reg = body["registration"]
+        assert reg["problems"] == [] and reg["rms_m"] < 0.01
+        assert sorted(r["name"] for r in reg["rooms_px"]) == ["Hall", "Kitchen", "Salon"]
+        kitchen = next(r for r in reg["rooms_px"] if r["name"] == "Kitchen")
+        assert set(kitchen) == {"name", "zone", "poly", "matched"}
+        assert kitchen["matched"] is True and kitchen["zone"] == "Kitchen"
+        corners = [v for xy in kitchen["poly"] for v in xy]
+        # Robot corners in robot order; y flips on the way to the plan.
+        assert corners == pytest.approx([0, 320, 480, 320, 480, 0, 0, 0], abs=0.5)
+        plan = body["plan"]
+        assert plan["disabled"] == [] and len(plan["targets"]) == 3 and plan["tour_m"] > 0
+        assert plan["dock_mm"] == list(DOCK)                    # read: the robot was docked
+        assert plan["dock_px"] == pytest.approx([280, 480], abs=0.5)
+        assert [t["label"] for t in plan["targets"]] == ["hall-1", "kitchen-1", "salon-1"]
+
+        # Switching a spot off and on again.
+        status, body = await env.post("spot", label="kitchen-1", enabled=False)
+        assert status == 200 and body["plan"]["disabled"] == ["kitchen-1"]
+        status, body = await env.post("spot", label="kitchen-1", enabled=True)
+        assert body["plan"]["disabled"] == []
+        assert (await env.post("spot", label="nowhere", enabled=False))[0] == 400
+    asyncio.run(main())
+
+
+def test_admin_gating(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        for action in ("settings", "register", "pin", "unpin", "plan", "spot", "preflight",
+                       "start", "dismiss", "delete_run"):
+            for user in (USER, None):
+                status, body = await env.post(action, user=user)
+                # 400, never 401/403: those make the panel back off every call.
+                assert status == 400, action
+                assert body == {"error": "Only an administrator can drive the robot.",
+                                "code": "admin_required"}
+        # Stop and send-home are for anyone.
+        status, body = await env.post("stop", user=USER)
+        assert status == 200 and body["is_admin"] is False and body["state"] == "idle"
+        status, body = await env.post("home", user=USER)
+        assert status == 200
+        assert env.hass.services.calls[-1][:2] == ("vacuum", "return_to_base")
+        assert env.hass.services.calls[-1][3].user_id == "plain-user"   # their context
+        status, body = await env.get(user=USER)
+        assert status == 200 and body["is_admin"] is False
+
+        # Malformed requests.
+        res = await survey.BPSSurveyAPI().post(Req(env.hass, _BAD_JSON))
+        assert res.status == 400
+        for bad in ([], None, 5, "x"):
+            assert (await survey.BPSSurveyAPI().post(Req(env.hass, bad))).status == 400
+        assert (await env.post("explode"))[0] == 400
+        # Views outlive an unload: then they say BPS isn't running.
+        env.hass.data.pop("bps_initialized")
+        assert (await env.get())[0] == 503
+        assert (await env.post("stop"))[0] == 503
+    asyncio.run(main())
+
+
+def test_settings_are_validated_and_a_new_frame_clears_the_fit(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        for body in ({"vacuum": "vacuum.other_brand"}, {"tracker": "nobody"}, {"floor": "Attic"},
+                     {"map_entity": "image.other_map_0_custom"}, {"vacuum": 5}):
+            status, res = await env.post("settings", **body)
+            assert status == 400, body
+        await env.ready()
+        assert env.mgr.data["registration"] and env.mgr.data["plan"]
+        # Another tag: the fit and the plan still hold.
+        status, body = await env.post("settings", tracker="phone")
+        assert status == 200 and body["registration"] and body["plan"]
+        # Another map: robot mm on that map are not these; it all goes.
+        status, body = await env.post("settings", map_entity=UPSTAIRS_EID)
+        assert status == 200 and body["settings"]["map_entity"] == UPSTAIRS_EID
+        assert body["registration"] is None and body["plan"] is None and body["pins"] == []
+        assert env.stored()["settings"]["tracker"] == "phone"
+    asyncio.run(main())
+
+
+def test_register_reports_unmatched_rooms_and_pins_refit(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.post("settings", vacuum=VAC, tracker=TRACKER)
+        # Only one robot room shares a name with a zone: nothing to fit.
+        env.hass.states.set(MAP_EID, "x", rooms={1: Room(*_box_mm(ZONES_PX["Kitchen"]), 1, "Kitchen"),
+                                                 2: Room(*_box_mm(ZONES_PX["Salon"]), 2, "Lounge")})
+        status, body = await env.post("register")
+        assert status == 400 and body["matched"] == 1 and body["unmatched"] == ["Lounge"]
+        assert body["rooms"] == ["Kitchen", "Lounge"] and "Salon" in body["unmatched_zones"]
+        # An alias fixes it, and is kept.
+        status, body = await env.post("register", aliases={"Lounge": "Salon"})
+        assert status == 200 and body["aliases"] == {"Lounge": "Salon"}
+        assert sorted(p["name"] for p in body["registration"]["pairs"]) == ["Kitchen", "Salon"]
+
+        # A pin: where the (docked, standing) robot is, clicked on the map.
+        status, body = await env.post("pin", px=[280, 480])
+        assert status == 200, body
+        assert body["pins"] == [{"mm": list(DOCK), "px": [280.0, 480.0]}]
+        assert "pin 1" in [p["name"] for p in body["registration"]["pairs"]]
+        assert (await env.post("pin", px=["a", 1]))[0] == 400
+        env.world.status = "going_to_target"
+        env.world.publish_states()
+        status, body = await env.post("pin", px=[100, 100])
+        assert status == 400 and "stand still" in body["error"]
+        env.world.status = "charging"
+        env.world.publish_states()
+        assert (await env.post("unpin", index=3))[0] == 400
+        status, body = await env.post("unpin", index=0)
+        assert status == 200 and body["pins"] == [] and body["registration"]
+    asyncio.run(main())
+
+
+# --------------------------------------------------------------------------- #
+# Start refusals
+# --------------------------------------------------------------------------- #
+def test_start_refusals(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.post("settings", vacuum=VAC, tracker=TRACKER)
+        await env.post("register")
+
+        async def refused(fragment, **body):
+            status, res = await env.post("start", **body)
+            assert status == 400, res
+            assert any(fragment in p for p in res["problems"]), res
+            return res
+
+        await refused("Plan the spots first.")
+        await env.post("plan", per_room=1)
+
+        plan = env.mgr.data["plan"]
+        good = plan["registration"]
+        plan["registration"] = "0" * 12
+        await refused("the plan was made with another registration")
+        plan["registration"] = good
+
+        env.world.tag_live = False
+        env.world.advance(1)
+        await refused("BPS has no position for 'tag'")
+        env.world.tag_live = True
+        env.world.advance(1)
+
+        env.world.status = "idle"
+        env.world.publish_states()
+        await refused("the robot must start on its dock")
+        env.world.status = "charging"
+        env.world.publish_states()
+
+        # Preflight says the same things without starting anything.
+        status, res = await env.post("preflight")
+        assert status == 200 and res["ok"] is True and res["problems"] == []
+        assert any("3 spot(s), about" in n for n in res["notes"])
+
+        # Docked, but a metre from where the plan has the dock.
+        env.world.pos[0] += 1000.0
+        res = await refused("the dock isn't where the plan has it")
+        assert res["error"].startswith("Not starting:")
+        env.world.pos[0] -= 1000.0
+
+        status, res = await env.post("start", dwell=30)
+        assert status == 400 and "dwell" in res["error"]
+        assert (await env.post("start", max_spots=0))[0] == 400
+        assert (await env.post("start", allow_night="yes"))[0] == 400
+
+        # None of it started anything.
+        assert env.mgr.task is None
+        assert cal_mod.calibration_hold(env.hass) is None
+        assert env.stored()["active_run"] is None and env.stored()["runs"] == []
+        assert "goto" not in env.world.names()
+    asyncio.run(main())
+
+
+def test_spot_selection_for_a_run(tmp_path, monkeypatch):
+    env = Env(tmp_path, monkeypatch)
+    plan = {"targets": [{"label": label, "mm": [i, i]} for i, label in enumerate("abcd")]}
+    env.mgr.data["disabled_spots"] = ["b"]
+    assert [t["label"] for t in env.mgr._targets(plan, None, False)] == ["a", "c", "d"]
+    assert [t["label"] for t in env.mgr._targets(plan, 2, False)] == ["a", "c"]
+    revisit = env.mgr._targets(plan, 2, True)
+    assert [t["label"] for t in revisit] == ["a", "c", "a-again"] and revisit[2]["mm"] == [0, 0]
+
+
+# --------------------------------------------------------------------------- #
+# Runs
+# --------------------------------------------------------------------------- #
+def test_two_spot_run_end_to_end(tmp_path, monkeypatch):
+    saves = []
+    real_save = survey.save_survey
+
+    async def spy_save(hass, payload):
+        saves.append(copy.deepcopy(payload))
+        await real_save(hass, payload)
+    monkeypatch.setattr(survey, "save_survey", spy_save)
+
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)       # the plan's dock read was another link's
+        t_start = env.world.t
+        status, body = await env.post("start", max_spots=2, dwell=60)
+        assert status == 200, body
+        assert body["state"] == "running"
+        run_id = body["run"]["id"]
+        assert run_id == "20261220-120000" and body["run"]["total"] == 2
+        # Calibration is held, the marker is down, the shutdown job is in.
+        assert cal_mod.calibration_hold(env.hass)["by"] == "robot survey"
+        assert env.stored()["active_run"] == run_id
+        assert len(env.hass.shutdown_jobs) == 1
+        status, mid = await env.get()
+        assert mid["calibration_hold"] is True and mid["runs"] == []   # the live run isn't a result yet
+        json.dumps(mid, allow_nan=False)
+
+        await env.mgr.task
+
+        # Driven: two go-tos, then home, seen docked.
+        names = env.world.names()
+        assert names.count("goto") == 2 and names.count("go_home") == 1 and "stop" not in names
+        assert env.world.status == "charging"
+        # The run's reads (its dock read included) kept apart, as each is a cloud map fetch.
+        reads = [t for t, name, _a in env.world.commands if name == "position" and t >= t_start]
+        assert len(reads) >= 3, env.world.commands
+        assert all(b - a >= core.SURVEY_READ_GAP_S for a, b in zip(reads, reads[1:]))
+        assert all(c[3].user_id == "admin-user" for c in env.hass.services.calls)
+
+        # Released and cleared.
+        assert cal_mod.calibration_hold(env.hass) is None
+        assert env.hass.shutdown_jobs == []
+        stored = env.stored()
+        assert stored["active_run"] is None and stored["interrupted"] is None
+
+        # The summary: both stops kept and scored, 0.1 m off (the fixed offset).
+        summary = stored["runs"][0]
+        assert summary["id"] == run_id and summary["ended"] == "all spots done"
+        assert summary["counts"] == {"kept": 2, "invalid": 0, "rejected": 0}
+        assert [s["label"] for s in summary["stops"]] == ["hall-1", "kitchen-1"]
+        for stop in summary["stops"]:
+            assert stop["valid"] is True and stop["outcome"] == "kept"
+            assert stop["error_m"] == pytest.approx(0.1, abs=0.02)
+            assert stop["fix_px"] == pytest.approx([stop["truth_px"][0] + 8, stop["truth_px"][1]], abs=1)
+            assert stop["floor_ok"] is True and stop["zone_ok"] is True
+            assert stop["score"]["n"] >= core.SURVEY_MIN_FIXES and "receivers" not in stop["score"]
+        assert summary["summary"]["error_median"] == pytest.approx(0.1, abs=0.02)
+        assert summary["summary"]["ratios"]["probe_a"]["ratio"] == pytest.approx(1.0, abs=0.02)
+        assert summary["changed_mid_run"] is False
+
+        # Each stop was scored (and saved) while the robot drove on.
+        live = [s for s in saves if s["active_run"] == run_id and s["runs"][0]["stops"]
+                and s["runs"][0]["stops"][0]["error_m"] is not None]
+        assert live and live[0]["runs"][0]["ended"] is None
+
+        # The raw windows went to the run's own file.
+        raw_path = tmp_path / ".storage" / "bps_survey_runs" / f"{run_id}.json"
+        raw = json.loads(raw_path.read_text(encoding="utf-8"))
+        assert raw["header"]["registration"]["floor"] == "F" and len(raw["stops"]) == 2
+        assert raw["fixes"] and raw["sensors"] and raw["end"]["ended"] == "all spots done"
+        windows = [(s["t0"] - 30, s["t1"] + 5) for s in raw["stops"]]
+        assert all(any(lo <= f["updated"] <= hi for lo, hi in windows) for f in raw["fixes"])
+
+        # The panel's view of it all.
+        status, body = await env.get()
+        assert body["state"] == "idle" and body["run"]["ended"] == "all spots done"
+        assert body["run"]["counts"]["kept"] == 2 and body["run"]["stops"][0]["error_m"] is not None
+        assert body["run"]["robot"]["mm"] is not None and body["run"]["tag"]["floor"] == "F"
+        item = body["runs"][0]
+        assert set(item) == {"id", "started", "ended_at", "ended", "tracker", "stops", "kept",
+                             "error_median", "error_p90", "zone_accuracy"}
+        assert item["id"] == run_id and item["stops"] == 2 and item["kept"] == 2
+        status, one = await env.get(run=run_id)
+        assert status == 200 and one["id"] == run_id and one["summary"]["ratios"]
+        status, raw_body = await env.get(run=run_id, raw="1")
+        assert status == 200 and raw_body["header"]["run_id"] == run_id
+        for bad in ("../../.storage/auth", "nope", "20261220-120001"):
+            assert (await env.get(run=bad))[0] == 404
+
+        # A second run the same second gets its own id; deleting removes the file.
+        status, res = await env.post("delete_run", id=run_id)
+        assert status == 200 and res["runs"] == [] and not raw_path.exists()
+        assert (await env.post("delete_run", id=run_id))[0] == 400
+    asyncio.run(main())
+
+
+def test_stop_from_the_panel_sends_the_robot_home_patiently(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        await env.post("start", max_spots=2, dwell=60)
+        await run_until(lambda: env.world.status == "going_to_target")
+        status, body = await env.post("stop", user=USER)        # anyone may stop
+        assert status == 200 and body["state"] == "stopping"
+        await env.mgr.task
+        run = env.mgr.run
+        assert run["ended"] == "stopped from the panel"
+        # The normal ending: sent home, and seen on the dock.
+        assert env.world.names().count("go_home") == 1 and env.world.status == "charging"
+        assert any(line["msg"] == "docked." for line in run["log"])
+        assert env.mgr.link._stop_requested is False             # raised once, then cleared
+        assert cal_mod.calibration_hold(env.hass) is None
+        stored = env.stored()
+        assert stored["active_run"] is None and stored["interrupted"] is None
+        assert stored["runs"][0]["ended"] == "stopped from the panel"
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("how", ["unload", "shutdown job"])
+def test_cancel_sends_the_robot_home_once_quickly_and_releases_the_hold(tmp_path, monkeypatch, how):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        await env.post("start", max_spots=2, dwell=60)
+        run_id = env.mgr.run["id"]
+        await run_until(lambda: env.world.status == "going_to_target")
+        t_cancel = env.world.t
+        if how == "unload":
+            await survey.async_shutdown_survey(env.hass, "BPS was unloaded or reloaded")
+            reason = "BPS was unloaded or reloaded"
+        else:
+            job = env.hass.shutdown_jobs[0]
+            await job.target()
+            reason = "Home Assistant is stopping"
+        assert env.mgr.task.done() and env.mgr.task.cancelled()
+        # One return_to_base, and nothing waited for.
+        assert env.world.names().count("go_home") == 1
+        assert env.world.t - t_cancel < 1.0
+        assert env.mgr.run["ended"] == f"interrupted: {reason}"
+        assert cal_mod.calibration_hold(env.hass) is None
+        stored = env.stored()
+        assert stored["active_run"] is None
+        assert stored["runs"][0]["id"] == run_id and stored["runs"][0]["ended"].startswith("interrupted")
+        # Sent home without seeing it dock: the panel offers to send it again.
+        assert stored["interrupted"]["run_id"] == run_id and stored["interrupted"]["vacuum"] == VAC
+        status, body = await env.get()
+        assert body["state"] == "idle" and body["interrupted"]["run_id"] == run_id
+    asyncio.run(main())
+
+
+def test_unload_stops_the_survey_before_anything_else(monkeypatch):
+    calls = []
+
+    async def shutdown(hass, reason="x"):
+        calls.append("survey")
+
+    class Done(Exception):
+        pass
+
+    def cleanup(hass):
+        calls.append("cleanup")
+        raise Done()
+
+    monkeypatch.setattr(bps, "async_shutdown_survey", shutdown)
+    monkeypatch.setattr(bps, "cleanup_legacy_bps_registry_and_states", cleanup)
+
+    async def flush(hass):
+        calls.append("history")
+    monkeypatch.setattr(bps, "flush_position_history", flush)
+    hass = make_hass()
+    hass.data["bps_state_listener_unsub"] = lambda: calls.append("listener")
+    with pytest.raises(Done):
+        asyncio.run(bps.async_unload_entry(hass, types.SimpleNamespace(entry_id="e1")))
+    assert calls == ["survey", "listener", "history", "cleanup"]
+
+
+def test_restart_recovery_marks_the_run_interrupted_and_offers_home(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        run_id = "20261220-101500"
+        env.hass._store_backing["bps_survey"] = {
+            "settings": {"vacuum": VAC, "map_entity": MAP_EID, "tracker": TRACKER, "floor": "F"},
+            "runs": [{"id": run_id, "started": 1.7e9, "vacuum": VAC, "tracker": TRACKER, "floor": "F",
+                      "ended": None, "counts": {"kept": 1, "invalid": 0, "rejected": 0},
+                      "stops": [{"label": "hall-1", "error_m": 0.4}]}],
+            "active_run": run_id}
+        env.world.status = "idle"                       # left somewhere in the house
+        env.world.publish_states()
+        await survey.async_setup_survey(env.hass)
+        stored = env.stored()
+        assert stored["active_run"] is None
+        assert stored["runs"][0]["ended"] == "interrupted: Home Assistant restarted"
+        assert stored["runs"][0]["stops"] == [{"label": "hall-1", "error_m": 0.4}]   # kept
+        assert stored["interrupted"]["run_id"] == run_id and stored["interrupted"]["vacuum"] == VAC
+        assert env.hass.services.calls == []            # nothing sent at startup
+        await survey.async_setup_survey(env.hass)       # loads once per process
+        assert len([s for s in env.hass._store_saves if s[0] == "bps_survey"]) == 1
+
+        status, body = await env.get(user=USER)
+        assert body["interrupted"]["run_id"] == run_id
+        assert body["runs"][0]["ended"] == "interrupted: Home Assistant restarted"
+        status, body = await env.post("home", user=USER)
+        assert status == 200 and body["interrupted"] is None
+        assert env.hass.services.calls[-1][:2] == ("vacuum", "return_to_base")
+        assert env.stored()["interrupted"] is None
+
+        env.mgr.data["interrupted"] = {"run_id": run_id, "started": 1.0, "vacuum": VAC}
+        status, body = await env.post("dismiss")
+        assert status == 200 and body["interrupted"] is None
+    asyncio.run(main())
+
+
+def test_home_refused_while_a_run_is_going(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        await env.post("start", max_spots=1, dwell=60)
+        status, body = await env.post("home", user=USER)
+        assert status == 400 and "Stop" in body["error"]
+        assert (await env.post("start", max_spots=1, dwell=60))[0] == 400   # one at a time
+        assert (await env.post("register"))[0] == 400
+        await survey.async_shutdown_survey(env.hass)
+    asyncio.run(main())
+
+
+def test_a_start_that_fails_after_the_hold_leaves_nothing_behind(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+
+        def broken():
+            raise RuntimeError("no shutdown jobs today")
+        monkeypatch.setattr(env.mgr, "_register_shutdown", broken)
+        with pytest.raises(RuntimeError):
+            await env.mgr.async_action("start", {"max_spots": 1, "dwell": 60}, None)
+        assert cal_mod.calibration_hold(env.hass) is None
+        assert env.mgr.task is None and env.mgr.run is None
+        assert env.stored()["active_run"] is None and env.stored()["runs"] == []
+        assert "goto" not in env.world.names()
+    asyncio.run(main())
+
+
+def test_json_safe_output():
+    out = survey._json_safe({"a": (1, float("nan")), 2: [float("inf"), True, None], "s": {"x"}})
+    assert out == {"a": [1, None], "2": [None, True, None], "s": ["x"]}
+    json.dumps(out, allow_nan=False)
+
+
+# --------------------------------------------------------------------------- #
+# The link and the recorder
+# --------------------------------------------------------------------------- #
+def _link(env, context=None):
+    hass = env.hass
+    return survey.HassRobotLink(hass, VAC, survey.robot_entities_for(hass, VAC), context,
+                                **env.mgr.link_options)
+
+
+def test_link_service_calls_fresh_data_context_read_gap_and_stop_latch(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        ctx = survey.Context(user_id="admin-user")
+        link = _link(env, ctx)
+        assert await link.state("status") == "charging" and await link.battery() == 90.0
+        await link.goto((15500.7, 19500.2))
+        await link.goto((15500, 19500))
+        first, second = env.hass.services.calls[-2], env.hass.services.calls[-1]
+        assert first[:3] == ("roborock", "set_vacuum_goto_position",
+                             {"entity_id": VAC, "x": 15500, "y": 19500})
+        assert first[3] is ctx and first[4] is False
+        assert first[5] is not second[5] and "merged_by_ha" not in second[2]   # a fresh dict per call
+        assert await link.position() == pytest.approx(DOCK, abs=1)
+        assert env.hass.services.calls[-1][4] is True                          # return_response
+        t = env.world.t
+        await link.position()
+        assert env.world.t - t >= core.SURVEY_READ_GAP_S                       # reads kept apart
+
+        # The stop latch: raised once, by the next sleep, then cleared.
+        link.request_stop()
+        with pytest.raises(core.SurveyAbort) as err:
+            await link.sleep(5)
+        assert err.value.kind == "stopped" and str(err.value) == "stopped from the panel"
+        await link.sleep(1)
+
+        # HA gives a service call no timeout; the link does.
+        monkeypatch.setattr(survey, "COMMAND_TIMEOUT_S", 0.01)
+        env.hass.services.hang = True
+        with pytest.raises(survey.RobotCommandError, match="no answer"):
+            await link.stop()
+    asyncio.run(main())
+
+
+def test_unavailable_vacuum_means_the_command_failed(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        env.world.vacuum_state = "unavailable"
+        env.world.publish_states()
+        link = _link(env)
+        for call in (link.goto((1, 2)), link.stop(), link.go_home()):
+            with pytest.raises(survey.RobotCommandError, match="unavailable"):
+                await call
+        with pytest.raises(survey.RobotCommandError):
+            await link.position()
+        assert env.hass.services.calls == []            # HA would have dropped them silently
+
+        # The driver: a go-to that went nowhere ends the survey as refused.
+        said = []
+        opts = types.SimpleNamespace(dwell=60.0, settle=30.0, tracker=TRACKER, height=0.1,
+                                     reg={**REG_TRUE, "floor": "F"}, max_minutes=90.0,
+                                     home_battery=35.0)
+        ended, counts = await core.drive_survey(link, [{"label": "hall-1", "zone": "Hall",
+                                                        "mm": [15500, 19500]}],
+                                                DOCK, opts, lambda row: None, said.append,
+                                                heard=lambda t0, t1: 50)
+        assert ended.startswith("the go-to was refused") and "unavailable" in ended
+        # The quick send-home of a cancel says it couldn't, instead of believing it did.
+        env.world.status = "going_to_target"
+        env.world.publish_states()
+        assert await core._send_home(link, said.append, attempts=1, wait_s=0) is False
+        assert any("COULD NOT SEND IT HOME" in s for s in said)
+    asyncio.run(main())
+
+
+def test_recorder_dedupes_on_updated_and_counts_fixes(tmp_path, monkeypatch):
+    hass = make_hass(tmp_path)
+    hass.states = FakeStates()
+    clock = [1000.0]
+    rows = hass.data.setdefault("bps", {})
+    row = {"ent": TRACKER, "updated": 1000.0, "cords": [10.0, 20.0], "raw": [11.0, 21.0],
+           "floor": "F", "zone": "Hall", "rms_m": 0.2, "conf": 0.9}
+    rows["apitricords"] = [{"ent": "phone", "updated": 999.0, "cords": [0, 0]}, row]
+    hass.states.set("sensor.tag_distance_to_probe_a", "2.50", unit_of_measurement="m")
+    hass.states.set("sensor.tag_distance_to_probe_b", "10", unit_of_measurement="ft")
+    hass.states.set("sensor.tag_distance_to_probe_c", "unavailable")
+    rec = survey.SurveyRecorder(hass, TRACKER, {"sensor.tag_distance_to_probe_a": "probe_a",
+                                                "sensor.tag_distance_to_probe_b": "probe_b",
+                                                "sensor.tag_distance_to_probe_c": "probe_c"},
+                                wall=lambda: clock[0])
+    rec.poll_once()
+    rec.poll_once()                                     # same `updated`: not a new fix
+    assert len(rec.fixes) == 1 and rec.fixes[0]["cords"] == [10.0, 20.0]
+    row["cords"].append(99.0)                           # the recorded copy is its own
+    row["cords"][0] = -1.0
+    assert rec.fixes[0]["cords"] == [10.0, 20.0]
+    # BPS swaps the list: the recorder reads it fresh every time.
+    rows["apitricords"] = [dict(row, updated=1001.0, cords=[12.0, 20.0])]
+    clock[0] = 1003.0
+    rec.poll_once()
+    assert [f["updated"] for f in rec.fixes] == [1000.0, 1001.0]
+    assert rec.fixes_between(1000.5, 1001.0) == 1 and rec.fixes_between(990, 1010) == 2
+    # Distances every 5 s, in metres; a sensor with no value adds nothing.
+    assert [(s["receiver"], round(s["value"], 3)) for s in rec.sensors] == [("probe_a", 2.5),
+                                                                            ("probe_b", 3.048)]
+    clock[0] = 1006.0
+    rec.poll_once()
+    # 1003 was too soon after 1000; 1006 is not.
+    assert [s["t"] for s in rec.sensors] == [1000.0, 1000.0, 1006.0, 1006.0]
+    assert rec.window(1000.5, 1006.0) == ([rec.fixes[1]], rec.sensors[2:])
+
+    # heard(): counts while the recording runs, ends the survey if it died.
+    assert rec.alive is False
+    with pytest.raises(core.SurveyAbort) as err:
+        survey.SurveyManager._heard(rec, 990, 1010)
+    assert err.value.kind == "stopped"
+
+    async def main():
+        hass.async_create_background_task = (
+            lambda coro, name, eager_start=True: asyncio.get_running_loop().create_task(coro))
+        rec.start()
+        await asyncio.sleep(0)
+        assert rec.alive and survey.SurveyManager._heard(rec, 990, 1010) == 2
+        rec.stop()
+        await asyncio.sleep(0)
+        assert not rec.alive
+    asyncio.run(main())
+
+
+# --------------------------------------------------------------------------- #
+# The calibration hold
+# --------------------------------------------------------------------------- #
+class _CalReq:
+    def __init__(self, hass, body):
+        self.app = {"hass": hass}
+        self._body = body
+
+    async def json(self):
+        return self._body
+
+
+def test_calibration_hold_blocks_solve_apply_reset_auto_and_releases(tmp_path, monkeypatch):
+    hass = make_hass(tmp_path)
+    api = cal_mod.BPSCalibrationAPI()
+
+    async def post(body):
+        res = await api.post(_CalReq(hass, body))
+        return res.status, res.json_body
+
+    async def main():
+        await cal_mod.async_hold_auto_calibration(hass, "robot survey")
+        cal = cal_mod.get_calibration_state(hass)
+        assert cal_mod._status_payload(cal)["hold"]["by"] == "robot survey"
+        for body in ({"action": "start", "floor": "F"}, {"action": "apply"}, {"action": "reset"},
+                     {"action": "auto", "enabled": True}, {"action": "auto", "enabled": False}):
+            status, res = await post(body)
+            assert status == 400 and res["error"] == "Calibration is paused while the robot survey runs."
+        cal["mode"] = "auto"                            # cancel in auto mode = turning auto off
+        assert (await post({"action": "cancel"}))[0] == 400
+        cal["mode"] = "off"
+
+        # An auto apply that reaches the lock after the hold: skipped, layout untouched.
+        async def must_not_read(_hass):
+            raise AssertionError("read the layout while held")
+        monkeypatch.setattr(cal_mod, "_read_coords", must_not_read)
+        await cal_mod._auto_solve_and_apply_locked(hass, cal)
+
+        # The auto loop keeps sampling but doesn't solve while held; the solve
+        # that was due runs once the hold is gone.
+        clock = [0.0]
+        monkeypatch.setattr(cal_mod, "time", types.SimpleNamespace(time=lambda: clock[0]))
+        dumps, solves = [], []
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(_s):
+            await real_sleep(0)
+        monkeypatch.setattr(cal_mod.asyncio, "sleep", fast_sleep)
+
+        async def dump(_hass):
+            dumps.append(clock[0])
+            clock[0] += 1000.0
+            if len(dumps) == 3:
+                cal_mod.release_auto_calibration_hold(hass, "someone else")   # not theirs to lift
+            if len(dumps) == 4:
+                cal_mod.release_auto_calibration_hold(hass, "robot survey")
+            if len(dumps) == 6:
+                raise asyncio.CancelledError()
+            return {}
+
+        async def solve(_hass, _cal):
+            solves.append(clock[0])
+
+        async def nothing(*a):
+            return None
+        monkeypatch.setattr(cal_mod, "_dump_devices", dump)
+        monkeypatch.setattr(cal_mod, "_ingest_dump", lambda cal, dump: None)
+        monkeypatch.setattr(cal_mod, "_auto_solve_and_apply", solve)
+        monkeypatch.setattr(cal_mod, "save_calibration_state", nothing)
+        with pytest.raises(asyncio.CancelledError):
+            await cal_mod._auto_loop(hass, cal)
+        assert len(dumps) == 6                          # sampling went on
+        # Every pass was due (1000 s apart); none solved until the release
+        # during the 4th, then each did.
+        assert solves == [4000.0, 5000.0]
+        assert cal_mod.calibration_hold(hass) is None
+        assert cal_mod._status_payload(cal)["hold"] is None
+        cal_mod.release_auto_calibration_hold(hass, "robot survey")   # twice is fine
+    asyncio.run(main())
+
+
+# --------------------------------------------------------------------------- #
+# The panel's contract: every field frontend/script.js reads, with the type it
+# reads it as, in every state the panel can find the survey in
+# --------------------------------------------------------------------------- #
+class Maybe:
+    """null, or the spec."""
+
+    def __init__(self, spec):
+        self.spec = spec
+
+
+class Each:
+    """An object of any keys, every value the spec (aliases, ratios)."""
+
+    def __init__(self, spec):
+        self.spec = spec
+
+
+def conforms(value, spec, path="$"):
+    """Assert value carries every key of spec, with its type. Leaf specs:
+    "num", "int", "str", "bool", "pt" ([x, y] of numbers); a trailing "?"
+    allows null. Keys spec doesn't name are not checked (extras are fine)."""
+    if isinstance(spec, Maybe):
+        if value is not None:
+            conforms(value, spec.spec, path)
+    elif isinstance(spec, Each):
+        assert isinstance(value, dict), f"{path} is {value!r}"
+        for key, item in value.items():
+            assert isinstance(key, str)
+            conforms(item, spec.spec, f"{path}.{key}")
+    elif isinstance(spec, dict):
+        assert isinstance(value, dict), f"{path} is {value!r}"
+        for key, sub in spec.items():
+            assert key in value, f"{path} has no {key!r}: {sorted(value)}"
+            conforms(value[key], sub, f"{path}.{key}")
+    elif isinstance(spec, list):
+        assert isinstance(value, list), f"{path} is {value!r}"
+        for i, item in enumerate(value):
+            conforms(item, spec[0], f"{path}[{i}]")
+    else:
+        kind = spec.rstrip("?")
+        if value is None:
+            assert spec.endswith("?"), f"{path} is null"
+            return
+        if kind == "num":
+            assert isinstance(value, (int, float)) and not isinstance(value, bool) \
+                and math.isfinite(value), f"{path} = {value!r}"
+        elif kind == "int":
+            assert isinstance(value, int) and not isinstance(value, bool), f"{path} = {value!r}"
+        elif kind == "pt":
+            assert isinstance(value, list) and len(value) == 2, f"{path} = {value!r}"
+            for i, c in enumerate(value):
+                conforms(c, "num", f"{path}[{i}]")
+        else:
+            assert isinstance(value, {"str": str, "bool": bool}[kind]), f"{path} = {value!r}"
+
+
+COUNTS = {"kept": "int", "invalid": "int", "rejected": "int"}
+PANEL_STOP = {"label": "str", "truth_px": "pt", "fix_px": "pt?", "error_m": "num?",
+              "floor_ok": "bool?", "zone_ok": "bool?", "zone_truth": "str?",
+              "zone_reported": "str?", "valid": "bool", "reason": "str?", "outcome": "str"}
+PANEL_STATUS = {
+    "state": "str", "is_admin": "bool",
+    "settings": {"vacuum": "str?", "map_entity": "str?", "tracker": "str?", "floor": "str?"},
+    "candidates": {
+        "vacuums": [{"entity_id": "str", "name": "str", "status": "str?", "battery": "num?",
+                     "maps": [{"entity_id": "str", "name": "str", "selected": "bool"}]}],
+        "trackers": [{"ent": "str", "height": "num?"}],
+        "floors": ["str"],
+    },
+    "registration": Maybe({
+        "floor": "str", "created": "num", "a": "pt", "b": "pt", "flip": "bool", "rms_m": "num",
+        "rotation_deg": "num", "scale_ratio": "num?", "px_per_m": "num", "floor_scale": "num",
+        "fixed_scale": "bool", "problems": ["str"],
+        "pairs": [{"name": "str", "residual_m": "num", "loo_m": "num?"}],
+        "rooms_px": [{"name": "str", "zone": "str?", "poly": ["pt"], "matched": "bool"}],
+    }),
+    "pins": [{"mm": "pt", "px": "pt"}],
+    "aliases": Each("str"),
+    "plan": Maybe({"targets": [{"label": "str", "px": "pt"}], "disabled": ["str"],
+                   "dock_px": "pt?", "dock_mm": "pt?", "tour_m": "num",
+                   "skipped": [{"zone": "str", "why": "str"}]}),
+    "calibration_hold": "bool",
+    "interrupted": Maybe({"started": "num?", "vacuum": "str?", "reason": "str?"}),
+    "run": Maybe({
+        "label": "str?", "index": "int", "total": "int", "phase": "str", "tracker": "str",
+        "floor": "str", "started": "num", "ended": "str?", "changed_mid_run": "bool",
+        "counts": COUNTS, "log": [{"t": "num", "msg": "str"}],
+        "robot": {"status": "str?", "battery": "num?", "px": "pt?", "read_at": "num?"},
+        "tag": {"px": "pt?", "floor": "str?", "zone": "str?", "updated": "num?"},
+        "stops": [PANEL_STOP],
+    }),
+    "runs": [{"id": "str", "started": "num", "ended": "str?", "kept": "int", "stops": "int",
+              "error_median": "num?", "error_p90": "num?", "zone_accuracy": "num?"}],
+}
+# GET ?run=<id>: the Results card's tables. The summary is the run tracker's
+# own (score_stops' per-tracker summary), not keyed by tracker.
+PANEL_RUN_DETAIL = {
+    "id": "str", "tracker": "str", "ended": "str", "changed_mid_run": "bool", "counts": COUNTS,
+    "stops": [PANEL_STOP],
+    "summary": {"error_median": "num?", "error_p90": "num?", "zone_accuracy": "num?",
+                "wrong_floor_stops": "int",
+                "ratios": Each({"ratio": "num", "db": "num", "applied_db": "num", "stops": "int",
+                                "height_known": "bool"})},
+}
+
+
+def wire(body):
+    """What the browser's JSON.parse gets: no NaN, tuples as arrays."""
+    return json.loads(json.dumps(body, allow_nan=False))
+
+
+def panel_status(body, state):
+    body = wire(body)
+    conforms(body, PANEL_STATUS)
+    assert body["state"] == state
+    for pair in (body["registration"] or {}).get("pairs") or []:
+        # The panel tells room pairs (a robot room's name) from pins (none).
+        assert "room" not in pair or isinstance(pair["room"], str)
+    for room in (body["registration"] or {}).get("rooms_px") or []:
+        assert len(room["poly"]) == 4
+    return body
+
+
+def test_every_field_the_panel_reads_through_a_whole_survey(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        cal_api = cal_mod.BPSCalibrationAPI()
+
+        async def cal_status():
+            return wire((await cal_api.get(_CalReq(env.hass, None))).json_body)
+
+        # Nothing set up yet, as an administrator and as anyone else.
+        panel_status((await env.get())[1], "idle")
+        assert panel_status((await env.get(user=USER))[1], "idle")["is_admin"] is False
+        assert (await cal_status())["hold"] is None
+
+        # Set up: settings, line-up, plan; a pin; a spot left out and back.
+        body = panel_status(await env.ready(), "idle")
+        assert body["registration"]["rooms_px"] and body["plan"]["targets"]
+        assert body["plan"]["dock_px"] is not None
+        status, body = await env.post("pin", px=[280, 480])
+        assert status == 200
+        body = panel_status(body, "idle")
+        # A pin refits, and spots picked through the old fit go with it.
+        assert body["pins"] and body["plan"] is None
+        status, body = await env.post("plan", per_room=1)
+        assert status == 200 and panel_status(body, "idle")["plan"]["targets"]
+        status, body = await env.post("spot", label="kitchen-1", enabled=False)
+        assert panel_status(body, "idle")["plan"]["disabled"] == ["kitchen-1"]
+        await env.post("spot", label="kitchen-1", enabled=True)
+
+        # The settings card sends only what changed: a tag alone keeps the fit.
+        status, body = await env.post("settings", tracker=TRACKER)
+        assert status == 200 and panel_status(body, "idle")["registration"] is not None
+
+        # Check: {ok, problems, notes}, with the same body start takes.
+        drive = {"max_spots": 2, "dwell": 60, "revisit": False, "ignore_dock_error": False,
+                 "allow_night": False}
+        status, res = await env.post("preflight", tracker=TRACKER, **drive)
+        assert status == 200
+        conforms(wire(res), {"ok": "bool", "problems": ["str"], "notes": ["str"]})
+        assert res["ok"] is True and "state" not in res     # the panel tells it from a status
+        assert any("2 spot(s), about 5 minutes" in n for n in res["notes"])
+        # A refused start: the panel lists the problems and notes.
+        env.world.status = "idle"
+        env.world.publish_states()
+        status, res = await env.post("start", **drive)
+        assert status == 400
+        conforms(wire(res), {"error": "str", "problems": ["str"], "notes": ["str"]})
+        env.world.status = "charging"
+        env.world.publish_states()
+        # A non-admin's refusal is a 400 with the code (never 401/403).
+        status, res = await env.post("start", user=USER, **drive)
+        assert status == 400 and res["code"] == "admin_required" and isinstance(res["error"], str)
+
+        # Running: live stops scored as they come; the calibration tab sees the hold.
+        status, body = await env.post("start", **drive)
+        assert status == 200
+        panel_status(body, "running")
+        assert (await cal_status())["hold"]["since"] > 1e9    # epoch seconds: the panel shows a time
+        await run_until(lambda: env.mgr.run["stops"]
+                        and env.mgr.run["stops"][0]["error_m"] is not None)
+        body = panel_status((await env.get())[1], "running")
+        run = body["run"]
+        assert body["calibration_hold"] is True and run["total"] == 2 and run["log"]
+        assert run["robot"]["px"] is not None and run["tag"]["px"] is not None
+        assert run["stops"][0]["fix_px"] is not None and run["stops"][0]["floor_ok"] is True
+        assert body["runs"] == []
+        await env.mgr.task
+
+        # Done: the run stays on show, and is the first of the results.
+        body = panel_status((await env.get())[1], "idle")
+        assert body["run"]["ended"] == "all spots done" and body["calibration_hold"] is False
+        assert (await cal_status())["hold"] is None
+        run_id = body["runs"][0]["id"]
+        status, detail = await env.get(run=run_id)
+        assert status == 200
+        detail = wire(detail)
+        conforms(detail, PANEL_RUN_DETAIL)
+        assert detail["summary"]["ratios"] and len(detail["stops"]) == 2
+        status, raw = await env.get(run=run_id, raw="1")
+        assert status == 200 and {"header", "stops", "fixes", "sensors"} <= set(wire(raw))
+
+        # Stopping: Stop from the panel, by anyone.
+        status, body = await env.post("start", **drive)
+        assert status == 200
+        await run_until(lambda: env.world.status == "going_to_target")
+        status, body = await env.post("stop", user=USER)
+        assert status == 200 and panel_status(body, "stopping")["is_admin"] is False
+        await env.mgr.task
+        body = panel_status((await env.get())[1], "idle")
+        assert body["run"]["ended"] == "stopped from the panel" and len(body["runs"]) == 2
+
+        # Cut off (an unload): the Drive card's "cut off" box, with why.
+        status, body = await env.post("start", **drive)
+        assert status == 200
+        await run_until(lambda: env.world.status == "going_to_target")
+        await survey.async_shutdown_survey(env.hass, "BPS was unloaded or reloaded")
+        body = panel_status((await env.get())[1], "idle")
+        assert body["interrupted"]["reason"] == "BPS was unloaded or reloaded"
+        assert body["interrupted"]["started"] == body["run"]["started"]
+        status, body = await env.post("dismiss")
+        assert panel_status(body, "idle")["interrupted"] is None
+
+        # Deleting a run answers with the status too.
+        status, body = await env.post("delete_run", id=run_id)
+        assert status == 200 and run_id not in [r["id"] for r in panel_status(body, "idle")["runs"]]
+    asyncio.run(main())
+
+
+def test_the_panels_settings_bodies_carry_only_what_changed(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        # A floor renamed in Map & Setup since: the saved name stays (the
+        # panel then shows its floor picker, even for one floor), and a
+        # change of anything else is not refused because of it.
+        env.mgr.data["settings"]["floor"] = "Old name"
+        status, body = await env.get()
+        assert body["settings"]["floor"] == "Old name" and body["candidates"]["floors"] == ["F"]
+        status, body = await env.post("settings", tracker="phone")
+        assert status == 200 and body["settings"]["tracker"] == "phone"
+        status, body = await env.post("settings", floor="F")
+        assert status == 200 and body["settings"]["floor"] == "F"
+        # Another robot alone: its map follows the robot's current one.
+        status, body = await env.post("settings", vacuum="")
+        assert status == 200 and body["settings"]["vacuum"] == VAC   # the only one, by default
+        assert body["settings"]["map_entity"] == MAP_EID and env.stored()["settings"]["map_entity"] is None
+        # A map picked by hand comes with its robot, and is checked against its maps.
+        status, body = await env.post("settings", vacuum=VAC, map_entity=UPSTAIRS_EID)
+        assert status == 200 and body["settings"]["map_entity"] == UPSTAIRS_EID
+    asyncio.run(main())
+
+
+def test_the_panel_speaks_the_backends_actions_and_limits():
+    """The panel's side of the contract, read from its source: the actions it
+    POSTs, and the numbers it mirrors from the backend for its own checks."""
+    frontend = Path(bps.__file__).parent / "frontend"
+    js = (frontend / "script.js").read_text(encoding="utf-8")
+    block = js[js.index("var surveyReady = false;"):js.index("surveyReady = true;")]
+    assert set(re.findall(r'action:\s*"(\w+)"', block)) == set(survey.ACTIONS)
+    assert f"'{survey.BPSSurveyAPI.url}'" in block
+    mirrored = dict(re.findall(r"const (SURVEY_\w+_S) = (\d+);", block))
+    assert float(mirrored["SURVEY_MIN_DWELL_S"]) == survey.DWELL_MIN_S
+    assert float(mirrored["SURVEY_DEFAULT_DWELL_S"]) == core.SURVEY_DWELL_S
+    html = (frontend / "index.html").read_text(encoding="utf-8")
+    dwell = re.search(r'<input[^>]*id="surveyDwell"[^>]*>', html).group(0)
+    assert f'min="{survey.DWELL_MIN_S:g}"' in dwell and f'max="{survey.DWELL_MAX_S:g}"' in dwell
+    # The preflight's waivers are named after the panel's own tick boxes.
+    for _cli, panel in survey._PANEL_WORDING:
+        for label in re.findall(r'"([^"]+)"', panel):
+            assert f"<span>{label}</span>" in html

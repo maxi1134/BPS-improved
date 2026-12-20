@@ -196,6 +196,7 @@ def test_selftest_stats_empty_has_no_cep():
 # =========================================================================== #
 # Robot-vacuum ground truth (register / mark / score --stops)
 # =========================================================================== #
+import asyncio  # noqa: E402
 import cmath  # noqa: E402
 import types  # noqa: E402
 
@@ -813,10 +814,14 @@ def test_plan_svg_is_well_formed_and_escaped():
 class FakeRobot:
     """A Roborock on a simulated clock. It leaves the dock `depart_s` after a
     go-to, drives at `speed` mm/s, and stops `idle`. `script` can override the
-    status at given simulated times."""
+    status at given simulated times. Async, like the real links: sleep()
+    advances the clock and then yields to the event loop, so a test can
+    cancel the drive between two steps. `stop_at` asks for a stop (the
+    panel's button) at that simulated time: the next sleep raises it once."""
 
     def __init__(self, dock=(0.0, 0.0), speed=300.0, depart_s=6.0, battery=90.0,
-                 refuse=False, never_arrive=False, script=None, drop_home=0, fail_reads=0):
+                 refuse=False, never_arrive=False, script=None, drop_home=0, fail_reads=0,
+                 stop_at=None):
         self.t = 0.0
         self.pos = list(dock)
         self.dock = dock
@@ -832,6 +837,9 @@ class FakeRobot:
         self.drop_home = drop_home      # this many return_to_base calls are lost
         self.fail_reads = fail_reads    # this many position reads fail
         self.entities = ev.robot_entities("vacuum.q")
+        self.stop_at = stop_at
+        self.stop_requested = False
+        self.stops_raised = 0
 
     # clock
     def now(self):
@@ -840,8 +848,16 @@ class FakeRobot:
     def ha_now(self):
         return self.t + 1000.0
 
-    def sleep(self, s):
+    async def sleep(self, s):
         self._advance(s)
+        await asyncio.sleep(0)
+        if self.stop_at is not None and self.t >= self.stop_at:
+            self.stop_at, self.stop_requested = None, True
+        if self.stop_requested:
+            # The stop latch: raised once, then cleared, like the HA link's.
+            self.stop_requested = False
+            self.stops_raised += 1
+            raise ev.SurveyAbort("stopped", "stopped from the panel")
 
     def _advance(self, s):
         end = self.t + s
@@ -868,7 +884,7 @@ class FakeRobot:
                 self.status_now, self.pos = "charging", list(self.dock)
 
     # HA
-    def state(self, key):
+    async def state(self, key):
         # script: {from_t: (key, value)} holds from then on, or
         #         {from_t: (key, value, until_t)} holds for a window only.
         for when, entry in sorted(self.script.items()):
@@ -884,28 +900,28 @@ class FakeRobot:
             return str(self.battery_level)
         return {"cleaning": "off", "mop_drying": "off", "dock_error": "ok"}.get(key)
 
-    def battery(self):
-        return ev._state_number(self.state("battery"))
+    async def battery(self):
+        return ev._state_number(await self.state("battery"))
 
-    def position(self):
+    async def position(self):
         self.commands.append("position")
         if self.fail_reads:
             self.fail_reads -= 1
             raise RuntimeError("Home Assistant answered 500: map fetch failed")
         return tuple(self.pos)
 
-    def goto(self, mm):
+    async def goto(self, mm):
         self.commands.append(("goto", tuple(mm)))
         if self.refuse:
             return
         self.target, self.sent_at = tuple(mm), self.t
 
-    def stop(self):
+    async def stop(self):
         self.commands.append("stop")
         self.target = None
         self.status_now = "idle"
 
-    def go_home(self):
+    async def go_home(self):
         self.commands.append("go_home")
         if self.drop_home:
             self.drop_home -= 1
@@ -927,8 +943,8 @@ TARGETS = [{"label": "kitchen-1", "zone": "Kitchen", "mm": [3000, 2000]},
 
 def _drive(robot, targets=TARGETS, heard=lambda t0, t1: 50, **kw):
     out, said = [], []
-    ended, counts = ev.drive_survey(robot, targets, tuple(robot.dock), _opts(**kw), out.append,
-                                    said.append, heard)
+    ended, counts = asyncio.run(ev.drive_survey(robot, targets, tuple(robot.dock), _opts(**kw),
+                                                out.append, said.append, heard))
     return ended, counts, out, said
 
 
@@ -1012,7 +1028,8 @@ def _preflight(robot, **kw):
     import datetime as dt
     layout = {"auto_calibration": kw.pop("autocal", False)}
     plan = {"registration": ev.registration_fingerprint(reg)}
-    return ev.survey_preflight(robot, opts, layout, reg, rooms, plan, dt.datetime(2026, 12, 20, 14, 0))
+    return asyncio.run(ev.survey_preflight(robot, opts, layout, reg, rooms, plan,
+                                           dt.datetime(2026, 12, 20, 14, 0)))
 
 
 def test_preflight_passes_a_docked_ready_robot():
@@ -1042,13 +1059,14 @@ def test_preflight_dock_error_can_be_waived_and_autocal_refused():
     opts = types.SimpleNamespace(ignore_dock_error=False, min_battery=60, allow_autocal=False,
                                  allow_night=False)
     plan = {"registration": ev.registration_fingerprint(reg)}
-    problems, _ = ev.survey_preflight(robot, opts, {"auto_calibration": True}, reg, rooms, plan,
-                                      dt.datetime(2026, 12, 20, 14, 0))
+    problems, _ = asyncio.run(ev.survey_preflight(robot, opts, {"auto_calibration": True}, reg, rooms,
+                                                  plan, dt.datetime(2026, 12, 20, 14, 0)))
     assert any("auto calibration" in p for p in problems)
-    problems, _ = ev.survey_preflight(robot, opts, {}, reg, rooms, plan, dt.datetime(2026, 12, 20, 23, 0))
+    problems, _ = asyncio.run(ev.survey_preflight(robot, opts, {}, reg, rooms, plan,
+                                                  dt.datetime(2026, 12, 20, 23, 0)))
     assert any("night" in p for p in problems)
-    problems, _ = ev.survey_preflight(robot, opts, {}, reg, rooms, {"registration": "other"},
-                                      dt.datetime(2026, 12, 20, 14, 0))
+    problems, _ = asyncio.run(ev.survey_preflight(robot, opts, {}, reg, rooms, {"registration": "other"},
+                                                  dt.datetime(2026, 12, 20, 14, 0)))
     assert any("another registration" in p for p in problems)
 
 
@@ -1077,9 +1095,9 @@ def test_preflight_refuses_a_remapped_robot():
     import datetime as dt
     opts = types.SimpleNamespace(ignore_dock_error=False, min_battery=60, allow_autocal=False,
                                  allow_night=False)
-    problems, _ = ev.survey_preflight(FakeRobot(), opts, {}, reg, moved,
-                                      {"registration": ev.registration_fingerprint(reg)},
-                                      dt.datetime(2026, 12, 20, 14, 0))
+    problems, _ = asyncio.run(ev.survey_preflight(FakeRobot(), opts, {}, reg, moved,
+                                                  {"registration": ev.registration_fingerprint(reg)},
+                                                  dt.datetime(2026, 12, 20, 14, 0)))
     assert any("moved 0.80 m" in p for p in problems), problems
 
 
@@ -1141,6 +1159,240 @@ def test_preflight_wants_battery_and_error_readable():
     assert any("can't read the battery" in p for p in problems)
     robot = FakeRobot()
     real = robot.state
-    robot.state = lambda key: None if key == "error" else real(key)
+
+    async def no_error_sensor(key):
+        return None if key == "error" else await real(key)
+    robot.state = no_error_sensor
     problems, _ = _preflight(robot)
     assert any("doesn't exist" in p for p in problems)
+
+
+# =========================================================================== #
+# survey_core: the code the CLI shares with the integration's Robot survey tab
+# =========================================================================== #
+def test_an_unknown_status_is_an_outage_not_a_fault():
+    # HA shows a sensor with no value as "unknown" (a restart, a reconnect).
+    # A short spell of it doesn't spoil a stop...
+    robot = FakeRobot(script={60.0: ("status", "unknown", 90.0)})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert ended == "all spots done" and stops[0]["valid"], stops[0]["reason"]
+    # ...and a long one ends the survey with the robot sent home, not stranded.
+    robot = FakeRobot(script={20.0: ("status", "unknown", 200.0)})
+    ended, counts, stops, said = _drive(robot)
+    assert ended.startswith("lost the robot's status for 2 minutes"), ended
+    assert robot.commands[-1] == "go_home" and "  docked." in said
+
+
+def test_a_stop_from_the_panel_sends_it_home_with_the_usual_patience():
+    robot = FakeRobot(stop_at=50.0)   # while it listens at the first spot
+    ended, counts, stops, said = _drive(robot)
+    assert ended == "stopped from the panel"
+    assert robot.stops_raised == 1, "raised once, then cleared"
+    assert stops == [], "a stop cut short is not a stop"
+    assert robot.commands.count("go_home") == 1 and robot.commands[-1] == "go_home"
+    assert "  docked." in said, "it waited to see the robot docked"
+
+
+def test_a_stop_asked_for_on_the_way_home_changes_nothing():
+    robot = FakeRobot()
+    said = []
+
+    def say(msg):
+        said.append(msg)
+        if msg == "sending the robot home...":
+            robot.stop_requested = True   # Stop pressed as it heads home anyway
+    ended, counts = asyncio.run(ev.drive_survey(robot, TARGETS[:1], tuple(robot.dock), _opts(),
+                                                [].append, say, lambda t0, t1: 50))
+    assert ended == "all spots done" and robot.stops_raised == 1
+    assert robot.commands.count("go_home") == 1 and "  docked." in said
+
+
+def _cancel_drive(robot, until, targets=TARGETS):
+    """Run the drive as a task and cancel it (HA unloading, Ctrl-C) once
+    until(robot) holds. Returns (simulated time of the cancel, said)."""
+    said = []
+
+    async def main():
+        task = asyncio.create_task(ev.drive_survey(robot, targets, tuple(robot.dock), _opts(),
+                                                   [].append, said.append, lambda t0, t1: 50))
+        while not until(robot) and not task.done():
+            await asyncio.sleep(0)
+        assert not task.done(), "the drive ended before it could be cancelled"
+        cancelled_at = robot.t
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return cancelled_at
+    return asyncio.run(main()), said
+
+
+@pytest.mark.parametrize("cancel_at, script, homes", [
+    (2.0, None, 1),    # on the dock, its go-to not started yet: it would still leave
+    (10.0, None, 1),   # driving to the first spot
+    (50.0, None, 1),   # listening at the first spot
+    (10.0, {10.0: ("status", "error")}, 0),   # in fault: a person has to look, as ever
+])
+def test_a_cancelled_run_sends_it_home_once_quickly_and_lets_the_cancel_through(cancel_at, script, homes):
+    robot = FakeRobot(script=script)
+    cancelled_at, said = _cancel_drive(robot, lambda r: r.t >= cancel_at)
+    assert robot.commands.count("go_home") == homes
+    if homes:
+        assert robot.commands[-1] == "go_home" and any("not waiting" in s for s in said)
+    assert robot.t == cancelled_at, "nothing is waited for once cancelled"
+
+
+def test_a_cancel_while_it_heads_home_still_lets_the_cancel_through():
+    # The run ended normally and is waiting to see the robot docked.
+    robot = FakeRobot()
+    _cancel_drive(robot, lambda r: "go_home" in r.commands, targets=TARGETS[:1])
+    assert robot.commands.count("go_home") == 2, "one quick go more, in case the first was lost"
+
+
+def test_rooms_given_as_objects_with_int_keys():
+    import dataclasses
+
+    @dataclasses.dataclass
+    class Room:   # roborock_custom_map's attribute, in-process: {segment id: Room}
+        number: int
+        name: str
+        x0: float
+        y0: float
+        x1: float
+        y1: float
+    rooms = {16: Room(16, "A", 1, 2, 3, 4), 17: Room(17, "", 1, 2, 3, 4),
+             18: Room(18, "B", None, 2, 3, 4), 19: types.SimpleNamespace(name="C", x0=5, y0=6, x1=7, y1=8)}
+    assert ev.robot_rooms(rooms) == [{"name": "A", "box": (1.0, 2.0, 3.0, 4.0)},
+                                     {"name": "C", "box": (5.0, 6.0, 7.0, 8.0)}]
+    assert ev.robot_rooms({16: {"x0": 1, "y0": 2, "x1": 3, "y1": 4, "name": "A"}}) == \
+        [{"name": "A", "box": (1.0, 2.0, 3.0, 4.0)}]
+    # A whole registration reads them exactly like the JSON form.
+    rooms, zones = _rooms_and_zones(_true_reg())
+    info = {"scale": FLOOR_SCALE, "zones": zones}
+    as_objects = {int(k): types.SimpleNamespace(**v) for k, v in rooms.items()}
+    a = ev.register_floor(info, rooms, floor_name="F", map_entity=None)
+    b = ev.register_floor(info, as_objects, floor_name="F", map_entity=None)
+    assert {k: v for k, v in a.items() if k != "created"} == {k: v for k, v in b.items() if k != "created"}
+
+
+REG_KEYS = ["version", "created", "floor", "floor_scale", "map_entity", "zone_point", "fixed_scale",
+            "problems", "a", "b", "flip", "px_per_m", "scale_ratio", "rotation_deg", "rms_m",
+            "loo_max_m", "pairs"]
+
+
+def test_register_floor_is_what_register_writes(tmp_path):
+    true = _true_reg(rot_deg=-2.0)
+    rooms, zones = _rooms_and_zones(true)
+    layout = {"floor": [{"name": "Home", "scale": FLOOR_SCALE, "receivers": [], "zones": [
+        {"entity_id": z["name"], "poly": True, "cords": [{"x": x, "y": y} for x, y in z["cords"]]}
+        for z in zones]}]}
+    (tmp_path / "layout.json").write_text(json.dumps({"data": layout}), encoding="utf-8")
+    (tmp_path / "rooms.json").write_text(json.dumps({"attributes": {"rooms": rooms}}), encoding="utf-8")
+    px = ev.apply_registration(true, (21000.0, 22000.0))
+    pin = f"21000,22000={px[0]!r},{px[1]!r}"
+    out = tmp_path / "reg.json"
+    assert ev.main(["register", "--layout-file", str(tmp_path / "layout.json"), "--rooms-file",
+                    str(tmp_path / "rooms.json"), "--out", str(out), "--pin", pin]) == 0
+    written = json.loads(out.read_text(encoding="utf-8"))
+
+    info = ev.layout_snapshot(layout)["floors"]["Home"]
+    reg = ev.register_floor(info, rooms, pins=[ev._parse_pin(pin)], floor_name="Home", map_entity=None)
+    assert list(reg) == REG_KEYS
+    assert json.loads(json.dumps(reg)) == {**written, "created": reg["created"]}
+    # The panel's pin form fits the same.
+    panel = ev.register_floor(info, rooms, pins=[{"mm": [21000, 22000], "px": list(px)}],
+                              floor_name="Home", map_entity=None)
+    assert panel["a"] == pytest.approx(reg["a"]) and panel["pairs"][-1]["name"] == "pin 1"
+    # Nothing to fit: the error says which rooms found no zone, for aliases.
+    with pytest.raises(ev.RegistrationError) as err:
+        ev.register_floor(info, {"1": rooms["1"], "9": {"x0": 0, "y0": 0, "x1": 1, "y1": 1, "name": "Pit"}},
+                          floor_name="Home", map_entity=None)
+    assert err.value.matched == 1 and err.value.unmatched == ["Pit"]
+    with pytest.raises(ValueError, match="no scale"):
+        ev.register_floor({**info, "scale": None}, rooms, floor_name="Home", map_entity=None)
+
+
+def test_build_plan_is_what_survey_plan_writes(tmp_path, monkeypatch):
+    reg, rooms = _survey_reg()
+    floor = _survey_floor()
+    layout = {"floor": [{"name": "F", "scale": FLOOR_SCALE, "receivers": [], "zones": [
+        {"entity_id": z["name"], "poly": True, "cords": [{"x": x, "y": y} for x, y in z["cords"]]}
+        for z in floor["zones"]]}]}
+    (tmp_path / "reg.json").write_text(json.dumps(reg), encoding="utf-8")
+    dock = (12000.0, 23000.0)
+
+    def fake_get(url, token, timeout=10):
+        if url.endswith("/api/bps/read_text"):
+            return {"coordinates": json.dumps(layout)}
+        if url.endswith("/api/states/image.map"):
+            return {"attributes": {"rooms": rooms}}
+        raise AssertionError(url)
+    monkeypatch.setattr(ev, "_get", fake_get)
+    monkeypatch.setattr(ev, "_request", lambda *a, **k: (
+        {"service_response": {"vacuum.q": {"x": dock[0], "y": dock[1]}}}, {}))
+    out = tmp_path / "plan.json"
+    assert ev.main(["survey", "plan", "--url", "http://ha", "--token", "t", "--reg", str(tmp_path / "reg.json"),
+                    "--map-entity", "image.map", "--robot", "vacuum.q", "--out", str(out)]) == 0
+    written = json.loads(out.read_text(encoding="utf-8"))
+
+    info = ev.layout_snapshot(layout)["floors"]["F"]
+    plan = ev.build_plan(reg, info, rooms, dock_mm=dock, map_entity="image.map")
+    assert list(plan) == ["version", "created", "floor", "registration", "map_entity", "dock_mm",
+                          "targets", "skipped", "tour_m"]
+    assert json.loads(json.dumps(plan)) == {**written, "created": plan["created"]}
+    # Today's assembly: the room-by-room spots, toured from the dock.
+    targets, _skipped = ev.plan_targets(reg, info, rooms)
+    assert plan["targets"] == ev.order_targets(targets, dock) and len(targets) == 4
+    tour = [dock] + [t["mm"] for t in plan["targets"]] + [dock]
+    assert plan["tour_m"] == pytest.approx(sum(math.hypot(tour[i + 1][0] - tour[i][0], tour[i + 1][1] - tour[i][1])
+                                               for i in range(len(tour) - 1)) / 1000.0, abs=0.05)
+    # No spot anywhere: an empty plan that says why, for the caller to refuse.
+    empty = ev.build_plan(reg, info, rooms, edge_margin=2.5, map_entity="image.map")
+    assert empty["targets"] == [] and empty["tour_m"] == 0.0 and empty["dock_mm"] is None
+    assert {s["zone"] for s in empty["skipped"]} == {"Kitchen", "Salon"}
+
+
+def test_a_stop_reports_where_bps_put_the_tag():
+    fixes = [_fix(1000 + i, 1000, 1000, zone="Salon") for i in range(30)]   # before the settle
+    fixes += [_fix(1040 + i, 300 + i, 320) for i in range(6)]               # x 300..305
+    fixes += [_fix(1046, 2000, 2000)]                                       # one stray fix
+    fixes += [_fix(1047, 900, 900, floor="Upstairs")]                       # another floor
+    fixes += [{"ent": "tag", "updated": 1048.0, "cords": None, "floor": "F", "zone": "Kitchen"}]
+    res = ev.score_stop(_stop(), fixes, [], _floor_info())
+    assert res["fix_px"] == [303, 320], "the per-axis median: the stray fix can't drag it"
+    assert ev.score_stop(_stop(), [], [], _floor_info())["fix_px"] is None
+
+
+def test_the_cli_link_is_async_and_spaces_its_reads(monkeypatch):
+    calls, slept = [], []
+
+    def fake_position(base, token, vacuum, service):
+        calls.append("position")
+        return (1.0, 2.0)
+
+    def fake_get(url, token, timeout=10):
+        if url.endswith("/sensor.q_battery"):
+            return {"state": "87"}
+        if url.endswith("/sensor.q_status"):
+            raise OSError("timed out")
+        return None
+    monkeypatch.setattr(ev, "_robot_position", fake_position)
+    monkeypatch.setattr(ev, "_request", lambda *a, **k: calls.append(a[:4]) or (None, {}))
+    monkeypatch.setattr(ev, "_get", fake_get)
+    link = ev.RobotLink("http://ha", "t", "vacuum.q")
+
+    async def fake_sleep(s):
+        slept.append(s)
+    link.sleep = fake_sleep
+
+    async def run():
+        assert await link.battery() == 87.0
+        assert await link.state("status") == "unreachable", "a failed read is not a verdict"
+        assert await link.state("error") is None, "no such entity"
+        assert await link.position() == (1.0, 2.0)
+        assert await link.position() == (1.0, 2.0)
+        await link.goto((1234.7, -5.2))
+    asyncio.run(run())
+    assert calls[:2] == ["position", "position"]
+    assert len(slept) == 1 and slept[0] == pytest.approx(ev.SURVEY_READ_GAP_S, abs=1.0)
+    assert calls[-1] == ("POST", "http://ha/api/services/roborock/set_vacuum_goto_position", "t",
+                         {"entity_id": "vacuum.q", "x": 1234, "y": -5})

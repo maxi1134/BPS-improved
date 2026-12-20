@@ -51,6 +51,7 @@ from .storage import (
 )
 from .const import ACCURACY_ENTITY_ID
 from . import history as history_mod
+from .survey import BPSSurveyAPI, async_setup_survey, async_shutdown_survey
 from .zone_adjust import adjust_zones, adjust_subzones
 
 _LOGGER = logging.getLogger(__name__)
@@ -1899,6 +1900,7 @@ async def async_setup(hass, config):
             hass.http.register_view(BPSSelfTestAPI(hass))
             hass.http.register_view(BPSTrackerTuneAPI())
             hass.http.register_view(BPSHistoryAPI(hass))
+            hass.http.register_view(BPSSurveyAPI())
             hass.data["bps_views_registered"] = True
 
         config_path = hass.config.path()
@@ -1962,6 +1964,13 @@ async def async_setup(hass, config):
         # Layout is loaded, so the history settings are readable: bring the
         # retained window back before the tracking loop starts appending.
         await restore_position_history(hass)
+        # The robot survey's saved state. A run the last shutdown cut short is
+        # marked interrupted here, for the panel to offer sending the robot
+        # home; nothing is sent to the robot at startup. Never fatal to BPS.
+        try:
+            await async_setup_survey(hass)
+        except Exception as e:
+            _LOGGER.error("Could not load the robot survey state: %s", e)
 
         old_task = hass.data.get("bps_update_task")
         if old_task:
@@ -1971,6 +1980,12 @@ async def async_setup(hass, config):
         async def handle_homeassistant_stop(event):
             """Stop background work promptly so shutdown cannot drag or leave
             the unload half-done (which strands stale registry entries)."""
+            # A survey run normally went already (its shutdown job runs before
+            # this event); this is the fallback, and it releases the hold.
+            try:
+                await async_shutdown_survey(hass, "Home Assistant is stopping")
+            except Exception as e:
+                _LOGGER.error("Stopping the robot survey failed: %s", e)
             update_task = hass.data.pop("bps_update_task", None)
             if update_task:
                 update_task.cancel()
@@ -2001,6 +2016,15 @@ async def async_setup(hass, config):
 async def async_unload_entry(hass: HomeAssistant, entry):
     """Remove a configuration entry"""
     _LOGGER.info("Attempting to offload platforms for entry: %s", entry.entry_id)
+
+    # A running robot survey goes first, while everything it leans on still
+    # stands: its cancel sends the robot home once, and its finally releases
+    # the calibration hold (calibration is shut down further on). Saving the
+    # integration's options reloads it, so that ends a run too.
+    try:
+        await async_shutdown_survey(hass, "BPS was unloaded or reloaded")
+    except Exception as e:
+        _LOGGER.error("Stopping the robot survey on unload failed: %s", e)
 
     state_listener_unsub = hass.data.pop("bps_state_listener_unsub", None)
     if state_listener_unsub:
