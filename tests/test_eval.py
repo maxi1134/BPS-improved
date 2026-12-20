@@ -1248,6 +1248,214 @@ def test_a_cancel_while_it_heads_home_still_lets_the_cancel_through():
     assert robot.commands.count("go_home") == 2, "one quick go more, in case the first was lost"
 
 
+# --- survey review 2: a stop, a go-to not yet set off, a status that won't come back ---
+def _drive_result(robot, targets=TARGETS, heard=lambda t0, t1: 50):
+    """_drive, keeping drive_survey's `result` (home_ok) as well."""
+    said, result = [], {}
+    ended, counts = asyncio.run(ev.drive_survey(robot, targets, tuple(robot.dock), _opts(),
+                                                [].append, said.append, heard, result=result))
+    return ended, counts, said, result
+
+
+class _StopDuringRead(FakeRobot):
+    """Stop is pressed while the n-th position read - a cloud map fetch, and
+    no sleep anywhere near it - is in flight."""
+
+    def __init__(self, stop_on_read, **kw):
+        super().__init__(**kw)
+        self.stop_on_read, self.reads = stop_on_read, 0
+
+    async def position(self):
+        self.reads += 1
+        if self.reads == self.stop_on_read:
+            self.stop_requested = True
+        return await super().position()
+
+
+@pytest.mark.parametrize("stop_on_read, refuse, homes", [
+    (2, False, 1),   # the read that ends the first stop: the robot is out, it goes home
+    (1, True, 0),    # "did it move?" after a refused spot: still on its dock
+])
+def test_a_stop_during_a_position_read_sends_no_new_go_to(stop_on_read, refuse, homes):
+    robot = _StopDuringRead(stop_on_read, refuse=refuse)
+    ended, counts, said, result = _drive_result(robot)
+    assert ended == "stopped from the panel" and robot.stops_raised == 1
+    gotos = [c for c in robot.commands if isinstance(c, tuple) and c[0] == "goto"]
+    assert gotos == [("goto", (3000, 2000))], robot.commands
+    assert robot.commands.count("go_home") == homes and result["home_ok"] is True
+    # Ended where it was asked for: the next spot wasn't even announced (the
+    # panel's phase would say "setting off" for it).
+    assert not any(s.startswith("[2/") for s in said), said
+
+
+def test_a_stop_during_the_battery_read_sends_no_go_to_at_all():
+    # A link whose reads really wait (the CLI's are HTTP): the stop lands in
+    # the battery read, after the loop's own check and before the go-to.
+    robot = FakeRobot()
+    real_state = robot.state
+
+    async def state(key):
+        if key == "battery" and not robot.stops_raised:
+            robot.stop_requested = True
+        return await real_state(key)
+    robot.state = state
+    ended, counts, said, result = _drive_result(robot)
+    assert ended == "stopped from the panel"
+    assert robot.commands == [], "nothing sent, nothing to send home"
+    assert "  already on the dock." in said and result["home_ok"] is True
+
+
+@pytest.mark.parametrize("robot_kw", [
+    {"stop_at": 2.0},                                    # accepted, still charging
+    {"stop_at": 20.0, "depart_s": 100.0,                 # the dock washes the mop first
+     "script": {1.0: ("status", "washing_the_mop", 100.0)}},
+])
+def test_a_stop_before_the_go_to_sets_off_still_sends_it_home(robot_kw):
+    # The go-to is in, the robot still on its dock: "already on the dock"
+    # would let the go-to play out after the run ended, stranding the robot.
+    robot = FakeRobot(**robot_kw)
+    ended, counts, said, result = _drive_result(robot)
+    assert ended == "stopped from the panel"
+    assert robot.commands == [("goto", (3000, 2000)), "go_home"], robot.commands
+    assert result["home_ok"] is True and "  already on the dock." not in said
+    assert robot.target is None, "the go-to was cancelled"
+
+
+def test_a_go_to_held_up_by_a_long_dock_wash_is_still_cancelled_at_the_end():
+    # The dock washes past the 300 s departure limit: the first spot counts
+    # as refused, but its go-to still waits to set off after the wash. The
+    # run ends with the dock still busy - return_to_base must cancel it.
+    robot = FakeRobot(depart_s=1000.0, script={1.0: ("status", "washing_the_mop", 2000.0)})
+    ended, counts, said, result = _drive_result(robot)
+    assert counts["rejected"] == 1 and "the dock stayed busy" in ended, ended
+    assert robot.commands[-1] == "go_home" and robot.target is None, robot.commands
+    assert "  already on the dock." not in said
+
+
+def test_a_status_that_never_comes_back_still_sends_it_home_and_ends_the_run():
+    robot = FakeRobot(script={20.0: ("status", "unknown")})
+    ended, counts, said, result = _drive_result(robot)
+    assert ended.startswith("lost the robot's status for 2 minutes"), ended
+    assert "go_home" in robot.commands
+    assert result["home_ok"] is False, "never seen docked: someone should check"
+    assert any("status can't be read" in s for s in said), said
+    assert robot.t < 400, f"waited {robot.t:.0f} s for a status that never came"
+
+
+class _LongTripHome:
+    """A robot that takes 2 minutes to drive home, with the status missing
+    for a few seconds on the way (one missed coordinator refresh)."""
+
+    def __init__(self, blip=(61.0, 70.0)):   # polls run 6 s apart: one sees it
+        self.t, self.sent_at, self.blip, self.commands = 0.0, None, blip, []
+
+    def now(self):
+        return self.t
+
+    async def sleep(self, s):
+        self.t += s
+
+    async def state(self, key):
+        if self.sent_at is None:
+            return "idle"
+        since = self.t - self.sent_at
+        if self.blip[0] <= since < self.blip[1]:
+            return "unknown"
+        return "returning_home" if since < 120 else "charging"
+
+    async def go_home(self):
+        self.commands.append(("go_home", self.t))
+        if self.sent_at is None:
+            self.sent_at = self.t
+
+
+def test_a_status_blip_on_a_long_trip_home_is_waited_through():
+    robot, said = _LongTripHome(), []
+    ok = asyncio.run(ev._send_home(robot, said.append))
+    assert ok is True, said
+    assert said[-1].strip() == "docked.", said
+    assert robot.t >= 120
+
+
+def test_a_status_lost_for_good_on_the_way_home_still_ends_the_wait():
+    robot, said = _LongTripHome(blip=(61.0, 10_000.0)), []
+    ok = asyncio.run(ev._send_home(robot, said.append))
+    assert ok is False
+    assert any("status can't be read" in m for m in said), said
+    # Re-sent while blind (30 s apart, up to 3 sends), then 60 s more at most.
+    assert robot.t <= 61.0 + 2 * 30 + 60 + 15, robot.t
+
+
+@pytest.mark.parametrize("script, known_at", [
+    ({0.0: ("status", "unknown", 10.0)}, 10.0),                  # no status yet
+    ({0.0: ("status", "washing_the_mop", 20.0),                  # a blip mid-wash
+      20.0: ("status", "unknown", 25.0),
+      25.0: ("status", "washing_the_mop", 60.0)}, 60.0),
+    ({0.0: ("status", "going_to_target", 20.0),                  # a blip while it still moves
+      20.0: ("status", "unknown", 25.0),
+      25.0: ("status", "going_to_target", 40.0)}, 40.0),
+    ({0.0: ("status", "washing_the_mop", 20.0),                  # a blip as an old go-to sets
+      20.0: ("status", "going_to_target", 30.0),                 # off late, after the wash
+      30.0: ("status", "unknown", 36.0),
+      36.0: ("status", "going_to_target", 50.0)}, 50.0),
+    # No status when a wait's own time is up is not a verdict on the robot:
+    # neither "it kept moving on its own" (a takeover: nothing sent home)
+    # nor "the dock stayed busy". It is waited out like any other outage.
+    ({0.0: ("status", "going_to_target", 85.0),                  # still moving: 90 s
+      85.0: ("status", "unknown", 130.0)}, 130.0),
+    ({0.0: ("status", "washing_the_mop", 20.0),                  # setting off late: 90 s
+      20.0: ("status", "going_to_target", 110.0),
+      110.0: ("status", "unknown", 150.0)}, 150.0),
+    ({0.0: ("status", "washing_the_mop", 296.0),                 # the dock: 300 s
+      296.0: ("status", "unknown", 330.0)}, 330.0),
+])
+def test_a_go_to_waits_for_a_status_it_knows(script, known_at):
+    robot = FakeRobot(script=script)
+    sent_at = []
+    real_goto = robot.goto
+
+    async def goto(mm):
+        sent_at.append(robot.t)
+        await real_goto(mm)
+    robot.goto = goto
+    ended, counts, said, result = _drive_result(robot, targets=TARGETS[:1])
+    assert sent_at and sent_at[0] >= known_at, sent_at
+    assert ended == "all spots done" and counts["kept"] == 1
+
+
+def test_a_cancel_cut_short_says_the_command_may_have_gone_out():
+    robot = FakeRobot()
+
+    async def cut_short():
+        robot.commands.append("go_home")
+        raise asyncio.CancelledError()
+    robot.go_home = cut_short
+    said = []
+    asyncio.run(ev._send_home_on_cancel(robot, said.append, _opts()))
+    assert robot.commands == ["go_home"]
+    assert any("may have been sent" in s for s in said), said
+    assert not any("could not send it home" in s for s in said), said
+
+
+def test_a_waiting_go_to_return_to_base_cant_cancel_is_given_up_on():
+    # Stop while the dock washes the mop before a go-to it holds, and
+    # return_to_base keeps failing: `attempts` tries, then the run ends
+    # saying a go-to may still be waiting - not 15 minutes of retries.
+    robot = FakeRobot(stop_at=20.0, depart_s=1000.0,
+                      script={1.0: ("status", "washing_the_mop", 2000.0)})
+
+    async def refused():
+        robot.commands.append("go_home")
+        raise RuntimeError("vacuum.q is unavailable")
+    robot.go_home = refused
+    ended, counts, said, result = _drive_result(robot)
+    assert ended == "stopped from the panel"
+    assert robot.commands.count("go_home") == 3, robot.commands
+    assert result["home_ok"] is False
+    assert any("a go-to may still be waiting" in s for s in said), said
+    assert robot.t < 300, f"kept trying for {robot.t:.0f} s"
+
+
 def test_rooms_given_as_objects_with_int_keys():
     import dataclasses
 

@@ -114,6 +114,12 @@ class SurveyError(Exception):
         return {"error": str(self), **self.extra}
 
 
+# The CLI refuses to write such a fit without --force; the panel keeps it
+# (its pins and rooms are worth showing) but plans and drives nothing from it.
+_UNSOUND_FIT = ("The map line-up doesn't hold up, so spots planned from it could land in the "
+                "wrong place: check the room matches, add a pin, or fix the floor's scale. ")
+
+
 class _NoFit(SurveyError):
     """Too few rooms and pins match to fit the maps at all."""
 
@@ -424,6 +430,7 @@ class HassRobotLink:
         self._clock, self._wall, self._pause = clock, wall, pause
         self._last_read = None
         self._stop_requested = False
+        self.goto_pending = False    # survey_core.drive_target's: a go-to may not have set off
         self.last_mm = None          # the last position read, for the panel
         self.last_read_at = None
         self.on_command = None       # callback(name): the panel's phase
@@ -718,6 +725,16 @@ class SurveyManager:
         self._remove_shutdown = None
         self._cancel_reason = None
         self._candidates = None
+        # A Start awaits (preflight, the dock read, the hold, the marker save)
+        # before its run exists. async_shutdown bumps _epoch even with no run,
+        # and a Stop in that window sets _stop_pending: the Start sees either
+        # and refuses instead of launching a run nobody can stop.
+        self._epoch = 0
+        self._stop_pending = False
+        # Home Assistant runs its shutdown jobs (stage 1) before is_stopping
+        # is set: a Start whose dock read returns then must not launch either.
+        self._ha_stopping = False
+        self._remove_stop_watch = None
         # Seams for the tests: how the run's robot link and recorder are made.
         self.link_factory = HassRobotLink
         self.link_options = {}
@@ -879,12 +896,16 @@ class SurveyManager:
                 "updated": row.get("updated")}
 
     def _run_view(self):
+        """status()["run"]: the live (or last) run. "targets" is the run's own
+        spot labels in driving order, a revisit's "<label>-again" included,
+        for the panel to draw the tour the run actually drives."""
         run = self.run
         if run is None:
             return None
         return {
             "id": run["id"], "started": run["started"], "tracker": run["tracker"],
             "vacuum": run["vacuum"], "floor": run["floor"], "total": run["total"],
+            "targets": list(run["targets"]),
             "index": run["index"], "label": run["label"], "phase": run["phase"],
             "log": list(run["log"]), "robot": self._robot_view(run),
             "tag": self._tag_view(run["tracker"]), "stops": run["stops"],
@@ -1062,6 +1083,9 @@ class SurveyManager:
         reg = self.data["registration"]
         if not reg:
             raise SurveyError("Line the robot's map up with the floor plan first.")
+        if reg.get("problems"):
+            raise SurveyError(_UNSOUND_FIT + str(reg["problems"][0]),
+                              problems=list(reg["problems"]))
         spacing = _number(body, "spacing", core.SURVEY_SPACING_M, 0.5, 10.0)
         per_room = _number(body, "per_room", core.SURVEY_PER_ROOM, 1, 20, integer=True)
         edge_margin = _number(body, "edge_margin", core.SURVEY_EDGE_MARGIN_M, 0.0, 5.0)
@@ -1153,6 +1177,8 @@ class SurveyManager:
             problems.append("Plan the spots first.")
         if problems:
             return problems, notes, None
+        if reg.get("problems"):
+            problems.append(_UNSOUND_FIT + str(reg["problems"][0]))
         if reg.get("floor") != settings["floor"] or reg.get("map_entity") != settings["map_entity"]:
             problems.append(f"The map was lined up for {reg.get('map_entity')} on floor "
                             f"'{reg.get('floor')}', but another map or floor is picked now: line it "
@@ -1199,6 +1225,10 @@ class SurveyManager:
     async def _act_start(self, body, context):
         if self.active:
             raise SurveyError("A survey is already running.")
+        # Anything that happens from here on, while this Start awaits, must
+        # stop it: an unload/reload/HA stop (the epoch moves) or a Stop.
+        self._stop_pending = False
+        epoch = self._epoch
         problems, notes, prep = await self._prepare(body, context, preflight=False)
         if problems:
             more = f" (and {len(problems) - 1} more)" if len(problems) > 1 else ""
@@ -1208,42 +1238,64 @@ class SurveyManager:
             dock_mm = await link.position()
         except Exception as e:  # noqa: BLE001
             raise SurveyError(f"Couldn't read where the docked robot is: {e}") from e
+        self._refuse_if_called_off(epoch)
         plan_dock = prep.plan.get("dock_mm")
         if plan_dock and math.hypot(dock_mm[0] - plan_dock[0],
                                     dock_mm[1] - plan_dock[1]) / 1000.0 > core.SURVEY_FRAME_TOL_M:
             problem = ("the dock isn't where the plan has it (the robot re-mapped, or the dock "
                        "moved): line the map up and plan again")
             raise SurveyError(f"Not starting: {problem}", problems=[problem], notes=notes)
-        await self._launch(prep, dock_mm, context)
+        await self._launch(prep, dock_mm, context, epoch)
 
-    async def _launch(self, prep, dock_mm, context):
+    def _refuse_if_called_off(self, epoch):
+        """A Start in progress gives up if BPS was unloaded or reloaded
+        (async_shutdown moved the epoch), Home Assistant is stopping, BPS is
+        not running, or a Stop came in while it was starting."""
+        hass = self.hass
+        if (self._epoch != epoch or self._stop_pending or self._ha_stopping
+                or getattr(hass, "is_stopping", False) or not hass.data.get("bps_initialized")):
+            raise SurveyError("BPS was unloaded or stopped while starting; the robot was not "
+                              "sent anywhere.")
+
+    async def _launch(self, prep, dock_mm, context, epoch):
         hass = self.hass
         started = time.time()
         run_id = self._new_run_id()
-        snap, reg, tracker = prep.snap, prep.reg, prep.tracker
-        start_hash = core.corrections_hash(snap)
-        sensors = {eid: rx for eid, (_t, rx) in bermuda_distance_sensors(hass, tracker).items()}
-        header = {
-            "type": "stops-header", "started": started, "run_id": run_id, "source": "bps-panel",
-            "floor": reg["floor"], "robot": prep.vacuum, "tracker": tracker, "registration": reg,
-            "plan": {"registration": prep.plan.get("registration"), "created": prep.plan.get("created"),
-                     "targets": prep.targets},
-            "auto": True, "layout": snap,
-            "scales": {name: f["scale"] for name, f in snap["floors"].items() if f.get("scale")},
-            "corrections_hash": start_hash, "sensors": sorted(sensors),
-        }
-        recorder = SurveyRecorder(hass, tracker, sensors, **self.recorder_options)
-        run = {
-            "id": run_id, "started": started, "tracker": tracker, "vacuum": prep.vacuum,
-            "floor": reg["floor"], "total": len(prep.targets), "index": 0, "label": None,
-            "phase": "starting", "log": collections.deque(maxlen=LOG_LINES), "stops": [],
-            "stop_rows": [], "counts": {"kept": 0, "invalid": 0, "rejected": 0},
-            "ended": None, "ended_at": None, "changed_mid_run": False, "stopping": False,
-            "start_hash": start_hash, "header": header, "reg": reg, "entities": prep.entities,
-            "recorder": recorder, "score_tasks": set(), "finished": False,
-        }
-        await async_hold_auto_calibration(hass, HOLD_BY)
+        reg, tracker = prep.reg, prep.tracker
+        recorder = run = None
         try:
+            # The hold first, inside the try that releases it: its barrier
+            # waits out an auto apply already writing, so the snapshot below
+            # has the corrections the whole run is driven under. (Preflight's
+            # snapshot is older: an apply may have landed since, during the
+            # dock read.)
+            await async_hold_auto_calibration(hass, HOLD_BY)
+            snap = core.layout_snapshot(_layout(hass))
+            if reg["floor"] not in snap["floors"]:
+                problem = f"Floor '{reg['floor']}' is gone from the BPS layout."
+                raise SurveyError(f"Not starting: {problem}", problems=[problem])
+            start_hash = core.corrections_hash(snap)
+            sensors = {eid: rx for eid, (_t, rx) in bermuda_distance_sensors(hass, tracker).items()}
+            header = {
+                "type": "stops-header", "started": started, "run_id": run_id, "source": "bps-panel",
+                "floor": reg["floor"], "robot": prep.vacuum, "tracker": tracker, "registration": reg,
+                "plan": {"registration": prep.plan.get("registration"),
+                         "created": prep.plan.get("created"), "targets": prep.targets},
+                "auto": True, "layout": snap,
+                "scales": {name: f["scale"] for name, f in snap["floors"].items() if f.get("scale")},
+                "corrections_hash": start_hash, "sensors": sorted(sensors),
+            }
+            recorder = SurveyRecorder(hass, tracker, sensors, **self.recorder_options)
+            run = {
+                "id": run_id, "started": started, "tracker": tracker, "vacuum": prep.vacuum,
+                "floor": reg["floor"], "total": len(prep.targets),
+                "targets": [t["label"] for t in prep.targets], "index": 0, "label": None,
+                "phase": "starting", "log": collections.deque(maxlen=LOG_LINES), "stops": [],
+                "stop_rows": [], "counts": {"kept": 0, "invalid": 0, "rejected": 0},
+                "ended": None, "ended_at": None, "changed_mid_run": False, "stopping": False,
+                "start_hash": start_hash, "header": header, "reg": reg, "entities": prep.entities,
+                "recorder": recorder, "score_tasks": set(), "finished": False, "home_ok": None,
+            }
             # The marker a restart finds if this run never gets to clear it,
             # and a summary to mark: written before the robot gets a command.
             self.data["runs"].insert(0, self._summary(run))
@@ -1254,6 +1306,10 @@ class SurveyManager:
             prep.link.on_command = functools.partial(self._on_command, run)
             self._register_shutdown()
             recorder.start()
+            # The last look before the robot gets its first command, with no
+            # await between it and the task: an unload or a Stop that came in
+            # during the hold or the save above is still seen.
+            self._refuse_if_called_off(epoch)
             _LOGGER.info("Robot survey %s: %s to %d spot(s) with tag %s", run_id, prep.vacuum,
                          len(prep.targets), tracker)
             # Everything the run needs is in place before this: HA starts the
@@ -1264,12 +1320,13 @@ class SurveyManager:
         except BaseException:
             # Nothing was sent to the robot: undo it all, the hold first.
             release_auto_calibration_hold(hass, HOLD_BY)
-            recorder.stop()
+            if recorder is not None:
+                recorder.stop()
             self._unregister_shutdown()
             self.data["runs"] = [r for r in self.data["runs"] if r.get("id") != run_id]
             if self.data["active_run"] == run_id:
                 self.data["active_run"] = None
-            if self.run is run:
+            if run is not None and self.run is run:
                 self.run = self.link = None
             try:
                 await self._save()   # best effort: a marker left on disk reads as a restart
@@ -1292,6 +1349,10 @@ class SurveyManager:
             self.run["stopping"] = True
             self.run["phase"] = "stopping"
             self._say(self.run, "stop asked for from the panel")
+        elif self._lock.locked():
+            # A Start may be in flight (the lock is the panel's actions'): it
+            # checks this before the robot gets a command, and refuses.
+            self._stop_pending = True
 
     async def _act_home(self, body, context):
         if self.active:
@@ -1341,6 +1402,27 @@ class SurveyManager:
             except Exception:  # noqa: BLE001 - already run, or already gone
                 pass
 
+    def watch_ha_stop(self):
+        """A shutdown job for as long as BPS is loaded, so a Start still in
+        progress sees Home Assistant stopping from its very first stage. It
+        only marks it; the run's own shutdown job does the cancelling."""
+        add = getattr(self.hass, "async_add_shutdown_job", None)
+        if add is not None and self._remove_stop_watch is None:
+            self._remove_stop_watch = add(HassJob(self._async_ha_stopping))
+
+    def unwatch_ha_stop(self):
+        remove, self._remove_stop_watch = self._remove_stop_watch, None
+        if remove is not None:
+            try:
+                remove()
+            except Exception:  # noqa: BLE001 - already run, or already gone
+                pass
+
+    async def _async_ha_stopping(self):
+        self._remove_stop_watch = None
+        self._ha_stopping = True
+        self._epoch += 1
+
     async def _async_shutdown_job(self):
         self._remove_shutdown = None   # it is running: nothing to remove any more
         await self.async_shutdown("Home Assistant is stopping")
@@ -1351,9 +1433,20 @@ class SurveyManager:
 
     async def async_shutdown(self, reason="BPS was unloaded"):
         """Cancel a running survey and wait (up to SHUTDOWN_WAIT_S) for it to
-        send the robot home once and wind down. Unload, reload and HA stop."""
+        send the robot home once and wind down. Unload, reload and HA stop.
+        A Start still in progress sees the epoch move and refuses; a run
+        already winding down (_finish) is waited for, not cancelled."""
+        self._epoch += 1
         task = self.task
-        if task is not None and not task.done():
+        if task is not None and not task.done() and self.run is not None \
+                and self.run.get("finished"):
+            # Its robot part is over; a cancel would only cut its bookkeeping
+            # (marker, scores, raw file) short.
+            done, _pending = await asyncio.wait({task}, timeout=SHUTDOWN_WAIT_S)
+            if not done:
+                _LOGGER.warning("The robot survey didn't finish saving within %.0f s",
+                                SHUTDOWN_WAIT_S)
+        elif task is not None and not task.done():
             self._cancel_reason = reason
             if self.run is not None:
                 self.run["stopping"] = True
@@ -1438,10 +1531,12 @@ class SurveyManager:
     async def _run_task(self, run, link, recorder, targets, dock_mm, opts):
         cancelled = False
         heard = functools.partial(self._heard, recorder)
+        result = {}
         try:
             ended, _counts = await core.drive_survey(
                 link, targets, dock_mm, opts, functools.partial(self._emit, run),
-                functools.partial(self._say, run), heard=heard, counts=run["counts"])
+                functools.partial(self._say, run), heard=heard, counts=run["counts"],
+                result=result)
             run["ended"] = ended
         except asyncio.CancelledError:
             # drive_survey has sent the robot home once on its way out; the
@@ -1453,6 +1548,7 @@ class SurveyManager:
             _LOGGER.exception("The robot survey failed")
             run["ended"] = f"failed: {e}"
         finally:
+            run["home_ok"] = result.get("home_ok")
             await self._finish(run, recorder, cancelled)
 
     @staticmethod
@@ -1464,8 +1560,12 @@ class SurveyManager:
     async def _finish(self, run, recorder, cancelled):
         """Wind a run down, however it ended. The hold goes first and nothing
         here may raise: a run must never leave calibration paused, nor its
-        marker behind, because something failed on the way out."""
+        marker behind, because something failed on the way out. A cancel
+        that lands here (Home Assistant's final cancel at shutdown) cuts
+        only the scoring short: the marker is still cleared, the summary
+        saved and the shutdown job removed, and then the cancel goes on."""
         run["finished"] = True
+        recancel = False
         recorder.stop()
         release_auto_calibration_hold(self.hass, HOLD_BY)
         for task in list(run["score_tasks"]):
@@ -1484,6 +1584,10 @@ class SurveyManager:
                 label = row.get("label")
                 note = skipped.get(label) if row.get("valid") else None
                 entry.update(_stop_entry(row, scores.get(label), note))
+        except asyncio.CancelledError:
+            recancel, result = True, None
+            _LOGGER.warning("Robot survey %s: cancelled while scoring; the stops keep the scores "
+                            "they had", run["id"])
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Robot survey %s: scoring failed", run["id"])
         run["phase"] = "done"
@@ -1500,7 +1604,16 @@ class SurveyManager:
                 # offers to send it again.
                 self.data["interrupted"] = {"run_id": run["id"], "started": run["started"],
                                             "vacuum": run["vacuum"], "reason": self._cancel_reason}
-            await self._save()
+            elif run.get("home_ok") is False:
+                # Sent home the patient way but never seen docked (or a go-to
+                # may still have been waiting): the panel offers to send it.
+                self.data["interrupted"] = {"run_id": run["id"], "started": run["started"],
+                                            "vacuum": run["vacuum"],
+                                            "reason": "the robot may not have reached its dock"}
+            # Shielded: cancelled mid-write, the save still finishes.
+            await asyncio.shield(self._save())
+        except asyncio.CancelledError:
+            recancel = True
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Robot survey %s: couldn't save the run", run["id"])
         try:
@@ -1513,10 +1626,15 @@ class SurveyManager:
             for old in dropped:
                 if isinstance(old, str) and _RUN_ID_RE.match(old):
                     await self.hass.async_add_executor_job(_remove_file, self._raw_path(old))
+        except asyncio.CancelledError:
+            recancel = True
+            _LOGGER.warning("Robot survey %s: cancelled while writing the raw run file", run["id"])
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Robot survey %s: couldn't write the raw run file", run["id"])
         self._unregister_shutdown()
         _LOGGER.info("Robot survey %s ended: %s (%s)", run["id"], run["ended"], run["counts"])
+        if recancel:
+            raise asyncio.CancelledError()
 
     def _write_raw(self, run_id, payload):
         _write_json(self._raw_path(run_id), payload())
@@ -1553,7 +1671,9 @@ def get_survey_manager(hass):
 async def async_setup_survey(hass):
     """Load the survey's saved state (initialize_bps); a run a restart cut
     short is marked interrupted here, and nothing is sent to the robot."""
-    await get_survey_manager(hass).async_ensure_loaded()
+    manager = get_survey_manager(hass)
+    manager.watch_ha_stop()
+    await manager.async_ensure_loaded()
 
 
 async def async_shutdown_survey(hass, reason="BPS was unloaded"):
@@ -1561,6 +1681,7 @@ async def async_shutdown_survey(hass, reason="BPS was unloaded"):
     calibration hold. Unload, reload and Home Assistant stop."""
     manager = hass.data.get(DOMAIN, {}).get("survey")
     if manager is not None:
+        manager.unwatch_ha_stop()
         await manager.async_shutdown(reason)
 
 

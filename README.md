@@ -661,17 +661,118 @@ Then it clicked. My Roborock knows where it is to a few centimetres, all day
 long. Stick a BLE tag on it, park it somewhere, and that's a tracker at a
 known spot. No tape measure, no guessing.
 
-`tools/bps_eval.py` now does exactly that. It's **read-only**: it never drives
-the vacuum (you park it with the Roborock app) and never writes to Home
-Assistant or BPS. Idea credit goes to [padspanHA](https://github.com/gbroeckling/padspanHA),
+BPS does that for you now, right from its own panel. The **Robot survey** tab
+lines the robot's map up with your floor plan, picks spots in every room,
+sends the robot to each one, and scores what BPS saw while it sat there. No
+token, no terminal. Idea credit goes to [padspanHA](https://github.com/gbroeckling/padspanHA),
 which does something similar; this is a separate implementation.
 
 | You need | Why |
 |---|---|
-| A Roborock on Home Assistant's own Roborock integration | Its `roborock.get_vacuum_current_position` action says where the robot is |
+| A Roborock on Home Assistant's own Roborock integration | Its `roborock.get_vacuum_current_position` action says where the robot is, and `roborock.set_vacuum_goto_position` sends it somewhere |
 | [Roborock Custom Map](https://github.com/Lash-L/RoborockCustomMap) | Its map entity lists the robot's rooms, used to line the two maps up |
 | A BLE tag on the robot, tracked by Bermuda and BPS | The thing being measured |
-| A long-lived access token (Profile → Security) and Python 3 on any machine | The tool talks to HA's REST API, standard library only |
+
+### The Robot survey tab
+
+#### 1: Put a tag on the robot
+
+Glue it on top, as close to the middle as you can and off the lidar turret.
+Add it to Bermuda like any other tracker and check it shows up in BPS.
+
+Then, in **Map & Setup**, pick the tag and set its **Tracker height (m)** to
+about `0.1`, and give your receivers their **mount heights** if you haven't
+yet. Save. BPS assumes a tag is carried at 1 m, so a tag left at the default
+gets pulled toward every floor-level receiver it passes.
+
+One more thing: the tag makes the robot taller. If it used to just fit under
+your couch, it may not anymore.
+
+#### 2: Pick the robot
+
+Open **BPS → Robot survey**. Pick your vacuum, its map (the one Roborock
+Custom Map adds, ending in `_custom`) and the tag. If the tag's height isn't
+set, the tab tells you.
+
+#### 3: Line up the map
+
+Press **Line up**. Rooms are matched to BPS zones **by name**. Each room gets a
+row with how far off it lands, and the robot's rooms show up on your floor
+plan as dashed boxes, so you can see the fit for yourself. A room named
+differently (`Living room` vs `Salon`) gets a zone picked from its row.
+
+Half a metre is normal: the robot's rooms stop at the furniture, your zones
+run to the walls. It refuses a fit that doesn't hold up: fewer than 3 matched
+rooms, rooms disagreeing by more than 0.75 m, one room landing far off when
+fitted from the others (usually two names swapped), a scale more than 10%
+off your floor's, or a floor plan that looks mirrored. Until the fit holds
+up, Plan and Start stay off. Sure your floor's scale is right? Tick **Keep
+the floor's scale**.
+
+Want it tighter? Press **Add a pin** and click where the robot is on the map.
+Docked is the easiest: you know exactly where the dock is. Each pin pulls the
+fit toward a spot you're sure of.
+
+#### 4: Plan the spots
+
+Press **Plan spots**. It picks up to two spots per room, deep inside each zone
+and inside the robot's own idea of that room, and orders them into a short
+tour from the dock. They show up on the map, numbered.
+
+Zones know nothing about furniture, so click any spot that sits under a bed,
+a table or a sofa to leave it out. Rooms too narrow for a spot are listed.
+
+#### 5: Drive, one spot first
+
+The very first run only drives **1 spot**. Press **Check**, then **Start
+survey**, and **watch the robot**: it should leave the dock, get there, sit
+still, and not run its fan or mops. Once you've seen that, clear **Only the
+first N spots** and let it do the whole house.
+
+It only starts from the dock, charged to at least 60%, with no error on the
+robot or the dock, no cleaning job open, BPS already hearing the tag, the
+robot's map unchanged since you lined it up, and not at night (unless you
+tick **Allow at night**).
+
+You don't need to touch auto calibration. BPS pauses its own calibration for
+the length of the run and picks it back up after; the Calibration tab says
+so while it's paused.
+
+At each spot it waits for the robot to really stop, reads its position,
+listens for 90 seconds, reads it again, and keeps the stop only if the robot
+didn't move and BPS heard the tag. It never sends **Start** (that would clean
+the house). It sends the robot home at the end, when you press **Stop and send
+home**, on a low battery, after 90 minutes, or after two spots in a row that
+didn't work out. If the robot reports an error, gets paused, or something
+else starts using it (a schedule, the app), it stops sending anything and
+tells you to check on it.
+
+Only an admin can set up and start a survey. Anyone logged in can press
+**Stop**.
+
+If Home Assistant restarts in the middle of a run, BPS never sends the robot
+anywhere on its own afterwards. The tab tells you the run was cut short and
+gives you a **Send the robot home** button instead. Same thing when a run ends
+without BPS seeing the robot back on its dock (its status went missing, say).
+
+#### 6: Read the results
+
+Every finished spot gets an arrow on the map, from where the robot really was
+to where BPS put the tag, with the distance on it. **Results** has the rest:
+per spot, whether BPS got the floor, how far off it was and whether it named
+the right room; per receiver, how its readings compare with the true distance.
+**Download** saves the readings around each stop as JSON. The last 10 runs
+are kept.
+
+Run the same plan again later: the spots keep their names, so you can compare
+runs spot by spot. Voila!
+
+### From the command line
+
+`tools/bps_eval.py` does the same from any machine with Python 3, using the
+same code as the panel. It also lets you park the robot by hand, with the
+Roborock app, instead of letting it drive. It needs a long-lived access token
+(Profile → Security) and reads it from `--token` or `BPS_TOKEN`.
 
 #### 1: Put a tag on the robot
 
@@ -800,9 +901,10 @@ the two maps is only good to about half a metre. So read a single small error
 with a pinch of salt, and trust comparisons between runs, where that offset
 is the same on both sides.
 
-### Let the robot do it
+### Letting it drive from the command line
 
-Parking the robot by hand ten times gets old fast. So now it drives itself.
+Parking the robot by hand ten times gets old fast, so the command line can
+drive it too.
 
 #### 1: Plan
 

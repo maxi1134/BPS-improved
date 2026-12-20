@@ -6185,8 +6185,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             // would wipe the tool overlay), and never mid-tracking (that loop
             // repaints every tick and will pick the new results up on its own).
             if (recDistToggle.checked && mapReady() && !drawToolActive() && !editTarget && !pollTrackActive) redrawAll();
+            // While a robot survey holds calibration, keep looking (also with
+            // auto off): nothing else would notice the hold go, and the
+            // controls would stay greyed out after the run.
+            const hold = status.hold && typeof status.hold === 'object';
             const wantInterval = status.mode === 'auto' ? 10000
-                : status.state === 'sampling' ? 3000 : 0;
+                : status.state === 'sampling' ? 3000 : hold ? 10000 : 0;
             if (calibTimer) { clearInterval(calibTimer); calibTimer = null; }
             if (wantInterval) calibTimer = setInterval(pollCalibration, wantInterval);
         } catch (e) {
@@ -6355,15 +6359,31 @@ document.addEventListener('DOMContentLoaded', async () => {
     let surveyError = "";          // why the last poll failed (shown in the notice)
     let surveySeq = 0;             // bumped per poll AND per applied POST: drops stale polls
     let surveyTimer = null;
-    let surveyBusy = "";           // the action in flight ("" = none)
+    let surveyBusy = "";           // the action in flight ("" = none); never "stop"
+    let surveyStopping = false;    // a Stop request is in flight (apart from surveyBusy)
     let surveyPinMode = false;     // the next map click places a pin
     let surveyMaxTouched = false;  // "Only the first N" was edited by hand
     let surveyCheckState = null;   // last preflight answer, or a start refusal
     let surveyRegError = "";       // last Line-up failure (says which rooms found no zone)
+    // The last failed fit's room match ({rooms, unmatched, aliases sent,
+    // map_entity, floor}): with no registration it is all the alias table has.
+    let surveyRegFail = null;
+    let surveyRegSeen;             // registration.created last seen in a status
     let surveyFloorSwitching = false;
     let surveyResultId = "";       // run shown in Results
+    // How it was picked: "" follows the newest run; "idle" / "run" picked by
+    // hand with no run on / during one. A pick made before a run is about the
+    // older runs, so once that run ends its results come up; one made while
+    // it ran stands.
+    let surveyResultPick = "";
     let surveyResultLoading = "";
-    const surveyRunDetails = new Map();   // run id -> GET ?run=id
+    const surveyRunDetails = new Map();   // run id -> GET ?run=id (a 2xx, or a 404's error)
+    // A load that failed for a passing reason (auth backoff, offline, a 401
+    // or 5xx): its message, and when it may be tried again. Never cached as
+    // the run's result, and never retried straight from its own failure.
+    const surveyRunErrors = new Map();    // run id -> message
+    const surveyRunRetryAt = new Map();   // run id -> Date.now() it may retry at
+    const SURVEY_RUN_RETRY_MS = 5000;
     const surveyRendered = {};             // section -> key it was last rendered for
 
     function surveyTabShown() {
@@ -6424,12 +6444,27 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     // The floor the survey draws on: the registration's (spots, rooms and
-    // stops are all in that floor's pixels), else the run's or the settings'.
+    // stops are all in that floor's pixels), else a running run's, else the
+    // settings' (a floor picked since the last run), else the last run's.
     function surveyFloorName(st = surveyStatus) {
         if (!st) return "";
         if (st.registration && st.registration.floor) return st.registration.floor;
-        if (st.run && st.run.floor) return st.run.floor;
-        return (st.settings && st.settings.floor) || "";
+        const runFloor = (st.run && st.run.floor) || "";
+        if (runFloor && surveyRunActive(st)) return runFloor;
+        return (st.settings && st.settings.floor) || runFloor;
+    }
+
+    // The run's results belong on the map only on its own floor, and only
+    // over its own plan: a later plan reuses the labels (`<zone>-N`) for
+    // spots that weren't measured. A plan made before the run started is the
+    // one it drove (a new plan can't be made while a run is on).
+    function surveyRunShown(st, floorName) {
+        const run = st && st.run;
+        if (!run || !run.floor || !sameFloorName(run.floor, floorName)) return false;
+        if (surveyRunActive(st)) return true;
+        const plan = st.plan;
+        if (!plan) return false;
+        return !surveyNum(plan.created) || !surveyNum(run.started) || plan.created <= run.started;
     }
 
     function surveyIntInput(el, min, max) {
@@ -6451,19 +6486,42 @@ document.addEventListener('DOMContentLoaded', async () => {
         return r.value || SURVEY_DEFAULT_DWELL_S;
     }
 
+    // A run's spot labels in driving order, the revisit's "-again" stop
+    // included: the backend's run.targets. Null when the status has none.
+    function surveyRunLabels(run) {
+        if (!run || !Array.isArray(run.targets)) return null;
+        return run.targets.map(t => (t && typeof t === "object" ? t.label : t))
+            .filter(l => typeof l === "string" && l);
+    }
+
     // The plan's spots with what the panel needs to draw and count them:
     // enabled ones are numbered in driving order (the order the robot takes
-    // them), and only the first N are in the next run when N is set.
+    // them). While a run is on, the spots in it are the run's own (another
+    // browser, or a reload, has no idea what "first N" it was started with);
+    // otherwise the "Only the first N" field previews the next run.
     function surveyTargets(st = surveyStatus) {
         const plan = st && st.plan;
         if (!plan || !Array.isArray(plan.targets)) return [];
         const off = new Set(Array.isArray(plan.disabled) ? plan.disabled : []);
-        const max = surveyMaxSpotsValue();
+        const run = surveyRunActive(st) ? st.run : null;
+        const labels = surveyRunLabels(run);
+        const inRunSet = labels ? new Set(labels.map(l => l.replace(/-again$/, ""))) : null;
+        let max;
+        if (run && !labels) {
+            // An older backend: the first run.total enabled spots, less the
+            // revisit's stop once one shows it was on.
+            const again = [run.label].concat((run.stops || []).map(s => s && s.label))
+                .some(l => typeof l === "string" && /-again$/.test(l));
+            max = surveyNum(run.total) ? Math.max(0, run.total - (again ? 1 : 0)) : null;
+        } else if (!run) {
+            max = surveyMaxSpotsValue();
+        }
         let n = 0;
         return plan.targets.filter(t => t && surveyPt(t.px)).map(t => {
             const enabled = !off.has(t.label);
             const order = enabled ? ++n : null;
-            return { t, enabled, order, inRun: enabled && (!max || order <= max) };
+            const inRun = inRunSet ? enabled && inRunSet.has(t.label) : enabled && (max == null || order <= max);
+            return { t, enabled, order, inRun };
         });
     }
 
@@ -6513,6 +6571,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         const z = view.zoom || 1;
         const reg = st.registration;
         const run = st.run;
+        // Its stops and the spot colours from them: on its floor and plan only.
+        const shownRun = surveyRunShown(st, floorName) ? run : null;
         ctx.save();
         ctx.textAlign = "start";
         ctx.textBaseline = "alphabetic";
@@ -6565,7 +6625,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             // fit is only the fallback for a status without it.
             const dockPx = surveyPt(st.plan.dock_px) ? st.plan.dock_px
                 : (st.plan.dock_mm ? surveyMmToPx(reg, st.plan.dock_mm) : null);
-            const route = (dockPx ? [dockPx] : []).concat(spots.filter(s => s.inRun).map(s => s.t.px));
+            // A running run's tour in its own order (the revisit's leg back to
+            // spot 1 included); otherwise the next run's spots in plan order.
+            const runLabels = active ? surveyRunLabels(run) : null;
+            const pxOf = new Map(spots.map(s => [s.t.label, s.t.px]));
+            const legs = runLabels
+                ? runLabels.map(l => pxOf.get(l.replace(/-again$/, ""))).filter(Boolean)
+                : spots.filter(s => s.inRun).map(s => s.t.px);
+            const route = (dockPx ? [dockPx] : []).concat(legs);
             if (route.length > 1) {
                 ctx.beginPath();
                 route.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])));
@@ -6584,7 +6651,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const current = active && run ? String(run.label || "").replace(/-again$/, "") : "";
             spots.forEach(s => {
                 const [x, y] = s.t.px;
-                const stop = surveyStopFor(run, s.t.label);
+                const stop = surveyStopFor(shownRun, s.t.label);
                 let fill = "#d9822b", stroke = "#ffffff", text = "#ffffff", alpha = 1;
                 if (stop) {
                     fill = surveyStopColor(stop, true);
@@ -6621,7 +6688,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         // Each scored stop: where the robot really stood (truth) and an arrow
         // to where BPS put the tag (median fix), labelled with the error.
-        const stops = (run && Array.isArray(run.stops)) ? run.stops : [];
+        const stops = (shownRun && Array.isArray(shownRun.stops)) ? shownRun.stops : [];
         stops.forEach(s => {
             if (!s || !surveyPt(s.truth_px)) return;
             const [tx, ty] = s.truth_px;
@@ -6749,12 +6816,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     // One action at a time (the buttons grey out while it runs), except Stop,
-    // which must always get through. Any answer shaped like a status replaces
-    // the shown one; preflight's {ok, problems, notes} goes back to the caller.
+    // which must always get through: it has its own flag and never touches
+    // surveyBusy, so whichever answers first can't leave the other's state
+    // behind. Any answer shaped like a status replaces the shown one;
+    // preflight's {ok, problems, notes} goes back to the caller. A refusal's
+    // JSON body rides on the error as e.data (surveyRequest).
     async function surveyAction(body, opts = {}) {
-        if (surveyBusy && body.action !== "stop") return null;
-        const prevBusy = surveyBusy;
-        surveyBusy = body.action;
+        const stop = body.action === "stop";
+        if (stop ? surveyStopping : surveyBusy) return null;
+        if (stop) surveyStopping = true;
+        else surveyBusy = body.action;
         renderSurvey();
         try {
             const data = await surveyRequest(body);
@@ -6765,7 +6836,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             bpsToast(e.message);
             return null;
         } finally {
-            surveyBusy = body.action === "stop" ? prevBusy : "";
+            if (stop) surveyStopping = false;
+            else surveyBusy = "";
             renderSurvey();
         }
     }
@@ -6773,13 +6845,31 @@ document.addEventListener('DOMContentLoaded', async () => {
     // A fresh status (poll or POST). Bumping the sequence makes any poll
     // already in flight stale, so an older answer can't overwrite this one.
     function surveyApply(st) {
+        const prev = surveyStatus;
         surveySeq++;
         surveyStatus = st;
         surveyError = "";
+        const wasActive = surveyRunActive(prev), isActive = surveyRunActive(st);
+        // A pick already there when a run starts was made before it.
+        if (!wasActive && isActive && surveyResultPick) surveyResultPick = "idle";
+        if (wasActive && !isActive && surveyResultPick === "idle") surveyResultPick = "";
+        // A new fit (Line up, or a pin/unpin re-fit) answers the last failure.
+        const regCreated = st && st.registration ? st.registration.created : null;
+        if (prev && regCreated !== null && regCreated !== surveyRegSeen) {
+            surveyRegError = "";
+            surveyRegFail = null;
+        }
+        surveyRegSeen = regCreated;
         renderSurvey();
         surveyEnsureFloor();
         surveyRepaint();
         surveySchedule();
+        // The Calibration tab greys out under the survey's hold and, with auto
+        // calibration off, nothing else would poll it again: look as soon as
+        // the hold comes or goes, or a run ends.
+        if (prev && (!!prev.calibration_hold !== !!(st && st.calibration_hold) || (wasActive && !isActive))) {
+            pollCalibration();
+        }
     }
 
     // Same guards as the other pollers' repaints: never mid-draw/edit (it
@@ -6822,14 +6912,29 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
+    // A floor image uploaded on Map & Setup and not saved yet: switching
+    // floors would drop it (selectExistingMap replaces the image), so the
+    // survey leaves the map alone until it is saved or another floor picked.
+    // new_floor alone isn't it: it is also true before any floor is opened.
+    function surveyUnsavedUpload() {
+        return !!new_floor && !!(upload.files && upload.files.length);
+    }
+    // The floor the survey wants on the map, when the map shows another one.
+    function surveyWantedFloor() {
+        if (!surveyStatus) return "";
+        let target = surveyFloorName();
+        const floors = (surveyStatus.candidates && surveyStatus.candidates.floors) || [];
+        if (!target && floors.length === 1) target = floors[0];
+        return target && !sameFloorName(target, SelMapName) ? target : "";
+    }
+
     // The survey's floor on the map: spots, rooms and stops are that floor's
     // pixels, and the floor picker is on the Map tab, hidden here.
     async function surveyEnsureFloor() {
         if (!surveyTabShown() || surveyFloorSwitching || !surveyStatus) return;
-        let target = surveyFloorName();
-        const floors = (surveyStatus.candidates && surveyStatus.candidates.floors) || [];
-        if (!target && floors.length === 1) target = floors[0];
-        if (!target || sameFloorName(target, SelMapName)) return;
+        const target = surveyWantedFloor();
+        if (!target) return;
+        if (surveyUnsavedUpload()) return;   // renderSurveyNotice says so
         const opt = [...mapSelector.options]
             .find(o => o.value && sameFloorName(removeExtension(o.value), target));
         if (!opt) return;   // renderSurveyNotice says so
@@ -6878,6 +6983,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (st && target && mapSelector.options.length
             && ![...mapSelector.options].some(o => o.value && sameFloorName(removeExtension(o.value), target))) {
             parts.push(`Floor "${target}" has no floor plan image in BPS, so nothing can be drawn on it.`);
+        }
+        const wanted = st ? surveyWantedFloor() : "";
+        if (wanted && surveyUnsavedUpload()) {
+            parts.push(`The map shows the floor image you uploaded ("${SelMapName}"), which isn't saved yet. `
+                + `Save it on Map & Setup, or pick floor "${wanted}" there, to see the survey on the map.`);
         }
         // Backend errors may come without a full stop; the parts are sentences.
         surveyNotice.textContent = parts.map(t => (/[.!?…]$/.test(t) ? t : t + ".")).join(" ");
@@ -6944,9 +7054,28 @@ document.addEventListener('DOMContentLoaded', async () => {
             .sort((a, b) => a.localeCompare(b));
     }
 
+    // The last failed fit, while it still speaks for the chosen map and floor.
+    function surveyRegFailFor(st = surveyStatus) {
+        const f = surveyRegFail;
+        const s = (st && st.settings) || {};
+        if (!f || (s.map_entity || "") !== f.map_entity || !sameFloorName(s.floor || "", f.floor)) return null;
+        return f;
+    }
+    // The aliases in force: a failed Line up's (the backend saved them,
+    // though the status shown may predate that), else the status's.
+    function surveyAliases(st = surveyStatus) {
+        const f = surveyRegFailFor(st);
+        const a = f ? f.aliases : (st && st.aliases);
+        return Object.assign({}, a && typeof a === "object" ? a : {});
+    }
+
     function renderSurveyRegistration(st, lock) {
         const reg = st.registration;
         const admin = !!st.is_admin;
+        // Not lined up, and the last try found too few names in common: its
+        // room list gives the alias table (reg.rooms_px needs a fit).
+        const fail = reg ? null : surveyRegFailFor(st);
+        const failRooms = fail && Array.isArray(fail.rooms) && fail.rooms.length ? fail.rooms : null;
         surveyRegisterBtn.disabled = lock;
         surveyPinModeBtn.disabled = lock && !surveyPinMode;
         surveyPinModeBtn.classList.toggle("is-armed", surveyPinMode);
@@ -6962,7 +7091,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (surveyBusy === "register") line = "Lining up…";
         else if (surveyBusy === "pin") line = "Reading where the robot is (this can take half a minute)…";
         else if (surveyBusy === "unpin") line = "Removing the pin and lining up again…";
-        else if (!reg) line = surveyRegError || "Not lined up yet. Pick the robot and its map above, then Line up.";
+        else if (!reg) {
+            line = surveyRegError || "Not lined up yet. Pick the robot and its map above, then Line up.";
+            if (failRooms && admin) {
+                line += `${/[.!?…]$/.test(line) ? "" : "."} Pick the BPS zone for each robot room below, or add pins.`;
+            }
+        }
         else {
             const pairs = Array.isArray(reg.pairs) ? reg.pairs : [];
             const rooms = pairs.filter(p => p && p.room).length;
@@ -6989,16 +7123,23 @@ document.addEventListener('DOMContentLoaded', async () => {
             surveyRegProblems.innerHTML = problems.length
                 ? '<div class="bps-calib-missing"><div class="bps-calib-missing-title">This line-up doesn\'t hold up</div>'
                     + `<ul class="bps-survey-list">${problems.map(p => `<li>${escHtml(p)}</li>`).join("")}</ul>`
-                    + '<p>Spots planned from it can land in the wrong place. Check the room matches, add a pin, or fix the floor\'s scale.</p></div>'
+                    + '<p>Spots planned from it could land in the wrong place, so Plan and Start stay off until it does. Check the room matches, add a pin, or fix the floor\'s scale (or tick Keep the floor\'s scale).</p></div>'
                 : "";
         }
 
         // Robot room -> BPS zone, with the fit error per room. A room with no
         // zone of its name (or one matched through an alias) gets a zone
         // picker; picking one lines up again with it as an alias.
-        const aliases = (st.aliases && typeof st.aliases === "object") ? st.aliases : {};
-        const zones = reg ? surveyFloorZones(reg.floor) : [];
-        const rooms = (reg && Array.isArray(reg.rooms_px)) ? reg.rooms_px : [];
+        const aliases = surveyAliases(st);
+        const zones = reg ? surveyFloorZones(reg.floor) : failRooms ? surveyFloorZones(fail.floor) : [];
+        let rooms = (reg && Array.isArray(reg.rooms_px)) ? reg.rooms_px : [];
+        if (failRooms) {
+            const unmatched = new Set(fail.unmatched);
+            rooms = failRooms.map(name => ({
+                name, matched: !unmatched.has(name),
+                zone: aliases[name] || zones.find(z => sameFloorName(z, name)) || name,
+            }));
+        }
         const pairs = (reg && Array.isArray(reg.pairs)) ? reg.pairs : [];
         const tableKey = JSON.stringify([reg && reg.created, rooms.map(r => [r.name, r.zone, r.matched]),
             pairs.map(p => [p.room, p.residual_m]), aliases, zones, lock]);
@@ -7054,11 +7195,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         const reg = st.registration;
         const plan = st.plan;
         [surveySpacing, surveyPerRoom, surveyEdgeMargin].forEach(el => { el.disabled = lock || !reg; });
-        surveyPlanBtn.disabled = lock || !reg;
+        // A fit that fails its own checks plans nothing (the backend refuses too).
+        const unsound = !!reg && Array.isArray(reg.problems) && reg.problems.length > 0;
+        surveyPlanBtn.disabled = lock || !reg || unsound;
         const spots = surveyTargets(st);
         let line;
         if (surveyBusy === "plan") line = "Reading the dock and planning…";
         else if (!reg) line = "Line up the map first.";
+        else if (unsound) line = "The line-up above doesn't hold up yet: fix it to plan spots.";
         else if (!plan) line = "No plan yet.";
         else {
             const on = spots.filter(s => s.enabled).length;
@@ -7068,7 +7212,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             line = `${spots.length} spot${spots.length === 1 ? "" : "s"}`
                 + (off ? ` (${off} left out)` : "")
                 + (surveyNum(plan.tour_m) ? ` · tour ${surveyMetres(plan.tour_m)}` : "")
-                + ` · the next run drives ${n}${n !== on ? ` of ${on}` : ""}, about ${mins} min.`
+                + (surveyRunActive(st)
+                    ? ` · this run drives ${n}${n !== on ? ` of ${on}` : ""}.`
+                    : ` · the next run drives ${n}${n !== on ? ` of ${on}` : ""}, about ${mins} min.`)
                 + (st.is_admin && !surveyRunActive(st) ? " Click a spot on the map to leave it out or put it back." : "")
                 + (plan.dock_mm ? "" : " The dock's position wasn't known when planning: the tour starts at the first spot.");
         }
@@ -7098,7 +7244,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         surveyStartBtn.style.display = active ? "none" : "";
         surveyCheckBtn.style.display = active ? "none" : "";
         surveyStopBtn.style.display = active ? "" : "none";
-        surveyStopBtn.disabled = st.state === "stopping" || surveyBusy === "stop";
+        surveyStopBtn.disabled = st.state === "stopping" || surveyStopping;
         surveyStopBtn.textContent = st.state === "stopping" ? "Stopping…" : "Stop and send home";
 
         const chk = surveyCheckState;
@@ -7187,28 +7333,61 @@ document.addEventListener('DOMContentLoaded', async () => {
         return (detail && detail.tracker && summ[detail.tracker]) || {};
     }
 
+    // Loads a run's details once. Only a 2xx, or a 404 (no such run: that
+    // won't change), is kept as the run's result. Anything else (bpsFetch's
+    // auth backoff, a network error, a 401 or a 5xx while BPS reloads) waits
+    // SURVEY_RUN_RETRY_MS before the next render may try again, so a failure
+    // never re-renders straight into another load: bpsFetch's backoff answers
+    // without a real await, and that loop would never yield.
     async function surveyLoadRun(id) {
         if (!id || surveyRunDetails.has(id) || surveyResultLoading === id) return;
+        if (Date.now() < (surveyRunRetryAt.get(id) || 0)) return;
         surveyResultLoading = id;
+        let changed = false;
+        const later = (msg) => {
+            surveyRunRetryAt.set(id, Date.now() + SURVEY_RUN_RETRY_MS);
+            if (msg && surveyRunErrors.get(id) !== msg) {
+                surveyRunErrors.set(id, msg);
+                changed = true;
+            }
+        };
         try {
             const res = await bpsFetch(`/api/bps/survey?run=${encodeURIComponent(id)}`);
             if (res.ok) {
                 surveyRunDetails.set(id, await res.json());
-            } else if (!surveyAuthStall(res)) {
+                surveyRunErrors.delete(id);
+                surveyRunRetryAt.delete(id);
+                changed = true;
+            } else if (surveyAuthStall(res)) {
+                later("");
+            } else {
                 const data = await res.json().catch(() => ({}));
-                surveyRunDetails.set(id, { error: data.error || `Could not load this run (HTTP ${res.status}).` });
+                const msg = data.error || `Could not load this run (HTTP ${res.status}).`;
+                if (res.status === 404) {
+                    surveyRunDetails.set(id, { error: msg });
+                    surveyRunErrors.delete(id);
+                    changed = true;
+                } else {
+                    later(msg);
+                }
             }
         } catch (e) {
             console.warn('Robot survey run:', e);
+            later("");
         } finally {
-            surveyResultLoading = "";
-            if (surveyStatus) renderSurveyResults(surveyStatus);
+            if (surveyResultLoading === id) surveyResultLoading = "";
+            if (changed && surveyStatus) renderSurveyResults(surveyStatus);
         }
     }
 
     function renderSurveyResults(st) {
         const runs = Array.isArray(st.runs) ? st.runs : [];
-        if (!runs.some(r => r && r.id === surveyResultId)) surveyResultId = runs.length ? runs[0].id : "";
+        if (!surveyResultPick || !runs.some(r => r && r.id === surveyResultId)) {
+            // Not picked by hand, or the pick is gone: the newest run (a run
+            // that just ended is the first; the status leaves out a running one).
+            surveyResultId = runs.length ? runs[0].id : "";
+            surveyResultPick = "";
+        }
         surveySetOptions(surveyRunPicker, runs.map(r => ({
             value: r.id,
             label: `${surveyFmtTime(r.started, true)} · ${r.kept ?? 0}/${r.stops ?? 0} kept`
@@ -7222,7 +7401,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         const entry = runs.find(r => r && r.id === surveyResultId) || null;
         const detail = surveyResultId ? surveyRunDetails.get(surveyResultId) : null;
         if (surveyResultId && !detail) surveyLoadRun(surveyResultId);
-        const key = JSON.stringify([surveyResultId, !!detail, entry, gridUnit]);
+        // A passing failure is shown, not kept: the load retries later.
+        const failed = !detail && surveyResultId ? surveyRunErrors.get(surveyResultId) || "" : "";
+        const key = JSON.stringify([surveyResultId, !!detail, failed, entry, gridUnit]);
         if (surveyRendered.results === key) return;
         surveyRendered.results = key;
         if (!entry) {
@@ -7231,8 +7412,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             surveyResultReceivers.innerHTML = "";
             return;
         }
-        if (detail && detail.error) {
-            surveyResultSummary.textContent = detail.error;
+        const error = (detail && detail.error) || (failed ? `${failed.replace(/[.\s]+$/, "")}. Trying again shortly.` : "");
+        if (error) {
+            surveyResultSummary.textContent = error;
             surveyResultStops.innerHTML = "";
             surveyResultReceivers.innerHTML = "";
             return;
@@ -7352,14 +7534,38 @@ document.addEventListener('DOMContentLoaded', async () => {
         surveyAction(surveySettingsBody({ floor: surveyFloorSel.value }));
     });
 
+    // A failed fit, kept for the alias table: the backend's room match from
+    // its refusal (e.data: rooms, unmatched...) and the aliases it was sent,
+    // which the backend saved all the same.
+    function surveyNoteFitFailure(e, aliases) {
+        const d = (e && e.data) || {};
+        const s = (surveyStatus && surveyStatus.settings) || {};
+        surveyRegError = e.message;
+        // Only a refusal that carries the room match replaces the table. A
+        // request that never got an answer (offline, auth backoff, a proxy's
+        // 502) says nothing about the rooms: keep the table already shown.
+        if (!Array.isArray(d.rooms)) return;
+        surveyRegFail = {
+            rooms: Array.isArray(d.rooms) ? d.rooms.map(String) : null,
+            unmatched: Array.isArray(d.unmatched) ? d.unmatched.map(String) : [],
+            aliases: Object.assign({}, aliases || {}),
+            map_entity: s.map_entity || "",
+            floor: s.floor || "",
+        };
+    }
     async function surveyRegister(aliases) {
-        await surveyAction({
+        const sent = aliases || surveyAliases();
+        const data = await surveyAction({
             action: "register",
-            aliases: aliases || (surveyStatus && surveyStatus.aliases) || {},
+            aliases: sent,
             fix_scale: surveyFixScale.checked,
         }, {
-            onError: (e) => { surveyRegError = e.message; },
-        }).then(data => { if (data) surveyRegError = ""; });
+            onError: (e) => surveyNoteFitFailure(e, sent),
+        });
+        if (data) {
+            surveyRegError = "";
+            surveyRegFail = null;
+        }
     }
     surveyRegisterBtn.addEventListener("click", () => surveyRegister());
     surveyFixScale.addEventListener("change", () => {
@@ -7368,7 +7574,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     surveyRegTable.addEventListener("change", (event) => {
         const sel = event.target.closest('[data-type="surveyalias"]');
         if (!sel) return;
-        const aliases = Object.assign({}, (surveyStatus && surveyStatus.aliases) || {});
+        const aliases = surveyAliases();
         const room = sel.getAttribute("data-room");
         if (sel.value) aliases[room] = sel.value;
         else delete aliases[room];
@@ -7398,7 +7604,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     async function surveyPlacePin(pos) {
         surveySetPinMode(false);
         const round1 = v => Math.round(v * 10) / 10;
-        await surveyAction({ action: "pin", px: [round1(pos.x), round1(pos.y)] });
+        await surveyAction({ action: "pin", px: [round1(pos.x), round1(pos.y)] }, { onError: surveyPinFailed });
+    }
+    // A pin or unpin whose re-fit found too little to stand on: the backend
+    // dropped the fit, so show its room match like a failed Line up, and
+    // fetch the status now rather than show the dropped fit until the poll.
+    function surveyPinFailed(e) {
+        if (!(e && e.data && Array.isArray(e.data.rooms))) return;
+        surveyNoteFitFailure(e, surveyAliases());
+        pollSurvey();
     }
     function surveyToggleSpot(label) {
         const plan = surveyStatus && surveyStatus.plan;
@@ -7413,7 +7627,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!surveyReady) return false;
         const unpin = event.target.closest('[data-type="surveyunpin"]');
         if (unpin) {
-            surveyAction({ action: "unpin", index: Number(unpin.getAttribute("data-index")) });
+            surveyAction({ action: "unpin", index: Number(unpin.getAttribute("data-index")) }, { onError: surveyPinFailed });
             return true;
         }
         return false;
@@ -7510,6 +7724,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     surveyRunPicker.addEventListener("change", () => {
         surveyResultId = surveyRunPicker.value;
+        surveyResultPick = surveyRunActive() ? "run" : "idle";
         if (surveyStatus) renderSurveyResults(surveyStatus);
     });
     surveyDownloadBtn.addEventListener("click", async () => {
@@ -7544,7 +7759,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         const data = await surveyAction({ action: "delete_run", id });
         if (data) {
             surveyRunDetails.delete(id);
-            if (surveyResultId === id) surveyResultId = "";
+            surveyRunErrors.delete(id);
+            surveyRunRetryAt.delete(id);
+            if (surveyResultId === id) {
+                surveyResultId = "";
+                surveyResultPick = "";
+            }
             renderSurvey();
         }
     });

@@ -838,6 +838,7 @@ SURVEY_DEPART_S = 75.0
 SURVEY_ARRIVE_HOLD_S = 10.0    # mid-job the robot can show idle for ~6 s
 SURVEY_MIN_FIXES = 3           # fixes BPS must publish during a stop: is the tag heard?
 SURVEY_FRAME_TOL_M = 0.3       # the robot's map moved: register again
+SURVEY_HOME_BLIND_S = 60.0     # sent home, status unreadable this long after: stop waiting
 
 # Values of the Roborock status sensor (python-roborock RoborockStateCode).
 # The vacuum entity can't be used: it reads "cleaning" during a go-to.
@@ -1143,19 +1144,32 @@ async def _read_position(link, when):
 async def drive_target(link, target, start_mm, opts, emit, say, heard=None):
     """Drive to one target and take a stop there. Returns (outcome, end_mm,
     reason): outcome is "kept", "invalid", "rejected", or "timed_out+" in front
-    of kept/invalid. Raises SurveyAbort to end the whole survey."""
+    of kept/invalid. Raises SurveyAbort to end the whole survey.
+
+    Sets link.goto_pending while a go-to may still be waiting to set off (see
+    _send_home): from the moment it is sent - or fails, since a go-to that
+    timed out may still have been delivered - until the robot is seen
+    travelling, or the departure window is over (not cut short by a dock
+    still busy) and its position is known."""
     unknown_since = [None]
     dwell = opts.dwell
     _status, kind = await _check_robot(link, {"docked", "stopped", "dock_busy", "travel"},
                                        unknown_since, "waiting to set off")
+    # No status ("unknown": a reconnect, or a mode python-roborock can't name)
+    # is waited out, never acted on: the go-to goes out on a status we know.
+    # _check_robot ends the survey ("stopped") if it lasts 2 minutes.
+    while kind == "unknown":
+        await link.sleep(SURVEY_POLL_S)
+        _status, kind = await _check_robot(link, {"docked", "stopped", "dock_busy", "travel"},
+                                           unknown_since, "waiting to set off")
     if kind == "travel":
         # Still finishing the last go-to (a stop it was spoilt by moving
         # leaves it mid-way). Give it time to stop; still moving after that
         # is somebody else's doing.
         say("  the robot is still moving; waiting for it to stop...")
         deadline = link.now() + 90
-        while kind == "travel":
-            if link.now() > deadline:
+        while kind in ("travel", "unknown"):
+            if kind == "travel" and link.now() > deadline:
                 raise SurveyAbort("takeover", "the robot kept moving on its own for 90 s; "
                                               "the survey stops and sends nothing more")
             await link.sleep(SURVEY_POLL_S)
@@ -1164,8 +1178,8 @@ async def drive_target(link, target, start_mm, opts, emit, say, heard=None):
     if kind == "dock_busy":
         say("  the dock is busy; waiting...")
         deadline = link.now() + 300
-        while kind == "dock_busy":
-            if link.now() > deadline:
+        while kind in ("dock_busy", "unknown"):
+            if kind == "dock_busy" and link.now() > deadline:
                 raise SurveyAbort("stopped", "the dock stayed busy for 5 minutes")
             await link.sleep(SURVEY_POLL_S * 2)
             _status, kind = await _check_robot(link, {"docked", "stopped", "dock_busy", "travel"},
@@ -1173,16 +1187,22 @@ async def drive_target(link, target, start_mm, opts, emit, say, heard=None):
         if kind == "travel":
             # A go-to from before the dock phase, setting off late.
             deadline = link.now() + 90
-            while kind == "travel":
-                if link.now() > deadline:
+            while kind in ("travel", "unknown"):
+                if kind == "travel" and link.now() > deadline:
                     raise SurveyAbort("takeover", "the robot kept moving on its own for 90 s; "
                                                   "the survey stops and sends nothing more")
                 await link.sleep(SURVEY_POLL_S)
                 _status, kind = await _check_robot(link, {"docked", "stopped", "travel"},
                                                    unknown_since, "waiting for it to stop")
+    # A stop asked for while nothing slept (the last stop's position read,
+    # the battery read) is honoured here, before a new go-to goes out - not
+    # after. Outside the try: a stop is not "the go-to was refused".
+    await link.sleep(0)
     try:
+        link.goto_pending = True
         await link.goto(target["mm"])
     except Exception as e:  # noqa: BLE001
+        # Still pending: a go-to that timed out may have been delivered.
         raise SurveyAbort("stopped", f"the go-to was refused: {e}") from e
     t_cmd = link.now()
 
@@ -1194,6 +1214,7 @@ async def drive_target(link, target, start_mm, opts, emit, say, heard=None):
                                            unknown_since, "setting off")
         if kind == "travel":
             departed = True
+            link.goto_pending = False
             break
         if kind == "dock_busy":
             # Washing or emptying before it leaves: that time isn't the robot
@@ -1204,6 +1225,12 @@ async def drive_target(link, target, start_mm, opts, emit, say, heard=None):
     if not departed:
         # Never seen travelling: it may have been there already, or ignored us.
         a = await _read_position(link, "checking whether it moved")
+        # Either way the go-to is over: at the target there is nothing left
+        # to do, and one that sat out the whole departure window was refused.
+        # Not if the window ran out with the dock still busy (or no status):
+        # that go-to may yet set off once the dock is done.
+        if kind not in ("dock_busy", "unknown"):
+            link.goto_pending = False
         if math.hypot(a[0] - target["mm"][0], a[1] - target["mm"][1]) > 500:
             say(f"  {target['label']}: the robot didn't set off; skipped")
             return "rejected", a, "didn't set off"
@@ -1279,7 +1306,12 @@ async def _send_home(link, say, attempts=3, wait_s=900):
     """return_to_base, sent again (up to `attempts` times, 30 s apart) while
     the robot still sits stopped: HA drops a command sent while the robot is
     unavailable, and a robot left out sleeps where it is. Waits through
-    status outages; gives up after wait_s and says so.
+    status outages; gives up after wait_s and says so. No status at all
+    ("unknown") gets return_to_base like a stopped robot, and once that is
+    sent, SURVEY_HOME_BLIND_S more without a status ends the wait (False). A
+    robot already on its dock is left there - unless link.goto_pending says
+    a go-to may not have set off yet: then return_to_base goes out to cancel
+    it. True means it was seen docked.
 
     wait_s=0 is the quick way, for a run being cancelled (Home Assistant
     shutting down, Ctrl-C): one look at the status, then return_to_base
@@ -1302,17 +1334,41 @@ async def _send_home(link, say, attempts=3, wait_s=900):
             return True
         say("  COULD NOT SEND IT HOME: send it home from the app.")
         return False
-    sent, last = 0, None
+    sent, last, failed = 0, None, 0
+    # A go-to the robot hasn't acted on yet (a stop pressed moments after it,
+    # or while the dock washes the mop before it leaves): on the dock now,
+    # gone a few seconds later. return_to_base cancels it, and does nothing
+    # to a robot that is simply charging.
+    pending = bool(getattr(link, "goto_pending", False))
     deadline = link.now() + wait_s
+    blind_since = None   # when the status went missing; None while it reads
     while link.now() < deadline:
         kind = _classify(await link.state("status"))
+        if kind == "unknown":
+            blind_since = blind_since if blind_since is not None else link.now()
+        else:
+            blind_since = None
         if kind in ("docked", "dock_busy") and sent:
             say("  docked.")
             return True
         if kind == "fault":
             say("  the robot reports a fault on the way home: check on it.")
             return False
-        if kind == "stopped" and sent < attempts and (last is None or link.now() - last >= 30):
+        # Counted from whichever is later, the send or the moment the status
+        # went missing: one missed poll on a long trip home is no reason to
+        # give up on a robot that is driving back fine.
+        if kind == "unknown" and sent and \
+                link.now() - max(last, blind_since) >= SURVEY_HOME_BLIND_S:
+            # Sent, but no status to see it dock by: waiting out the rest of
+            # wait_s would only keep the run (and its calibration hold) going.
+            say("  return to base sent, but the robot's status can't be read: check that it "
+                "docked, or send it home from the app.")
+            return False
+        # No status ("unknown") is no reason to leave the robot out: sending
+        # return_to_base is right whatever it is doing, and the link refuses
+        # a command to an unavailable vacuum (retried below).
+        if kind in ("stopped", "unknown") and sent < attempts and \
+                (last is None or link.now() - last >= 30):
             try:
                 await link.go_home()
                 sent, last = sent + 1, link.now()
@@ -1320,8 +1376,22 @@ async def _send_home(link, say, attempts=3, wait_s=900):
                 say(f"  return to base failed ({e}); trying again")
                 last = link.now()
         elif kind in ("docked", "dock_busy") and not sent:
-            say("  already on the dock.")
-            return True
+            if not pending:
+                say("  already on the dock.")
+                return True
+            if failed >= attempts:
+                say("  COULD NOT SEND IT HOME, and a go-to may still be waiting: check on the "
+                    "robot, or send it home from the app.")
+                return False
+            if last is None or link.now() - last >= 30:
+                try:
+                    await link.go_home()
+                    sent, last = 1, link.now()
+                    say("  on the dock, but a go-to may still be waiting: return to base sent "
+                        "to cancel it.")
+                except Exception as e:  # noqa: BLE001
+                    failed, last = failed + 1, link.now()
+                    say(f"  return to base failed ({e}); trying again")
         try:
             await link.sleep(SURVEY_POLL_S * 2)
         except SurveyAbort:
@@ -1339,15 +1409,24 @@ async def _send_home_on_cancel(link, say, opts):
     try:
         await _send_home(link, say, attempts=getattr(opts, "home_attempts_on_cancel", 1),
                          wait_s=0)
-    except (Exception, asyncio.CancelledError) as e:  # noqa: BLE001
+    except asyncio.CancelledError:
+        # Cut short while waiting for the reply (Home Assistant stopping):
+        # a Roborock command goes out before its reply is waited for.
+        say("  return_to_base may have been sent; Home Assistant cut the reply short. "
+            "Check that the robot docked, or send it home from the app.")
+    except Exception as e:  # noqa: BLE001
         say(f"  could not send it home ({e!r}): send it home from the app.")
 
 
-async def drive_survey(link, targets, dock_mm, opts, emit, say=print, heard=None, counts=None):
+async def drive_survey(link, targets, dock_mm, opts, emit, say=print, heard=None, counts=None,
+                       result=None):
     """Drive the robot through `targets` (already ordered), one stop each, then
     home. Returns (reason it ended, counts). Sends the robot home on every
     ending except a fault (a person has to look) or a takeover (someone else
-    has it).
+    has it). `result`, when given, is a dict that gets "home_ok": True once
+    the robot was seen back on its dock, False when it couldn't be got home
+    (someone should check on it), None when nothing was sent home the patient
+    way (a fault, a takeover, a cancel).
 
     Two ways to end it from outside. A person's stop is link.sleep raising
     SurveyAbort("stopped", ...) once: an ordinary ending, so the robot goes
@@ -1367,6 +1446,9 @@ async def drive_survey(link, targets, dock_mm, opts, emit, say=print, heard=None
     if counts is None:
         counts = {}
     counts.update({"kept": 0, "invalid": 0, "rejected": 0})
+    if result is None:
+        result = {}
+    result["home_ok"] = None
     streak = {"rejected": 0, "timed_out": 0, "deaf": 0}
     started = link.now()
     here = dock_mm
@@ -1376,6 +1458,9 @@ async def drive_survey(link, targets, dock_mm, opts, emit, say=print, heard=None
     cancelled = False
     try:
         for i, target in enumerate(targets, 1):
+            # A stop asked for while nothing slept (the last stop's position
+            # read) ends the run here, before anything more is read or sent.
+            await link.sleep(0)
             if (link.now() - started) / 60.0 > opts.max_minutes:
                 ended = f"the {opts.max_minutes:g}-minute limit"
                 break
@@ -1422,7 +1507,7 @@ async def drive_survey(link, targets, dock_mm, opts, emit, say=print, heard=None
         elif send_home:
             say("sending the robot home...")
             try:
-                await _send_home(link, say)
+                result["home_ok"] = await _send_home(link, say)
             except asyncio.CancelledError:
                 # Cancelled while waiting for it to dock: it may not have been
                 # sent yet, so one quick go before the cancel goes on up.

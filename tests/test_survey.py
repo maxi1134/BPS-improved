@@ -164,6 +164,7 @@ class World:
         self.sent_at = None
         self.commands = []              # (t, name, args)
         self.vacuum_state = None        # None: follows the robot; "unavailable" forces it
+        self.status_override = None     # what the status sensor reads instead ("unknown")
         self.tag_live = True
         self.noise = (8.0, 0.0)         # BPS puts the tag 0.1 m east of the truth
         self.publish()
@@ -226,7 +227,7 @@ class World:
 
     def publish_states(self):
         st = self.hass.states
-        st.set(STATUS_EID, self.status)
+        st.set(STATUS_EID, self.status_override or self.status)
         st.set("sensor.robo_battery", str(self.battery))
         st.set("sensor.robo_vacuum_error", "none")
         st.set("sensor.robo_dock_dock_error", "ok")
@@ -603,6 +604,26 @@ def test_register_reports_unmatched_rooms_and_pins_refit(tmp_path, monkeypatch):
     asyncio.run(main())
 
 
+def test_an_unpin_that_leaves_too_little_to_fit_says_which_rooms_matched(tmp_path, monkeypatch):
+    # The panel builds its alias table from a refused fit's room match, after
+    # a pin or unpin as after Line up: that refusal must carry it as well.
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.post("settings", vacuum=VAC, tracker=TRACKER)
+        env.hass.states.set(MAP_EID, "x", rooms={1: Room(*_box_mm(ZONES_PX["Kitchen"]), 1, "Kitchen"),
+                                                 2: Room(*_box_mm(ZONES_PX["Salon"]), 2, "Lounge")})
+        assert (await env.post("register"))[0] == 400
+        status, body = await env.post("pin", px=[280, 480])   # one room and a pin: a fit
+        assert status == 200 and body["registration"], body
+        status, body = await env.post("unpin", index=0)
+        assert status == 400 and body["matched"] == 1 and body["unmatched"] == ["Lounge"], body
+        assert body["rooms"] == ["Kitchen", "Lounge"] and "Salon" in body["unmatched_zones"]
+        status, body = await env.get()
+        assert body["registration"] is None and body["pins"] == []
+    asyncio.run(main())
+
+
 # --------------------------------------------------------------------------- #
 # Start refusals
 # --------------------------------------------------------------------------- #
@@ -664,6 +685,33 @@ def test_start_refusals(tmp_path, monkeypatch):
     asyncio.run(main())
 
 
+def test_a_line_up_that_fails_its_own_checks_plans_and_drives_nothing(tmp_path, monkeypatch):
+    # The CLI won't write such a fit without --force; the panel keeps it on
+    # show, but nothing is planned or driven from it.
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.mgr.data["registration"]
+        reg["problems"] = ["a MIRRORED fit matches far better: is the floor plan image flipped?"]
+
+        status, res = await env.post("start")
+        assert status == 400, res
+        assert any("doesn't hold up" in p and "MIRRORED" in p for p in res["problems"]), res
+        status, res = await env.post("preflight")
+        assert status == 200 and res["ok"] is False, res
+
+        status, res = await env.post("plan", per_room=1)
+        assert status == 400, res
+        assert "doesn't hold up" in res["error"] and res["problems"] == reg["problems"], res
+        assert env.mgr.data["plan"] is not None, "a refused plan leaves the old one alone"
+        assert env.mgr.task is None and "goto" not in env.world.names()
+
+        reg["problems"] = []
+        assert (await env.post("plan", per_room=1))[0] == 200
+    asyncio.run(main())
+
+
 def test_spot_selection_for_a_run(tmp_path, monkeypatch):
     env = Env(tmp_path, monkeypatch)
     plan = {"targets": [{"label": label, "mm": [i, i]} for i, label in enumerate("abcd")]}
@@ -697,6 +745,7 @@ def test_two_spot_run_end_to_end(tmp_path, monkeypatch):
         assert body["state"] == "running"
         run_id = body["run"]["id"]
         assert run_id == "20261220-120000" and body["run"]["total"] == 2
+        assert body["run"]["targets"] == ["hall-1", "kitchen-1"]
         # Calibration is held, the marker is down, the shutdown job is in.
         assert cal_mod.calibration_hold(env.hass)["by"] == "robot survey"
         assert env.stored()["active_run"] == run_id
@@ -923,6 +972,438 @@ def test_a_start_that_fails_after_the_hold_leaves_nothing_behind(tmp_path, monke
         assert env.stored()["active_run"] is None and env.stored()["runs"] == []
         assert "goto" not in env.world.names()
     asyncio.run(main())
+
+
+# --- survey review 2 ----------------------------------------------------------
+def test_the_run_view_lists_the_runs_own_targets_a_revisit_included(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        status, body = await env.post("start", max_spots=1, dwell=60, revisit=True)
+        assert status == 200, body
+        assert body["run"]["targets"] == ["hall-1", "hall-1-again"] and body["run"]["total"] == 2
+        await survey.async_shutdown_survey(env.hass)
+    asyncio.run(main())
+
+
+def test_a_stop_while_a_position_read_is_in_flight_sends_no_new_go_to(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        real_call = env.hass.services.async_call
+        reads = []
+
+        async def call(domain, service, service_data=None, **kw):
+            result = await real_call(domain, service, service_data, **kw)
+            if service == "get_vacuum_current_position" and env.mgr.active:
+                reads.append(env.world.t)
+                if len(reads) == 2:      # the read that ends the first stop
+                    status, body = await env.post("stop", user=USER)
+                    assert status == 200 and body["state"] == "stopping"
+            return result
+        env.hass.services.async_call = call
+        await env.post("start", max_spots=2, dwell=60)
+        await env.mgr.task
+        assert env.mgr.run["ended"] == "stopped from the panel"
+        names = env.world.names()
+        assert names.count("goto") == 1 and names.count("go_home") == 1, names
+        assert env.world.status == "charging" and env.stored()["interrupted"] is None
+    asyncio.run(main())
+
+
+def test_a_stop_before_the_first_go_to_sets_off_cancels_it(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch, depart_s=30.0)
+        await env.setup()
+        await env.ready()
+        await env.post("start", max_spots=2, dwell=60)
+        await run_until(lambda: "goto" in env.world.names())
+        assert env.world.status == "charging"          # in, but not set off yet
+        status, body = await env.post("stop", user=USER)
+        assert status == 200 and body["state"] == "stopping"
+        await env.mgr.task
+        assert env.world.names().count("go_home") == 1
+        assert env.world.target is None, "the go-to would have played out after the run"
+        assert env.world.status == "charging" and env.world.pos == list(DOCK)
+        assert not any(line["msg"] == "already on the dock." for line in env.mgr.run["log"])
+        assert env.stored()["interrupted"] is None       # seen docked
+    asyncio.run(main())
+
+
+def test_a_status_that_stays_unknown_ends_the_run_and_offers_to_send_it_home(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        await env.post("start", max_spots=2, dwell=60)
+        run_id = env.mgr.run["id"]
+        await run_until(lambda: env.world.status == "going_to_target")
+        env.world.status_override = "unknown"
+        env.world.publish_states()
+        t_lost = env.world.t
+        await env.mgr.task
+        assert env.mgr.run["ended"].startswith("lost the robot's status for 2 minutes")
+        assert "go_home" in env.world.names()
+        assert env.world.t - t_lost < 400, "no 15 minutes of waiting on a status that never came"
+        assert cal_mod.calibration_hold(env.hass) is None
+        # Sent, never seen docked: the panel offers to send it home again.
+        interrupted = env.stored()["interrupted"]
+        assert interrupted["run_id"] == run_id and interrupted["vacuum"] == VAC
+        assert interrupted["reason"] == "the robot may not have reached its dock"
+        status, body = await env.get()
+        assert body["state"] == "idle" and body["interrupted"]["run_id"] == run_id
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("how", ["reload", "removed", "bps not running", "ha stopping", "stop"])
+def test_a_start_called_off_during_its_dock_read_sends_nothing(tmp_path, monkeypatch, how):
+    real_save = survey.save_survey
+    markers = []
+
+    async def save(hass, payload):
+        markers.append(payload.get("active_run"))
+        await real_save(hass, payload)
+    monkeypatch.setattr(survey, "save_survey", save)
+
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        real_factory = env.mgr.link_factory
+
+        class Link(real_factory):
+            async def position(self):
+                pos = await super().position()
+                if how == "reload":         # unloaded, and set up again at once
+                    await survey.async_shutdown_survey(env.hass, "BPS was unloaded or reloaded")
+                elif how == "removed":
+                    await survey.async_shutdown_survey(env.hass, "BPS was unloaded or reloaded")
+                    env.hass.data.pop("bps_initialized")
+                elif how == "bps not running":  # gone without the survey being told
+                    env.hass.data.pop("bps_initialized")
+                elif how == "ha stopping":
+                    env.hass.is_stopping = True
+                else:                       # Stop, from another tab, while it starts
+                    status, body = await env.post("stop", user=USER)
+                    assert status == 200 and body["state"] == "idle"
+                return pos
+        env.mgr.link_factory = Link
+        status, res = await env.post("start", max_spots=1, dwell=60)
+        assert status == 400 and "the robot was not sent anywhere" in res["error"], res
+        assert not any(markers), "refused right after the dock read: no hold, no marker"
+        assert "goto" not in env.world.names()
+        assert env.mgr.task is None and env.mgr.run is None
+        assert cal_mod.calibration_hold(env.hass) is None
+        assert env.stored()["active_run"] is None and env.stored()["runs"] == []
+        assert env.hass.shutdown_jobs == []
+        # Nothing lingers: the next Start goes.
+        env.mgr.link_factory = real_factory
+        env.hass.data["bps_initialized"] = True
+        env.hass.is_stopping = False
+        status, res = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200 and res["state"] == "running", res
+        await survey.async_shutdown_survey(env.hass)
+    asyncio.run(main())
+
+
+def test_a_start_whose_dock_read_returns_in_ha_stops_first_stage_sends_nothing(tmp_path, monkeypatch):
+    # Home Assistant runs its shutdown jobs before it sets is_stopping, and a
+    # job added after that walk never runs: the watch registered at setup is
+    # what tells a Start in progress.
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await survey.async_setup_survey(env.hass)
+        await env.ready()
+        assert len(env.hass.shutdown_jobs) == 1, "the watch is there while BPS is loaded"
+        real_factory = env.mgr.link_factory
+
+        class Link(real_factory):
+            async def position(self):
+                pos = await super().position()
+                for job in list(env.hass.shutdown_jobs):   # stage 1, is_stopping still False
+                    await job.target()
+                return pos
+        env.mgr.link_factory = Link
+        status, res = await env.post("start", max_spots=1, dwell=60)
+        assert status == 400 and "the robot was not sent anywhere" in res["error"], res
+        assert "goto" not in env.world.names()
+        assert env.mgr.task is None and cal_mod.calibration_hold(env.hass) is None
+        assert env.stored()["active_run"] is None
+    asyncio.run(main())
+
+
+def test_the_stop_watch_comes_and_goes_with_bps(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await survey.async_setup_survey(env.hass)
+        await survey.async_setup_survey(env.hass)
+        assert len(env.hass.shutdown_jobs) == 1, "set up twice, watched once"
+        await survey.async_shutdown_survey(env.hass, "BPS was unloaded or reloaded")
+        assert env.hass.shutdown_jobs == []
+        await survey.async_setup_survey(env.hass)
+        assert len(env.hass.shutdown_jobs) == 1
+        await env.ready()
+        assert (await env.post("start", max_spots=1, dwell=60))[0] == 200, "a reload stops nothing for good"
+        await survey.async_shutdown_survey(env.hass)
+    asyncio.run(main())
+
+
+def test_an_unload_during_the_launch_is_seen_before_the_first_command(tmp_path, monkeypatch):
+    real_save = survey.save_survey
+    fired = []
+
+    async def save(hass, payload):
+        await real_save(hass, payload)
+        if payload.get("active_run") and not fired:
+            # The marker save, after the hold: unloaded right there.
+            fired.append(cal_mod.calibration_hold(hass))
+            await survey.async_shutdown_survey(hass, "BPS was unloaded or reloaded")
+    monkeypatch.setattr(survey, "save_survey", save)
+
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        status, res = await env.post("start", max_spots=1, dwell=60)
+        assert fired and fired[0] is not None, "the hold was taken before the marker"
+        assert status == 400 and "the robot was not sent anywhere" in res["error"], res
+        assert "goto" not in env.world.names()
+        assert env.mgr.task is None and env.mgr.run is None
+        assert cal_mod.calibration_hold(env.hass) is None
+        assert env.stored()["active_run"] is None and env.stored()["runs"] == []
+        assert env.hass.shutdown_jobs == []
+    asyncio.run(main())
+
+
+def _hold_final_scoring(env):
+    """Park the run in _finish, at its final scoring: (gate to let it go on,
+    list that fills once it is parked)."""
+    gate, parked = asyncio.Event(), []
+    real = env.hass.async_add_executor_job
+
+    async def executor(func, *args):
+        if func is survey._score and env.mgr.run is not None and env.mgr.run["finished"]:
+            parked.append(True)
+            await gate.wait()
+        return await real(func, *args)
+    env.hass.async_add_executor_job = executor
+    return gate, parked
+
+
+def test_a_cancel_during_the_final_bookkeeping_still_clears_the_marker(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        _gate, parked = _hold_final_scoring(env)
+        await env.post("start", max_spots=1, dwell=60)
+        run_id = env.mgr.run["id"]
+        await run_until(lambda: parked)
+        task = env.mgr.task
+        task.cancel()                      # Home Assistant's last cancel at shutdown
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled(), "the cancel goes on up"
+        stored = env.stored()
+        assert stored["active_run"] is None, "a marker left behind reads as a restart mid-run"
+        assert stored["runs"][0]["id"] == run_id and stored["runs"][0]["ended"] == "all spots done"
+        assert stored["runs"][0]["ended_at"] is not None and stored["interrupted"] is None
+        assert env.hass.shutdown_jobs == []
+        assert cal_mod.calibration_hold(env.hass) is None
+        assert (tmp_path / ".storage" / "bps_survey_runs" / f"{run_id}.json").exists()
+    asyncio.run(main())
+
+
+def test_an_unload_waits_for_a_run_that_is_already_finishing(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        gate, parked = _hold_final_scoring(env)
+        await env.post("start", max_spots=1, dwell=60)
+        run_id = env.mgr.run["id"]
+        await run_until(lambda: parked)
+        unload = asyncio.create_task(survey.async_shutdown_survey(env.hass, "BPS was unloaded"))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert not env.mgr.task.done(), "waited for, not cancelled"
+        gate.set()
+        await unload
+        assert env.mgr.task.done() and not env.mgr.task.cancelled()
+        stored = env.stored()
+        summary = stored["runs"][0]
+        assert summary["id"] == run_id and summary["ended"] == "all spots done"
+        assert summary["summary"]["error_median"] == pytest.approx(0.1, abs=0.02), "scored"
+        assert stored["active_run"] is None and stored["interrupted"] is None
+        assert (tmp_path / ".storage" / "bps_survey_runs" / f"{run_id}.json").exists()
+    asyncio.run(main())
+
+
+def test_a_cancel_during_the_final_save_lets_that_save_land(tmp_path, monkeypatch):
+    real_save = survey.save_survey
+    hold = {}
+
+    async def save(hass, payload):
+        mgr = hold.get("mgr")
+        run = mgr.run if mgr is not None else None
+        if run is not None and run["finished"] and payload.get("active_run") is None \
+                and not hold.get("parked"):
+            hold["parked"] = True           # the run's last save, marker cleared
+            await hold["gate"].wait()
+        await real_save(hass, payload)
+    monkeypatch.setattr(survey, "save_survey", save)
+
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        hold.update(mgr=env.mgr, gate=asyncio.Event())
+        await env.post("start", max_spots=1, dwell=60)
+        run_id = env.mgr.run["id"]
+        await run_until(lambda: hold.get("parked"))
+        task = env.mgr.task
+        task.cancel()                       # Home Assistant's last cancel, mid-save
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled(), "the cancel goes on up"
+        # The rest of the bookkeeping still ran...
+        assert (tmp_path / ".storage" / "bps_survey_runs" / f"{run_id}.json").exists()
+        assert env.hass.shutdown_jobs == []
+        # ...and the save itself wasn't cut: it lands once its write is done.
+        hold["gate"].set()
+        await run_until(lambda: env.stored()["active_run"] is None, limit=1000)
+        summary = env.stored()["runs"][0]
+        assert summary["id"] == run_id and summary["ended"] == "all spots done"
+    asyncio.run(main())
+
+
+def test_a_cancel_during_the_raw_file_write_still_removes_the_shutdown_job(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        gate, parked = asyncio.Event(), []
+        real = env.hass.async_add_executor_job
+
+        async def executor(func, *args):
+            if getattr(func, "__func__", None) is survey.SurveyManager._write_raw:
+                parked.append(True)
+                await gate.wait()
+            return await real(func, *args)
+        env.hass.async_add_executor_job = executor
+        await env.post("start", max_spots=1, dwell=60)
+        run_id = env.mgr.run["id"]
+        await run_until(lambda: parked)
+        task = env.mgr.task
+        task.cancel()                       # Home Assistant's last cancel, mid-write
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled(), "the cancel goes on up"
+        assert env.hass.shutdown_jobs == [], "a stale shutdown job would outlive the run"
+        stored = env.stored()
+        assert stored["active_run"] is None and stored["runs"][0]["id"] == run_id
+    asyncio.run(main())
+
+
+def test_a_floor_gone_by_the_time_the_hold_is_taken_refuses_the_start(tmp_path, monkeypatch):
+    from bps.storage import BPS_FILE_LOCK, get_bps_data_for_edit
+
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        real_factory = env.mgr.link_factory
+        renamed = []
+
+        class Link(real_factory):
+            async def position(self):
+                pos = await super().position()
+                if not renamed:
+                    # The floor renamed in Map & Setup during Start's dock
+                    # read: after preflight's snapshot, before the run's own.
+                    renamed.append(True)
+                    async with BPS_FILE_LOCK:
+                        coords = get_bps_data_for_edit(env.hass)
+                        coords["floor"][0]["name"] = "Elsewhere"
+                        await bps.save_bps_data(env.hass, coords)
+                return pos
+        env.mgr.link_factory = Link
+        status, res = await env.post("start", max_spots=1, dwell=60)
+        assert renamed
+        assert status == 400 and "Floor 'F' is gone from the BPS layout" in res["error"], res
+        assert "goto" not in env.world.names()
+        assert env.mgr.task is None and env.mgr.run is None
+        assert cal_mod.calibration_hold(env.hass) is None
+        assert env.stored()["active_run"] is None and env.stored()["runs"] == []
+        assert env.hass.shutdown_jobs == []
+    asyncio.run(main())
+
+
+def test_an_apply_landing_before_the_hold_is_in_the_runs_snapshot(tmp_path, monkeypatch):
+    from bps.storage import BPS_FILE_LOCK, get_bps_data_for_edit
+
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        real_factory = env.mgr.link_factory
+        applied = []
+
+        class Link(real_factory):
+            async def position(self):
+                pos = await super().position()
+                if not applied:
+                    # An auto apply, during Start's dock read: after preflight's
+                    # snapshot, before the hold.
+                    applied.append(True)
+                    async with BPS_FILE_LOCK:
+                        coords = get_bps_data_for_edit(env.hass)
+                        for rx in coords["floor"][0]["receivers"]:
+                            rx["correction"] = 0.8
+                        await bps.save_bps_data(env.hass, coords)
+                return pos
+        env.mgr.link_factory = Link
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200, body
+        header = env.mgr.run["header"]
+        assert header["layout"]["floors"]["F"]["receivers"]["probe_a"]["correction"] == 0.8
+        assert header["corrections_hash"] == env.mgr._corrections_now()
+        await env.mgr.task
+        summary = env.stored()["runs"][0]
+        assert summary["changed_mid_run"] is False, "nothing changed while it ran"
+        assert summary["summary"]["ratios"]["probe_a"]["correction"] == 0.8
+    asyncio.run(main())
+
+
+def test_a_start_cancelled_in_the_holds_barrier_releases_the_hold(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        lock = asyncio.Lock()               # this loop's own: the barrier waits on it
+        monkeypatch.setattr(cal_mod, "BPS_FILE_LOCK", lock)
+        await lock.acquire()                # an apply (or a panel save) is writing
+        start = asyncio.create_task(env.post("start", max_spots=1, dwell=60))
+        await run_until(lambda: cal_mod.calibration_hold(env.hass) is not None)
+        start.cancel()                      # the browser went away: HA cancels the handler
+        with pytest.raises(asyncio.CancelledError):
+            await start
+        lock.release()
+        assert cal_mod.calibration_hold(env.hass) is None
+        assert env.mgr.task is None and "goto" not in env.world.names()
+        assert env.stored()["active_run"] is None and env.stored()["runs"] == []
+    asyncio.run(main())
+
+
+def test_calibration_errors_keep_their_own_message(tmp_path):
+    hass = make_hass(tmp_path)
+    res = asyncio.run(cal_mod.BPSCalibrationAPI().post(_CalReq(hass, {"action": "start", "floor": "F"})))
+    assert res.status == 400 and res.json_body["error"] == "No BPS data saved yet.", res.json_body
+    assert res.json_body["state"] == "idle"          # the status still comes with it
 
 
 def test_json_safe_output():
@@ -1219,13 +1700,14 @@ PANEL_STATUS = {
     }),
     "pins": [{"mm": "pt", "px": "pt"}],
     "aliases": Each("str"),
-    "plan": Maybe({"targets": [{"label": "str", "px": "pt"}], "disabled": ["str"],
+    "plan": Maybe({"created": "num", "targets": [{"label": "str", "px": "pt"}], "disabled": ["str"],
                    "dock_px": "pt?", "dock_mm": "pt?", "tour_m": "num",
                    "skipped": [{"zone": "str", "why": "str"}]}),
     "calibration_hold": "bool",
     "interrupted": Maybe({"started": "num?", "vacuum": "str?", "reason": "str?"}),
     "run": Maybe({
-        "label": "str?", "index": "int", "total": "int", "phase": "str", "tracker": "str",
+        "label": "str?", "index": "int", "total": "int", "targets": ["str"], "phase": "str",
+        "tracker": "str",
         "floor": "str", "started": "num", "ended": "str?", "changed_mid_run": "bool",
         "counts": COUNTS, "log": [{"t": "num", "msg": "str"}],
         "robot": {"status": "str?", "battery": "num?", "px": "pt?", "read_at": "num?"},

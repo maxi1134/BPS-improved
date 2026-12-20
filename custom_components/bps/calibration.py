@@ -1112,6 +1112,7 @@ class BPSCalibrationAPI(HomeAssistantView):
             else:
                 return web.json_response({"error": f"Unknown action {action!r}"}, status=400)
         except ValueError as e:
-            return web.json_response({"error": str(e), **_status_payload(cal)}, status=400)
+            # The message last: the status payload carries an "error" of its own.
+            return web.json_response({**_status_payload(cal), "error": str(e)}, status=400)
 
         return web.json_response(_status_payload(cal))
