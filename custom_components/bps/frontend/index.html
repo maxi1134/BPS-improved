@@ -386,18 +386,29 @@
                         <div class="bps-section-head">
                             <h3>Line up the map</h3>
                             <span class="tooltip">❓
-                                <span class="tooltip-text">Fits the robot's map onto the floor plan by matching its rooms to BPS zones of the same name. A room named differently in the two places gets a zone picked from its row. Pins add exact points: put the robot somewhere, click Add a pin, then click where it is on the map.</span>
+                                <span class="tooltip-text">Fits the robot's map onto the floor plan by matching its rooms to BPS zones of the same name. A room named differently in the two places gets a zone picked from its row. Pins add exact points: put the robot somewhere, click Add a pin, then click where it is on the map. Rotation and Scale hold the turn or the size at a value you type, when the rooms alone get it a little off.</span>
                             </span>
                         </div>
                         <div class="bps-btnrow">
                             <button type="button" id="surveyRegister" class="bps-btn bps-btn-primary">Line up</button>
                             <button type="button" id="surveyPinMode" class="bps-btn bps-btn-outline">Add a pin</button>
-                            <label class="bps-switch" title="Hold the floor's own scale and fit the rotation only">
+                            <label class="bps-switch" title="Hold the floor's own scale (Scale ×1) and fit the rest">
                                 <input type="checkbox" id="surveyFixScale">
                                 <span class="bps-slider"></span>
                                 <span>Keep the floor's scale</span>
                             </label>
                         </div>
+                        <div class="bps-field-row bps-survey-nums bps-survey-fit">
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveyRotation">Rotation (°)</label>
+                                <input type="number" id="surveyRotation" class="bps-input" step="0.1" placeholder="auto">
+                            </div>
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveyScale">Scale (×)</label>
+                                <input type="number" id="surveyScale" class="bps-input" min="0.5" max="2" step="0.001" placeholder="auto">
+                            </div>
+                        </div>
+                        <div class="bps-survey-fit-hint">Leave empty to let the rooms decide; type a value to hold it, and the rest is fitted around it.</div>
                         <div id="surveyRegStatus" class="bps-calib-status"></div>
                         <div id="surveyRegProblems"></div>
                         <div id="surveyRegTable"></div>

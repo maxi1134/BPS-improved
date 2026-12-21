@@ -210,11 +210,14 @@ def _true_reg(rot_deg=30.0, px_per_m=FLOOR_SCALE, shift=(400.0, 900.0), flip=Tru
     return {"a": [a.real, a.imag], "b": list(shift), "flip": flip}
 
 
-def _rooms_and_zones(reg, names=("Kitchen", "Salon", "Bedroom", "Bathroom", "Hallway")):
+ROOM_CENTRES = [(20000, 21000), (26000, 21500), (23000, 25500), (28500, 26000), (20500, 26500)]
+
+
+def _rooms_and_zones(reg, names=("Kitchen", "Salon", "Bedroom", "Bathroom", "Hallway"),
+                     centres=ROOM_CENTRES):
     """Robot room boxes (mm) and the BPS zones they map onto through `reg`
     (square rooms, so box centre = centroid on both sides)."""
     rooms, zones = {}, []
-    centres = [(20000, 21000), (26000, 21500), (23000, 25500), (28500, 26000), (20500, 26500)]
     for i, (name, (cx, cy)) in enumerate(zip(names, centres)):
         rooms[str(i + 1)] = {"x0": cx - 1500, "y0": cy - 1200, "x1": cx + 1500, "y1": cy + 1200,
                              "number": i + 1, "name": name}
@@ -278,6 +281,301 @@ def test_too_few_rooms_cannot_be_checked():
     pairs, _, _ = ev.match_rooms(rooms, zones)
     assert any("3 or more" in p for p in ev.registration_problems(ev.registration_report(pairs, FLOOR_SCALE)))
     assert ev.registration_problems(None)  # nothing to fit at all
+
+
+# --- holding the rotation and/or the scale ----------------------------------
+def _noisy_pairs(reg=None):
+    """Five weighted pairs that no similarity fits exactly."""
+    reg = reg or _true_reg(rot_deg=-2.0)
+    noise = [(6.0, -4.0), (-3.0, 7.0), (5.0, 2.0), (-8.0, -3.0), (1.0, -5.0)]
+    weights = [1.0, 1.0, 2.0, 1.0, 4.0]
+    out = []
+    for i, ((cx, cy), (dx, dy), w) in enumerate(zip(ROOM_CENTRES, noise, weights)):
+        x, y = ev.apply_registration(reg, (cx, cy))
+        out.append({"name": f"p{i}", "mm": (float(cx), float(cy)), "px": (x + dx, y + dy), "weight": w})
+    return out
+
+
+def _weighted_means(pairs):
+    ws = [p["weight"] for p in pairs]
+    zm = sum(w * ev._robot_complex(p["mm"], True) for w, p in zip(ws, pairs)) / sum(ws)
+    pm = sum(w * complex(*p["px"]) for w, p in zip(ws, pairs)) / sum(ws)
+    return zm, pm
+
+
+def _cost(pairs, a, b):
+    return sum(p["weight"] * abs(complex(*p["px"]) - a * ev._robot_complex(p["mm"], True) - b) ** 2
+               for p in pairs)
+
+
+def _floor(reg, centres=ROOM_CENTRES):
+    rooms, zones = _rooms_and_zones(reg, centres=centres)
+    return {"scale": FLOOR_SCALE, "zones": zones}, rooms
+
+
+@pytest.mark.parametrize("held_deg", [-1.6, 8.0])
+def test_a_held_rotation_is_exact_and_the_rest_is_the_least_squares_fit(held_deg):
+    pairs = _noisy_pairs()
+    theta = math.radians(held_deg)
+    reg = ev.fit_similarity(pairs, rotation=theta)
+    a, b = complex(*reg["a"]), complex(*reg["b"])
+    assert cmath.phase(a) == pytest.approx(theta, abs=1e-12)
+    best = _cost(pairs, a, b)
+    # The shift is the weighted least-squares one: weighted residuals sum to nothing.
+    resid = sum(p["weight"] * (complex(*p["px"]) - a * ev._robot_complex(p["mm"], True) - b)
+                for p in pairs)
+    assert abs(resid) < 1e-6
+    for db in (0.5, -0.5, 0.5j, -0.5j):
+        assert _cost(pairs, a, b + db) > best
+    # So is the scale along the held angle: the cost, a parabola in the
+    # scale (the shift following it), has its vertex right there.
+    zm, pm = _weighted_means(pairs)
+    s, turn, h = abs(a), a / abs(a), abs(a) * 0.01
+
+    def cost_at(scale):
+        return _cost(pairs, scale * turn, pm - scale * turn * zm)
+    lo, mid, hi = cost_at(s - h), cost_at(s), cost_at(s + h)
+    vertex = s - h * (hi - lo) / (2.0 * (hi - 2.0 * mid + lo))
+    assert vertex == pytest.approx(s, rel=1e-9)
+    assert lo > mid < hi
+    # Held at the free fit's own angle, it is the free fit.
+    free = ev.fit_similarity(pairs)
+    assert _cost(pairs, complex(*free["a"]), complex(*free["b"])) < best
+    same = ev.fit_similarity(pairs, rotation=cmath.phase(complex(*free["a"])))
+    assert same["a"] == pytest.approx(free["a"], rel=1e-12) and same["b"] == pytest.approx(free["b"])
+
+
+def test_a_held_scale_is_kept_and_not_judged_against_the_floors():
+    info, rooms = _floor(_true_reg(rot_deg=-2.0, px_per_m=FLOOR_SCALE * 1.25))
+    free = ev.register_floor(info, rooms, floor_name="F", map_entity=None)
+    assert any("px/m" in p for p in free["problems"]), "the floor's scale looks 25% off"
+    held = ev.register_floor(info, rooms, scale_ratio=1.25, floor_name="F", map_entity=None)
+    assert held["scale_ratio"] == pytest.approx(1.25, rel=1e-12)
+    assert held["px_per_m"] == pytest.approx(FLOOR_SCALE * 1.25)
+    assert held["rotation_deg"] == pytest.approx(-2.0) and held["rms_m"] < 1e-6
+    assert held["problems"] == [], "a scale the user holds is not a problem with the floor's"
+    assert (held["scale_set"], held["fixed_scale"], held["rotation_set"]) == (True, True, False)
+    # A held scale that is wrong still fails the fit's own checks.
+    wrong = ev.register_floor(info, rooms, scale_ratio=1.0, floor_name="F", map_entity=None)
+    assert any("RMS" in p for p in wrong["problems"]), wrong["problems"]
+    # fix_scale is a held 1.0, and a ratio given wins over it.
+    fixed = ev.register_floor(info, rooms, fix_scale=True, floor_name="F", map_entity=None)
+    assert fixed["a"] == pytest.approx(wrong["a"]) and fixed["scale_set"] is True
+    both = ev.register_floor(info, rooms, fix_scale=True, scale_ratio=1.25, floor_name="F",
+                             map_entity=None)
+    assert both["a"] == pytest.approx(held["a"])
+
+
+def test_rotation_and_scale_both_held_fit_the_shift_alone():
+    pairs = _noisy_pairs()
+    theta, scale = math.radians(3.0), 0.085
+    reg = ev.fit_similarity(pairs, scale=scale, rotation=theta)
+    a, b = complex(*reg["a"]), complex(*reg["b"])
+    assert reg["a"] == pytest.approx([scale * math.cos(theta), scale * math.sin(theta)], abs=1e-15)
+    zm, pm = _weighted_means(pairs)
+    assert abs(b - (pm - a * zm)) < 1e-9
+    # Held at the truth, it is the truth.
+    true = _true_reg(rot_deg=-2.0)
+    info, rooms = _floor(true)
+    reg = ev.register_floor(info, rooms, rotation_deg=-2.0, scale_ratio=1.0, floor_name="F",
+                            map_entity=None)
+    assert reg["a"] == pytest.approx(true["a"], abs=1e-15) and reg["b"] == pytest.approx(true["b"])
+    assert reg["rms_m"] < 1e-6 and reg["problems"] == []
+    assert (reg["rotation_set"], reg["scale_set"]) == (True, True)
+
+
+def test_leave_one_out_refits_hold_what_the_fit_holds():
+    pairs = _noisy_pairs()
+    free = ev.registration_report(pairs, FLOOR_SCALE)
+    for hold in ({"rotation": math.radians(-1.6)}, {"scale": 0.083},
+                 {"rotation": math.radians(-1.6), "scale": 0.083}):
+        rep = ev.registration_report(pairs, FLOOR_SCALE, **hold)
+        for i, row in enumerate(rep["pairs"]):
+            sub = ev.fit_similarity(pairs[:i] + pairs[i + 1:], **hold)
+            q = ev.apply_registration(sub, pairs[i]["mm"])
+            want = math.hypot(q[0] - pairs[i]["px"][0], q[1] - pairs[i]["px"][1]) / FLOOR_SCALE
+            assert row["loo_m"] == pytest.approx(want, rel=1e-12), (hold, i)
+        assert [r["loo_m"] for r in rep["pairs"]] != pytest.approx([r["loo_m"] for r in free["pairs"]])
+
+
+def test_a_rotation_held_the_wrong_way_round_is_refused_with_the_rooms_angle():
+    info, rooms = _floor(_true_reg(rot_deg=-2.0))
+    with pytest.raises(ValueError) as err:
+        ev.register_floor(info, rooms, rotation_deg=178.0, floor_name="F", map_entity=None)
+    assert not isinstance(err.value, ev.RegistrationError), "there is a fit, just not at that angle"
+    assert str(err.value) == ("the rotation you set turns the map the wrong way round: "
+                              "the rooms say about -2.0 deg")
+    pairs, _, _ = ev.match_rooms(rooms, info["zones"])
+    assert ev.fit_similarity(pairs, rotation=math.radians(178.0)) is None
+    # The scale held too, there is a transform (a bad one): judged, not refused.
+    both = ev.register_floor(info, rooms, rotation_deg=178.0, scale_ratio=1.0, floor_name="F",
+                             map_entity=None)
+    assert any("RMS" in p for p in both["problems"])
+    # Too little to fit is still that, angle held or not.
+    with pytest.raises(ev.RegistrationError):
+        ev.register_floor(info, {"1": rooms["1"]}, rotation_deg=178.0, floor_name="F", map_entity=None)
+    # Rooms a hair below square read "about 0.0 deg", not "-0.0".
+    info, rooms = _floor(_true_reg(rot_deg=-0.03))
+    with pytest.raises(ValueError, match=r"the rooms say about 0\.0 deg$"):
+        ev.register_floor(info, rooms, rotation_deg=180.0, floor_name="F", map_entity=None)
+
+
+def test_holds_are_checked_and_the_rotation_normalised():
+    for value, want in ((0, 0.0), (-1.6, -1.6), (180, 180.0), (-180, 180.0), (190, -170.0),
+                        (-190, 170.0), (363, 3.0), (-540, 180.0)):
+        assert ev.held_rotation_deg(value) == pytest.approx(want), value
+    assert ev.held_rotation_deg(None) is None and ev.held_scale_ratio(None) is None
+    assert math.copysign(1.0, ev.held_rotation_deg(-0.0)) == 1.0, "no -0 on show"
+    for bad in (float("nan"), float("inf"), -float("inf"), 10 ** 400):
+        with pytest.raises(ValueError, match="finite"):
+            ev.held_rotation_deg(bad)
+    for bad in (True, "5", [5]):
+        with pytest.raises(ValueError, match="must be a number"):
+            ev.held_rotation_deg(bad)
+    assert ev.held_scale_ratio(0.5) == 0.5 and ev.held_scale_ratio(2) == 2.0
+    for bad in (0.49, 2.01, 0, -1, float("nan"), float("inf"), 10 ** 400):
+        with pytest.raises(ValueError, match="between 0.5 and 2"):
+            ev.held_scale_ratio(bad)
+    for bad in (True, "1"):
+        with pytest.raises(ValueError, match="must be a number"):
+            ev.held_scale_ratio(bad)
+    info, rooms = _floor(_true_reg(rot_deg=-2.0))
+    for hold in ({"rotation_deg": float("nan")}, {"scale_ratio": 3.0}, {"scale_ratio": True}):
+        with pytest.raises(ValueError) as err:
+            ev.register_floor(info, rooms, floor_name="F", map_entity=None, **hold)
+        assert not isinstance(err.value, ev.RegistrationError)
+    # 358 degrees is -2: the same fit.
+    a = ev.register_floor(info, rooms, rotation_deg=358.0, floor_name="F", map_entity=None)
+    b = ev.register_floor(info, rooms, rotation_deg=-2.0, floor_name="F", map_entity=None)
+    assert a["a"] == pytest.approx(b["a"]) and a["rotation_deg"] == pytest.approx(-2.0)
+
+
+# Rooms nearly in a row: mirrored, they fit nearly as well as they really do.
+ROW_CENTRES = [(20000, 21000), (23500, 21400), (27000, 21000), (30500, 21400), (34000, 21000)]
+
+
+def test_a_held_rotation_cannot_fake_a_mirrored_floor_plan():
+    info, rooms = _floor(_true_reg(rot_deg=-2.0), centres=ROW_CENTRES)
+    for hold in ({"rotation_deg": 15.0}, {"rotation_deg": 15.0, "scale_ratio": 1.0},
+                 {"rotation_deg": 178.0, "scale_ratio": 1.0}):
+        reg = ev.register_floor(info, rooms, floor_name="F", map_entity=None, **hold)
+        pairs, _, _ = ev.match_rooms(rooms, info["zones"], zone_point=reg["zone_point"])
+        scale = FLOOR_SCALE * hold["scale_ratio"] / 1000.0 if "scale_ratio" in hold else None
+        mirrored = ev.registration_report(pairs, FLOOR_SCALE, flip=False, scale=scale)
+        assert mirrored["rms_m"] < 0.5 * reg["rms_m"], "next to the held fit, mirrored looks better"
+        assert any("RMS" in p for p in reg["problems"]), "the held angle is bad, and that blocks"
+        assert not any("MIRRORED" in p for p in reg["problems"]), (hold, reg["problems"])
+    # A floor plan that really is mirrored is still caught, angle held or not.
+    info, rooms = _floor(_true_reg(rot_deg=-2.0, flip=False), centres=ROW_CENTRES)
+    for hold in ({}, {"rotation_deg": -2.0}, {"rotation_deg": 10.0},
+                 {"rotation_deg": -2.0, "scale_ratio": 1.0}):
+        reg = ev.register_floor(info, rooms, floor_name="F", map_entity=None, **hold)
+        assert any("MIRRORED" in p for p in reg["problems"]), hold
+
+
+def test_a_held_scale_cannot_fake_a_mirrored_floor_plan():
+    # The flip check fits normal and mirrored with nothing held: next to the
+    # held fit a wrong scale made bad, the mirrored one would look better.
+    for true_ratio, held in ((1.25, 1.0), (0.8, 1.0), (1.0, 1.3)):
+        info, rooms = _floor(_true_reg(rot_deg=-2.0, px_per_m=FLOOR_SCALE * true_ratio),
+                             centres=ROW_CENTRES)
+        reg = ev.register_floor(info, rooms, scale_ratio=held, floor_name="F", map_entity=None)
+        pairs, _, _ = ev.match_rooms(rooms, info["zones"], zone_point=reg["zone_point"])
+        free_mirror = ev.registration_report(pairs, FLOOR_SCALE, flip=False)
+        assert free_mirror["rms_m"] < 0.5 * reg["rms_m"], "mirrored with its own scale looks better"
+        assert any("RMS" in p for p in reg["problems"]), "the held scale is bad, and that blocks"
+        assert not any("MIRRORED" in p for p in reg["problems"]), (true_ratio, held, reg["problems"])
+    # A floor plan that really is mirrored is still caught with the scale held.
+    info, rooms = _floor(_true_reg(rot_deg=-2.0, flip=False), centres=ROW_CENTRES)
+    reg = ev.register_floor(info, rooms, scale_ratio=1.0, floor_name="F", map_entity=None)
+    assert any("MIRRORED" in p for p in reg["problems"])
+
+
+def test_a_held_scale_cannot_hide_a_mirrored_floor_plan():
+    # Three rooms nearly in a row on a floor plan drawn mirrored. Both sides
+    # of the flip check holding a scale a few percent off, the true
+    # (mirrored) fit picked up the scale error and no longer beat the normal
+    # one by half: the only problem went, and Plan/Start with it.
+    centres = [(20000, 21000), (26000, 21600), (31000, 21500)]
+    info, rooms = _floor(_true_reg(rot_deg=-2.0, flip=False), centres=centres)
+    free = ev.register_floor(info, rooms, floor_name="F", map_entity=None)
+    assert any("MIRRORED" in p for p in free["problems"]), free["problems"]
+    for hold in ({"scale_ratio": 0.95}, {"scale_ratio": 1.05}, {"scale_ratio": 1.0},
+                 {"rotation_deg": -2.0}, {"rotation_deg": -2.0, "scale_ratio": 0.95},
+                 {"rotation_deg": 3.0, "scale_ratio": 1.05}):
+        reg = ev.register_floor(info, rooms, floor_name="F", map_entity=None, **hold)
+        assert any("MIRRORED" in p for p in reg["problems"]), (hold, reg["problems"])
+    # The verdict is the rooms' own, whatever is held: next to the held fit's
+    # own scale the mirrored fit is no better by half, and it is flagged anyway.
+    reg = ev.register_floor(info, rooms, scale_ratio=0.95, floor_name="F", map_entity=None)
+    pairs, _, _ = ev.match_rooms(rooms, info["zones"], zone_point=reg["zone_point"])
+    held_mirror = ev.registration_report(pairs, FLOOR_SCALE, flip=False,
+                                         scale=FLOOR_SCALE * 0.95 / 1000.0)
+    assert held_mirror["rms_m"] >= 0.5 * reg["rms_m"]
+
+
+def test_fit_free_is_the_fit_with_nothing_held():
+    info, rooms = _floor(_true_reg(rot_deg=-2.0))
+    free = ev.register_floor(info, rooms, floor_name="F", map_entity=None)
+    assert free["fit_free"] == {"rotation_deg": free["rotation_deg"],
+                                "scale_ratio": free["scale_ratio"], "rms_m": free["rms_m"]}
+    assert (free["rotation_set"], free["scale_set"], free["fixed_scale"]) == (False, False, False)
+    held = ev.register_floor(info, rooms, rotation_deg=-1.6, scale_ratio=1.02, floor_name="F",
+                             map_entity=None)
+    assert held["rotation_deg"] == pytest.approx(-1.6) and held["scale_ratio"] == pytest.approx(1.02)
+    assert held["fit_free"]["rotation_deg"] == pytest.approx(-2.0)
+    assert held["fit_free"]["scale_ratio"] == pytest.approx(1.0)
+    assert held["fit_free"]["rms_m"] < 1e-6 < held["rms_m"]
+    # Nothing free to fit (two pins on one floor spot): null, and the held fit still stands.
+    pins = [{"mm": [20000, 21000], "px": [100, 100]}, {"mm": [25000, 21000], "px": [100, 100]}]
+    both = ev.register_floor({"scale": FLOOR_SCALE, "zones": []}, {}, pins=pins, rotation_deg=0,
+                             scale_ratio=1.0, floor_name="F", map_entity=None)
+    assert both["fit_free"] is None and both["a"] == pytest.approx([0.08, 0.0])
+
+
+# A long house like the owner's: ten rooms over 17 m x 3.6 m, each zone drawn
+# 0.5 m off its room, the robot's map truly turned -1.6 deg; the rooms alone
+# say about -2.14 deg.
+HOUSE_X = [20000, 21900, 23800, 25700, 27600, 29400, 31300, 33200, 35100, 37000]
+HOUSE_Y = [22100, 24600, 21000, 23900, 22300, 24200, 21400, 23500, 21900, 24400]
+HOUSE_NOISE_DEG = [285, 20, 290, 50, 105, 250, 55, 260, 315, 150]
+
+
+def _long_house(px_per_m):
+    reg = _true_reg(rot_deg=-1.6, px_per_m=px_per_m, shift=(150.0, 420.0))
+    rooms, zones = {}, []
+    for i, (cx, cy, deg) in enumerate(zip(HOUSE_X, HOUSE_Y, HOUSE_NOISE_DEG)):
+        name = f"Room {i + 1}"
+        rooms[str(i + 1)] = {"x0": cx - 1500, "y0": cy - 1200, "x1": cx + 1500, "y1": cy + 1200,
+                             "number": i + 1, "name": name}
+        dx, dy = 500 * math.cos(math.radians(deg)), 500 * math.sin(math.radians(deg))
+        corners = [(cx - 1500 + dx, cy - 1200 + dy), (cx + 1500 + dx, cy - 1200 + dy),
+                   (cx + 1500 + dx, cy + 1200 + dy), (cx - 1500 + dx, cy + 1200 + dy)]
+        zones.append({"name": name, "cords": [ev.apply_registration(reg, c) for c in corners],
+                      "poly": True, "no_go": False})
+    return {"scale": px_per_m, "zones": zones}, rooms
+
+
+@pytest.mark.parametrize("px_per_m", [38.6, 47.3, FLOOR_SCALE])
+def test_a_held_rotation_reads_back_exactly_on_a_long_noisy_house(px_per_m):
+    info, rooms = _long_house(px_per_m)
+    free = ev.register_floor(info, rooms, floor_name="F", map_entity=None)
+    assert free["rotation_deg"] == pytest.approx(-2.14, abs=0.01) and free["problems"] == []
+    held = ev.register_floor(info, rooms, rotation_deg=-1.6, floor_name="F", map_entity=None)
+    # The number typed, not its round trip through radians and atan2, which
+    # gives -1.6000000000000003 at some floor scales.
+    assert held["rotation_deg"] == -1.6
+    assert cmath.phase(complex(*held["a"])) == pytest.approx(math.radians(-1.6), abs=1e-12)
+    assert (held["rotation_set"], held["scale_set"], held["problems"]) == (True, False, [])
+    assert held["fit_free"]["rotation_deg"] == pytest.approx(free["rotation_deg"], abs=1e-9)
+    assert held["fit_free"]["rms_m"] == pytest.approx(free["rms_m"], abs=1e-9)
+    assert free["rms_m"] <= held["rms_m"] < free["rms_m"] + 0.02 < ev.REG_MAX_RMS_M
+    assert held["loo_max_m"] < ev.REG_MAX_LOO_M
+    # Any angle typed in the panel's 0.1 steps reads back as typed.
+    for tenth in range(-50, 51):
+        deg = tenth / 10
+        reg = ev.register_floor(info, rooms, rotation_deg=deg, floor_name="F", map_entity=None)
+        assert reg["rotation_deg"] == deg, (deg, reg["rotation_deg"])
 
 
 def test_room_matching_ignores_case_and_punctuation_and_takes_aliases():
@@ -601,6 +899,46 @@ def test_register_end_to_end_from_files(tmp_path):
             "--rooms-file", str(tmp_path / "rooms.json"), "--out", str(out2)]
     assert ev.main(args) == 1 and not out2.exists()
     assert ev.main(args + ["--force"]) == 0 and out2.exists()
+
+
+def test_register_holds_rotation_and_scale_from_the_command_line(tmp_path, capsys):
+    rooms, zones = _rooms_and_zones(_true_reg(rot_deg=-2.0))
+    layout = {"floor": [{"name": "Home", "scale": FLOOR_SCALE, "receivers": [], "zones": [
+        {"entity_id": z["name"], "poly": True, "cords": [{"x": x, "y": y} for x, y in z["cords"]]}
+        for z in zones]}]}
+    (tmp_path / "layout.json").write_text(json.dumps({"data": layout}), encoding="utf-8")
+    (tmp_path / "rooms.json").write_text(json.dumps(rooms), encoding="utf-8")
+    out = tmp_path / "reg.json"
+
+    def register(*extra):
+        if out.exists():
+            out.unlink()
+        code = ev.main(["register", "--layout-file", str(tmp_path / "layout.json"), "--rooms-file",
+                        str(tmp_path / "rooms.json"), "--out", str(out), *extra])
+        written = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+        return code, written, capsys.readouterr()
+
+    code, written, cap = register("--rotation", "-1.6")
+    assert code == 0, cap
+    assert written["rotation_set"] is True and written["scale_set"] is False
+    assert written["rotation_deg"] == pytest.approx(-1.6)
+    assert written["fit_free"]["rotation_deg"] == pytest.approx(-2.0)
+    assert "rotation -1.60 deg (held)" in cap.out
+    assert "the rooms alone (nothing held): rotation -2.00 deg, scale x1.000" in cap.out
+    code, written, cap = register("--scale", "1.02")
+    assert code == 0 and written["scale_set"] is True and written["rotation_set"] is False
+    assert written["scale_ratio"] == pytest.approx(1.02) and "x1.020 (held)" in cap.out
+    code, written, _ = register("--fix-scale")
+    assert code == 0 and written["scale_set"] is True and written["scale_ratio"] == pytest.approx(1.0)
+    code, written, _ = register("--fix-scale", "--scale", "1.02")
+    assert code == 0 and written["scale_ratio"] == pytest.approx(1.02)
+    code, written, cap = register()
+    assert code == 0 and "(held)" not in cap.out and "rooms alone" not in cap.out
+    for extra, message in ((("--rotation", "178"), "wrong way round: the rooms say about -2.0 deg"),
+                           (("--scale", "3"), "between 0.5 and 2"),
+                           (("--rotation", "nan"), "finite")):
+        code, written, cap = register(*extra)
+        assert code == 2 and written is None and message in cap.err, (extra, cap)
 
 
 # --- review regressions ------------------------------------------------------------
@@ -1483,8 +1821,8 @@ def test_rooms_given_as_objects_with_int_keys():
 
 
 REG_KEYS = ["version", "created", "floor", "floor_scale", "map_entity", "zone_point", "fixed_scale",
-            "problems", "a", "b", "flip", "px_per_m", "scale_ratio", "rotation_deg", "rms_m",
-            "loo_max_m", "pairs"]
+            "rotation_set", "scale_set", "fit_free", "problems", "a", "b", "flip", "px_per_m",
+            "scale_ratio", "rotation_deg", "rms_m", "loo_max_m", "pairs"]
 
 
 def test_register_floor_is_what_register_writes(tmp_path):

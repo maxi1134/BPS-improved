@@ -124,6 +124,11 @@ class _NoFit(SurveyError):
     """Too few rooms and pins match to fit the maps at all."""
 
 
+class _HoldNoFit(SurveyError):
+    """The rotation held turns the map the wrong way round: the rooms fit,
+    just not at that angle (core.HeldRotationError)."""
+
+
 class RobotCommandError(Exception):
     """A command the robot didn't get: the vacuum is unavailable, or the
     service call timed out. The driver treats it like any failed call."""
@@ -675,10 +680,27 @@ def _remove_file(path):
 # --------------------------------------------------------------------------- #
 # The manager
 # --------------------------------------------------------------------------- #
+def _empty_fit():
+    """The line-up's holds: None lets the rooms decide, a number holds it
+    (rotation in degrees, scale as a ratio to the floor's own px/m)."""
+    return {"rotation_deg": None, "scale": None}
+
+
+_FIT_HOLDS = (("rotation_deg", core.held_rotation_deg), ("scale", core.held_scale_ratio))
+# The robot, its map and the floor: pins are robot mm on one map and px on one
+# floor, holds an angle and a size between the two, and the line-up and the
+# plan are made of them. fit_for in the state is the pair they were made for.
+_PAIR = ("vacuum", "map_entity", "floor")
+# The set-up actions, which first let go of a line-up made for another pair
+# (SurveyManager._moved). Not Stop, Home and the run list's: they don't use it.
+_LINE_UP_ACTIONS = ("settings", "register", "pin", "unpin", "plan", "spot", "preflight", "start")
+
+
 def _empty_state():
     return {"settings": {"vacuum": None, "map_entity": None, "tracker": None, "floor": None},
-            "registration": None, "pins": [], "aliases": {}, "plan": None, "disabled_spots": [],
-            "runs": [], "active_run": None, "interrupted": None}
+            "registration": None, "pins": [], "aliases": {}, "fit": _empty_fit(), "fit_for": None,
+            "plan": None, "disabled_spots": [], "runs": [], "active_run": None,
+            "interrupted": None}
 
 
 def _normalize_state(raw):
@@ -701,6 +723,24 @@ def _normalize_state(raw):
     if isinstance(raw.get("aliases"), dict):
         state["aliases"] = {k: v for k, v in raw["aliases"].items()
                             if isinstance(k, str) and isinstance(v, str)}
+    if isinstance(raw.get("fit"), dict):
+        for key, check in _FIT_HOLDS:
+            try:
+                state["fit"][key] = check(raw["fit"].get(key))
+            except ValueError:
+                pass   # a hold that no longer makes sense lets the rooms decide
+    elif state["registration"] and state["registration"].get("fixed_scale") is True:
+        # A store from before the holds: "Keep the floor's scale" was the only
+        # one, and the fit says whether it was on. Pin refits keep it, as then.
+        state["fit"]["scale"] = 1.0
+    known = raw.get("fit_for")
+    if not isinstance(known, dict) and state["registration"]:
+        # A store from before fit_for: the fit names its map and floor (not
+        # its robot, which then counts as unknown).
+        known = {k: state["registration"].get(k) for k in ("map_entity", "floor")}
+    if isinstance(known, dict):
+        state["fit_for"] = {k: known.get(k) if isinstance(known.get(k), str) and known.get(k)
+                            else None for k in _PAIR}
     if isinstance(raw.get("active_run"), str):
         state["active_run"] = raw["active_run"]
     return state
@@ -828,7 +868,12 @@ class SurveyManager:
 
     def status(self, is_admin):
         cand = self.candidates()
-        reg, plan = self.data["registration"], self.data["plan"]
+        settings = self.effective_settings(cand)
+        # Made for another robot, map or floor than the one in use now: shown
+        # gone, as the next set-up action makes it, and kept until then (the
+        # robot may switch back to its map by itself as well).
+        moved = self._moved(settings)
+        reg, plan = (None, None) if moved else (self.data["registration"], self.data["plan"])
         active_id = self.run["id"] if self.active and self.run else None
         if not self.active:
             state = "idle"
@@ -837,11 +882,12 @@ class SurveyManager:
         return {
             "state": state,
             "is_admin": bool(is_admin),
-            "settings": self.effective_settings(cand),
+            "settings": settings,
             "candidates": cand,
             "registration": self._registration_view(reg) if reg else None,
-            "pins": self.data["pins"],
+            "pins": [] if moved else self.data["pins"],
             "aliases": self.data["aliases"],
+            "fit": _empty_fit() if moved else dict(self.data["fit"]),
             "plan": self._plan_view(plan, reg) if plan else None,
             "calibration_hold": calibration_hold(self.hass) is not None,
             "interrupted": self.data["interrupted"],
@@ -851,6 +897,10 @@ class SurveyManager:
 
     def _registration_view(self, reg):
         view = dict(reg)
+        # A fit saved before the holds existed: nothing was held but the scale.
+        view.setdefault("rotation_set", False)
+        view.setdefault("scale_set", bool(reg.get("fixed_scale")))
+        view.setdefault("fit_free", None)
         try:
             view["rooms_px"] = self._rooms_px(reg)
         except Exception as e:  # noqa: BLE001 - a malformed registration still shows
@@ -931,11 +981,32 @@ class SurveyManager:
             # Never queued behind a slow action: a stop has to land now.
             return await handler(body, context)
         async with self._lock:
+            if action in _LINE_UP_ACTIONS and self._moved(self.effective_settings()):
+                # The status already shows it gone; nothing uses it from here.
+                self._clear_line_up()
+                await self._save()
             return await handler(body, context)
 
     def _refuse_while_running(self):
         if self.active:
             raise SurveyError("Not while the robot survey is running.")
+
+    def _moved(self, settings):
+        """Whether the robot, its map or the floor now in use (settings, the
+        effective ones) is another than the pins, holds and line-up were made
+        for: the robot switched maps by itself, say, while the panel follows
+        its selected map, and no settings change ever said so. A value not
+        known just now (a robot briefly unavailable) is no move, and nothing
+        moves under a run."""
+        was = self.data["fit_for"]
+        if not was or self.active:
+            return False
+        return any(was.get(k) and settings.get(k) and was[k] != settings[k] for k in _PAIR)
+
+    def _clear_line_up(self):
+        """Let go of everything made for one robot, map and floor (see _PAIR)."""
+        self.data.update(registration=None, plan=None, pins=[], disabled_spots=[],
+                         fit=_empty_fit(), fit_for=None)
 
     def _make_link(self, vacuum, context, entities=None):
         return self.link_factory(self.hass, vacuum,
@@ -977,26 +1048,57 @@ class SurveyManager:
             raise SurveyError(f"There is no floor named '{new['floor']}' in the BPS layout")
         self.data["settings"] = new
         after = self.effective_settings(cand)
-        if any(before[k] != after[k] for k in ("vacuum", "map_entity", "floor")):
+        if any(before[k] != after[k] for k in _PAIR):
             # Pins are robot mm on that map and px on that floor, and the
-            # registration and the plan are made of them: none of it carries over.
-            self.data.update(registration=None, plan=None, pins=[], disabled_spots=[])
+            # registration and the plan are made of them: none of it carries
+            # over. Nor does a rotation or scale held for the old pair.
+            self._clear_line_up()
         await self._save()
 
     async def _act_register(self, body, context):
+        """Line up. The body may carry aliases, rotation_deg and scale (a
+        number holds it, null lets the rooms decide, absent keeps what's
+        held), or the older fix_scale flag. All checked before any is kept."""
         self._refuse_while_running()
-        if "aliases" in body:
-            self.data["aliases"] = _aliases(body.get("aliases"))
-        fix_scale = _flag(body, "fix_scale")
+        aliases = _aliases(body.get("aliases")) if "aliases" in body else self.data["aliases"]
+        fit = self._fit_holds(body)
+        held_before = self.data["fit"]
+        self.data["aliases"], self.data["fit"] = aliases, fit
         try:
-            await self._register(fix_scale)
-        except SurveyError:
-            await self._save()   # the aliases are the user's input either way
+            await self._register()
+        except SurveyError as e:
+            # The aliases and holds are the user's input either way. A fit
+            # made without the holds now kept (or one the rooms can't take at
+            # these holds at all) goes, and the plan made through it: Plan and
+            # Start must not go ahead on a line-up the holds no longer describe.
+            if isinstance(e, _HoldNoFit) or fit != held_before:
+                self._drop_fit(e)
+            await self._save()
             raise
 
-    async def _register(self, fix_scale):
+    def _fit_holds(self, body):
+        fit = dict(self.data["fit"])
+        for key, check in _FIT_HOLDS:
+            if key in body:
+                try:
+                    fit[key] = check(body[key])
+                except ValueError as e:
+                    raise SurveyError(str(e)) from e
+        fix_scale = _flag(body, "fix_scale") if "fix_scale" in body else None
+        if "scale" not in body and fix_scale is not None:
+            # The older panel's tick box: on holds the floor's own scale, off
+            # lets go of that hold only (not a ratio someone typed).
+            if fix_scale:
+                fit["scale"] = 1.0
+            elif fit["scale"] == 1.0:
+                fit["scale"] = None
+        return fit
+
+    async def _register(self):
         settings = self.effective_settings()
         floor, map_entity = settings["floor"], settings["map_entity"]
+        # The pins and holds, and this fit, are for this pair (see _moved).
+        self.data["fit_for"] = {k: settings[k] for k in _PAIR}
         if not map_entity:
             raise SurveyError("Pick the robot's map first.")
         if not floor:
@@ -1008,9 +1110,11 @@ class SurveyManager:
         if not rooms:
             raise SurveyError(f"{map_entity} has no rooms: is it the roborock_custom_map image, and "
                               "does the robot have named rooms?")
+        fit = self.data["fit"]
         job = functools.partial(core.register_floor, info, rooms,
                                 aliases=dict(self.data["aliases"]),
-                                pins=copy.deepcopy(self.data["pins"]), fix_scale=fix_scale,
+                                pins=copy.deepcopy(self.data["pins"]),
+                                scale_ratio=fit["scale"], rotation_deg=fit["rotation_deg"],
                                 floor_name=floor, map_entity=map_entity)
         try:
             reg = await self.hass.async_add_executor_job(job)
@@ -1019,6 +1123,8 @@ class SurveyManager:
             raise _NoFit(str(e), matched=e.matched, unmatched=e.unmatched,
                          unmatched_zones=e.unmatched_zones,
                          rooms=sorted(r["name"] for r in core.robot_rooms(rooms))) from e
+        except core.HeldRotationError as e:
+            raise _HoldNoFit(str(e)) from e
         except ValueError as e:
             raise SurveyError(str(e)) from e
         reg = _json_safe(reg)
@@ -1031,19 +1137,26 @@ class SurveyManager:
         await self._save()
 
     async def _reregister(self):
-        """Fit again after a pin changed, with the scale choice of the last fit."""
-        reg = self.data["registration"]
+        """Fit again after a pin changed, with the rotation and scale held."""
         try:
-            await self._register(bool(reg.get("fixed_scale")) if reg else False)
-        except _NoFit:
-            # The pins stay (they are the user's clicks); a fit with nothing
-            # left to stand on goes, and the plan made through it with it.
-            self.data.update(registration=None, plan=None, disabled_spots=[])
+            await self._register()
+        except SurveyError as e:
+            # The pins stay (they are the user's clicks). The fit in use was
+            # made without this one (or with the one just removed): it goes,
+            # and the plan made through it with it, whatever stopped the new
+            # fit (nothing left to stand on, a held rotation the rooms can't
+            # take, the map gone).
+            self._drop_fit(e)
             await self._save()
             raise
-        except SurveyError:
-            await self._save()
-            raise
+
+    def _drop_fit(self, error):
+        """No line-up (and so no plan) any more. A refusal that dropped one
+        says so, for the panel to fetch the status rather than show the old
+        fit until its next poll."""
+        if self.data["registration"] is not None or self.data["plan"] is not None:
+            error.extra["fit_dropped"] = True
+        self.data.update(registration=None, plan=None, disabled_spots=[])
 
     async def _act_pin(self, body, context):
         self._refuse_while_running()

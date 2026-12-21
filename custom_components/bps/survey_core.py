@@ -185,6 +185,10 @@ def _point_seg_dist(p, a, b):
 REG_MAX_RMS_M = 0.75
 REG_MAX_LOO_M = 1.5
 REG_SCALE_TOL = 0.10
+# A scale the user holds, as a ratio to the floor's own px/m: past these the
+# floor's scale is what's wrong, and that is fixed in Map & Setup.
+SCALE_RATIO_MIN = 0.5
+SCALE_RATIO_MAX = 2.0
 STOP_MAX_MOVE_M = 0.15     # the robot moved during a stop: not a stop
 STOP_SETTLE_S = 30.0       # Bermuda smoothing + BPS's Kalman filter settling
 DEFAULT_TRACKER_HEIGHT_M = 1.0   # BPS's own default (TRACKER_HEIGHT_M)
@@ -287,13 +291,15 @@ def _robot_complex(mm, flip):
     return complex(mm[0], -mm[1]) if flip else complex(mm[0], mm[1])
 
 
-def fit_similarity(pairs, flip=True, scale=None):
+def fit_similarity(pairs, flip=True, scale=None, rotation=None):
     """Weighted least-squares px = a*z + b, z the robot point as a complex number.
 
     a carries rotation and scale (px per mm), b the shift. With `scale` given
-    (px per mm), |a| is held there and only the rotation is fitted - one
-    unknown fewer when the floor's own scale is trusted. Needs two distinct
-    points; returns None otherwise.
+    (px per mm), |a| is held there; with `rotation` given (radians, the angle
+    of a), that is held. Whatever isn't held is fitted around what is, and
+    the shift always is. Needs two distinct points; returns None otherwise,
+    and for a held rotation that only fits with a negative scale (turned the
+    wrong way round: no scale can make it fit).
     """
     if len(pairs) < 2:
         return None
@@ -305,11 +311,24 @@ def fit_similarity(pairs, flip=True, scale=None):
     pm = sum(w * q for w, q in zip(ws, ps)) / total
     num = sum(w * (q - pm) * (z - zm).conjugate() for w, z, q in zip(ws, zs, ps))
     den = sum(w * abs(z - zm) ** 2 for w, z in zip(ws, zs))
-    if den <= 0 or abs(num) == 0:
+    if den <= 0:
         return None
-    a = num / den
-    if scale is not None:
-        a = scale * num / abs(num)
+    if rotation is None:
+        if abs(num) == 0:
+            return None
+        a = num / den
+        if scale is not None:
+            a = scale * num / abs(num)
+    else:
+        turn = complex(math.cos(rotation), math.sin(rotation))
+        if scale is None:
+            # The least-squares scale along the held direction.
+            s = (turn.conjugate() * num).real / den
+            if s <= 0:
+                return None
+        else:
+            s = scale
+        a = s * turn
     b = pm - a * zm
     return {"a": [a.real, a.imag], "b": [b.real, b.imag], "flip": bool(flip)}
 
@@ -322,12 +341,13 @@ def apply_registration(reg, mm):
     return (p.real, p.imag)
 
 
-def registration_report(pairs, floor_scale, flip=True, scale=None):
+def registration_report(pairs, floor_scale, flip=True, scale=None, rotation=None):
     """Fit, then judge the fit: residual per pair (m), RMS, leave-one-out
     error per pair (refit without it, predict it), fitted scale against the
     floor's, and rotation. Leave-one-out is what catches a mismatched room:
-    with it left out, the others put it somewhere else entirely."""
-    reg = fit_similarity(pairs, flip, scale)
+    with it left out, the others put it somewhere else entirely. The
+    refits hold what the fit holds (scale, rotation: see fit_similarity)."""
+    reg = fit_similarity(pairs, flip, scale, rotation)
     if reg is None:
         return None
     s = floor_scale or 1.0
@@ -337,7 +357,7 @@ def registration_report(pairs, floor_scale, flip=True, scale=None):
         resid = math.hypot(pred[0] - p["px"][0], pred[1] - p["px"][1]) / s
         loo = None
         if len(pairs) >= 4:
-            sub = fit_similarity(pairs[:i] + pairs[i + 1:], flip, scale)
+            sub = fit_similarity(pairs[:i] + pairs[i + 1:], flip, scale, rotation)
             if sub is not None:
                 q = apply_registration(sub, p["mm"])
                 loo = math.hypot(q[0] - p["px"][0], q[1] - p["px"][1]) / s
@@ -361,8 +381,14 @@ def registration_report(pairs, floor_scale, flip=True, scale=None):
 
 def registration_problems(report, mirrored=None, max_rms=REG_MAX_RMS_M,
                           max_loo=REG_MAX_LOO_M, scale_tol=REG_SCALE_TOL,
-                          fixed_scale=False):
-    """Plain-language reasons not to trust a registration; [] when it holds."""
+                          fixed_scale=False, unmirrored=None):
+    """Plain-language reasons not to trust a registration; [] when it holds.
+
+    mirrored is the mirrored fit, compared against `unmirrored` (the normal
+    fit, by default the report itself). With a rotation or scale held, both
+    must be the fits with nothing held: a held value that is off makes the
+    report bad, which says nothing about the floor plan being flipped, and
+    must not hide a plan that is."""
     if report is None:
         return ["need at least 2 distinct matched points to fit anything"]
     problems = []
@@ -382,7 +408,8 @@ def registration_problems(report, mirrored=None, max_rms=REG_MAX_RMS_M,
                         f"{report['px_per_m'] / report['scale_ratio']:.1f} px/m "
                         f"({(report['scale_ratio'] - 1) * 100:+.0f}%): the floor's scale, or a room "
                         "match, is wrong")
-    if mirrored is not None and mirrored["rms_m"] < 0.5 * report["rms_m"]:
+    normal = report if unmirrored is None else unmirrored
+    if mirrored is not None and mirrored["rms_m"] < 0.5 * normal["rms_m"]:
         problems.append("a MIRRORED fit matches far better: is the floor plan image flipped?")
     return problems
 
@@ -399,6 +426,13 @@ class RegistrationError(ValueError):
         self.matched = matched
         self.unmatched = list(unmatched)
         self.unmatched_zones = list(unmatched_zones)
+
+
+class HeldRotationError(ValueError):
+    """A held rotation the rooms only take with the map the wrong way round
+    (a negative scale). Not a RegistrationError: there is a fit, just not at
+    that angle. Its own type so a caller can tell that the holds, not the
+    rooms, are what stopped the fit."""
 
 
 def _pin_pairs(pins):
@@ -419,9 +453,49 @@ def _pin_pairs(pins):
     return out
 
 
+def _real(value, what):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{what} must be a number")
+    try:
+        # An integer too big for a float is not a finite number either.
+        return float(value)
+    except OverflowError:
+        return math.inf
+
+
+def held_rotation_deg(value):
+    """A rotation the user holds, in degrees as `rotation_deg` reports it,
+    normalised to (-180, 180]; None (not held) stays None. ValueError for
+    anything but a finite number."""
+    if value is None:
+        return None
+    deg = _real(value, "the rotation")
+    if not math.isfinite(deg):
+        raise ValueError("the rotation must be a finite number of degrees")
+    deg = math.fmod(deg, 360.0)
+    if deg <= -180.0:
+        deg += 360.0
+    elif deg > 180.0:
+        deg -= 360.0
+    return deg + 0.0   # never -0.0
+
+
+def held_scale_ratio(value):
+    """A scale the user holds, as a ratio to the floor's own px/m (1 = the
+    floor's scale); None (not held) stays None. ValueError outside
+    SCALE_RATIO_MIN..SCALE_RATIO_MAX, or for anything but a number."""
+    if value is None:
+        return None
+    ratio = _real(value, "the scale")
+    if not (math.isfinite(ratio) and SCALE_RATIO_MIN <= ratio <= SCALE_RATIO_MAX):
+        raise ValueError(f"the scale must be between {SCALE_RATIO_MIN:g} and {SCALE_RATIO_MAX:g} "
+                         "(1 = the floor's own scale)")
+    return ratio
+
+
 def register_floor(floor_info, rooms, *, aliases=None, pins=None, fix_scale=False,
-                   floor_name, map_entity, max_rms=REG_MAX_RMS_M, max_loo=REG_MAX_LOO_M,
-                   scale_tol=REG_SCALE_TOL):
+                   scale_ratio=None, rotation_deg=None, floor_name, map_entity,
+                   max_rms=REG_MAX_RMS_M, max_loo=REG_MAX_LOO_M, scale_tol=REG_SCALE_TOL):
     """Line the robot's map up with one BPS floor: the registration `register`
     writes to reg.json, its problems included ([] when the fit holds up).
     Whether to keep a fit that has problems is the caller's call.
@@ -430,25 +504,48 @@ def register_floor(floor_info, rooms, *, aliases=None, pins=None, fix_scale=Fals
     attribute. Both ways of placing a zone (bbox and centroid, see
     match_rooms) are fitted and the lower RMS kept. The mirrored fit is made
     only to compare: far better mirrored means a flipped floor plan image.
-    fix_scale holds the floor's own px/m and fits the rotation alone.
+    That check is made with nothing held, so no hold can fake or hide it.
 
-    Raises ValueError for a floor with no scale or a malformed pin, and
-    RegistrationError (a ValueError) when fewer than 2 distinct rooms and pins
-    match: nothing to fit.
+    scale_ratio holds the scale at that ratio to the floor's own px/m
+    (fix_scale=True is scale_ratio=1.0; a scale_ratio given wins), and
+    rotation_deg holds the rotation (degrees, as rotation_deg reports it).
+    What isn't held is fitted around what is; "fit_free" is the fit with
+    nothing held, for comparison (None if there is none).
+
+    Raises ValueError for a floor with no scale, a malformed pin, a hold out
+    of range, or a held rotation that only fits the map the wrong way round
+    (HeldRotationError); and RegistrationError (a ValueError) when fewer
+    than 2 distinct rooms and pins match: nothing to fit.
     """
     scale = floor_info.get("scale")
     if not scale:
         raise ValueError(f"floor '{floor_name}' has no scale set; set it in the BPS panel first")
+    ratio = held_scale_ratio(scale_ratio)
+    if ratio is None and fix_scale:
+        ratio = 1.0
+    rot_deg = held_rotation_deg(rotation_deg)
     zones = floor_info.get("zones") or []
     pin_pairs = _pin_pairs(pins)
-    fixed = scale / 1000.0 if fix_scale else None
+    fixed = scale * ratio / 1000.0 if ratio is not None else None
+    rot = math.radians(rot_deg) if rot_deg is not None else None
 
-    best = None
+    best = free_best = None
     for zone_point in ("bbox", "centroid"):
         pairs, _unmatched, _unmatched_zones = match_rooms(rooms, zones, aliases, zone_point)
-        report = registration_report(pairs + pin_pairs, scale, True, fixed)
+        report = registration_report(pairs + pin_pairs, scale, True, fixed, rot)
         if report is not None and (best is None or report["rms_m"] < best[0]["rms_m"]):
             best = (report, zone_point, pairs)
+        # The fit with nothing held, its zones placed its own best way: what
+        # the rooms say on their own. With nothing held it is the fit itself.
+        free = (report if fixed is None and rot is None
+                else registration_report(pairs + pin_pairs, scale))
+        if free is not None and (free_best is None or free["rms_m"] < free_best[0]["rms_m"]):
+            free_best = (free, pairs)
+    if best is None and rot is not None and free_best is not None:
+        # There is a fit, just not at that angle: with the rotation held, only
+        # a negative scale would line the rooms up.
+        raise HeldRotationError("the rotation you set turns the map the wrong way round: the rooms "
+                                f"say about {round(free_best[0]['rotation_deg'], 1) + 0.0:.1f} deg")
     if best is None:
         pairs, unmatched, unmatched_zones = match_rooms(rooms, zones, aliases)
         raise RegistrationError(
@@ -457,12 +554,30 @@ def register_floor(floor_info, rooms, *, aliases=None, pins=None, fix_scale=Fals
             f"zones with no robot room of that name: {', '.join(map(str, unmatched_zones)) or 'none'})",
             len(pairs), unmatched, unmatched_zones)
     report, zone_point, pairs = best
-    mirrored = registration_report(pairs + pin_pairs, scale, False, fixed)
+    if rot_deg is not None:
+        # The angle as held, not its round trip through radians and atan2
+        # (-1.6 can come back as -1.6000000000000003).
+        report = {**report, "rotation_deg": rot_deg}
+    everything = pairs + pin_pairs
+    # The flip check is the rooms' own: normal and mirrored with nothing held
+    # (the zones placed as the free fit places them), so it says the same
+    # whatever is held. A held angle or scale that's off makes the held fit
+    # bad, which says nothing about the floor plan being flipped; nor may it
+    # make the mirrored fit look no better than a normal one (a scale held a
+    # few percent off would hide a plan that really is flipped).
+    normal, free_pairs = free_best if free_best is not None else (None, pairs)
+    mirrored = (registration_report(free_pairs + pin_pairs, scale, False)
+                if normal is not None else None)
     problems = registration_problems(report, mirrored, max_rms, max_loo, scale_tol,
-                                     fixed_scale=bool(fixed))
+                                     fixed_scale=fixed is not None, unmirrored=normal)
+    free = report if fixed is None and rot is None else registration_report(everything, scale)
+    fit_free = None if free is None else {
+        "rotation_deg": free["rotation_deg"], "scale_ratio": free["scale_ratio"],
+        "rms_m": free["rms_m"]}
     return {"version": 1, "created": time.time(), "floor": floor_name, "floor_scale": scale,
             "map_entity": map_entity, "zone_point": zone_point,
-            "fixed_scale": bool(fixed), "problems": problems, **report}
+            "fixed_scale": fixed is not None, "rotation_set": rot is not None,
+            "scale_set": fixed is not None, "fit_free": fit_free, "problems": problems, **report}
 
 
 # --------------------------------------------------------------------------- #

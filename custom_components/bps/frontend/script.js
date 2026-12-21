@@ -6314,6 +6314,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     const surveyRegisterBtn = document.getElementById('surveyRegister');
     const surveyPinModeBtn = document.getElementById('surveyPinMode');
     const surveyFixScale = document.getElementById('surveyFixScale');
+    const surveyRotationIn = document.getElementById('surveyRotation');
+    const surveyScaleIn = document.getElementById('surveyScale');
     const surveyRegStatus = document.getElementById('surveyRegStatus');
     const surveyRegProblems = document.getElementById('surveyRegProblems');
     const surveyRegTable = document.getElementById('surveyRegTable');
@@ -6369,6 +6371,29 @@ document.addEventListener('DOMContentLoaded', async () => {
     // map_entity, floor}): with no registration it is all the alias table has.
     let surveyRegFail = null;
     let surveyRegSeen;             // registration.created last seen in a status
+    // Rotation / Scale holds (status.fit). The two fields follow the stored
+    // holds except while they are the user's: focused, a send waiting out its
+    // debounce or in flight, or an entry that was refused, kept as typed
+    // until the next status comes in.
+    const SURVEY_FIT_DEBOUNCE_MS = 400;
+    // Each field: the key of its hold in status.fit, and its step's decimals
+    // (index.html: step 0.1 and 0.001).
+    const surveyFitFields = new Map([
+        [surveyRotationIn, { key: "rotation_deg", digits: 1 }],
+        [surveyScaleIn, { key: "scale", digits: 3 }],
+    ]);
+    let surveyFitTimer = null;     // a debounced send of the holds is pending
+    let surveyFitSending = false;  // a Line up carrying the typed holds is in flight
+    let surveyFitKeep = false;     // the last send failed: keep the fields as typed
+    // What a field read when the user last committed it (Enter, leaving it, a
+    // spinner step): {raw, badInput}. Sends carry these, or the stored hold
+    // for a field with none: never the text of a field still being typed in.
+    // A field shown from the status again has none.
+    const surveyFitDraft = new Map();
+    let surveyFitError = null;     // {el, text}: a committed entry that couldn't be sent, and why
+    // The fitted values the empty fields' placeholders show (null: none).
+    let surveyFitAuto = { rotation_deg: null, scale: null };
+    const surveyFitLastText = new Map();  // each field's text as last seen: tells a spinner step from ""
     let surveyFloorSwitching = false;
     let surveyResultId = "";       // run shown in Results
     // How it was picked: "" follows the newest run; "idle" / "run" picked by
@@ -6860,6 +6885,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             surveyRegFail = null;
         }
         surveyRegSeen = regCreated;
+        // Rotation / Scale kept as typed after a refusal: this status answers it.
+        surveyFitKeep = false;
         renderSurvey();
         surveyEnsureFloor();
         surveyRepaint();
@@ -7069,6 +7096,122 @@ document.addEventListener('DOMContentLoaded', async () => {
         return Object.assign({}, a && typeof a === "object" ? a : {});
     }
 
+    // The Rotation / Scale holds the backend keeps: {rotation_deg, scale},
+    // each a number (held there) or null (fitted from the rooms and pins).
+    function surveyFitStored(st = surveyStatus) {
+        const f = (st && st.fit && typeof st.fit === "object") ? st.fit : {};
+        return {
+            rotation_deg: surveyNum(f.rotation_deg) ? f.rotation_deg : null,
+            scale: surveyNum(f.scale) ? f.scale : null,
+        };
+    }
+    // The holds to send: each field's committed entry (an empty one is null),
+    // or its stored hold when it has none: {rotation_deg, scale}; or {bad:
+    // why, el} when a committed entry can't be sent. A number field reads ""
+    // for text it can't parse too, so badInput tells that from a cleared field.
+    function surveyFitTyped() {
+        const stored = surveyFitStored();
+        const read = (el, label, min, max) => {
+            const draft = surveyFitDraft.get(el);
+            if (!draft) return { value: stored[surveyFitFields.get(el).key] };
+            const raw = draft.raw;
+            if (raw === "") {
+                return draft.badInput ? { bad: `${label} must be a number.`, el } : { value: null };
+            }
+            const v = Number(raw);
+            if (!Number.isFinite(v)) return { bad: `${label} must be a number.`, el };
+            if (min !== undefined && (v < min || v > max)) return { bad: `${label} must be between ${min} and ${max}.`, el };
+            return { value: v };
+        };
+        const rot = read(surveyRotationIn, "Rotation");
+        const scale = read(surveyScaleIn, "Scale", 0.5, 2);
+        const bad = rot.bad ? rot : scale.bad ? scale : null;
+        if (bad) return { bad: bad.bad, el: bad.el };
+        return { rotation_deg: rot.value, scale: scale.value };
+    }
+    // The user is done with a field's entry (Enter, leaving it, a step): the
+    // next send carries it.
+    function surveyFitCommit(el) {
+        surveyFitDraft.set(el, {
+            raw: String(el.value || "").trim(),
+            badInput: !!(el.validity && el.validity.badInput),
+        });
+        surveyFitLastText.set(el, String(el.value || ""));
+    }
+    // An empty field shows the fitted value as its placeholder, but the
+    // browser steps it from 0 (Scale: from its minimum, 0.5): a nudge would
+    // hold a value far from the fit. An arrow key first fills in the fitted
+    // value (to the field's step), so the step goes from there.
+    function surveyFitSeed(el) {
+        const auto = surveyFitAuto[surveyFitFields.get(el).key];
+        if (String(el.value || "") !== "" || (el.validity && el.validity.badInput) || auto === null) return;
+        el.value = String(Number(auto.toFixed(surveyFitFields.get(el).digits)));
+        surveyFitLastText.set(el, el.value);
+    }
+    // A step from an empty field that no key announced (the spinner, the
+    // wheel) has already happened: move it to the fitted value, one step its
+    // way. Up and down both land Scale on its minimum, so there the way is
+    // unknown and it lands on the fitted value itself.
+    function surveyFitStepped(el, event) {
+        const was = surveyFitLastText.has(el) ? surveyFitLastText.get(el) : "";
+        surveyFitLastText.set(el, String(el.value || ""));
+        // Typed, pasted, deleted (those say how), or stepped from a value.
+        if ((event && event.inputType) || was !== "" || String(el.value || "") === "") return;
+        const { key, digits } = surveyFitFields.get(el);
+        const auto = surveyFitAuto[key];
+        if (auto === null) return;
+        const v = Number(el.value);
+        const min = el.min === undefined || el.min === "" ? null : Number(el.min);
+        const way = min !== null && v === min ? 0 : Math.sign(v);
+        el.value = String(Number((Number(auto.toFixed(digits)) + way * 10 ** -digits).toFixed(digits)));
+        surveyFitLastText.set(el, el.value);
+    }
+    // A held value as its field shows it (no float noise), "" for none.
+    function surveyFitText(v) {
+        return v === null ? "" : String(Number(v.toFixed(6)));
+    }
+    // A signed number to read, with a real minus sign ("−2.14"); never "−0.00".
+    function surveySigned(v, digits) {
+        const s = v.toFixed(digits);
+        return /^-[0.]+$/.test(s) ? s.slice(1) : s.replace(/^-/, "\u2212");
+    }
+    // The Rotation / Scale fields and the "Keep the floor's scale" toggle
+    // (= Scale held at 1). Each field shows its hold, or is left empty with
+    // the fitted value as its placeholder.
+    function renderSurveyFit(st, lock) {
+        const reg = st.registration;
+        const held = surveyFitStored(st);
+        // A field the user is in stays usable through a send it didn't start
+        // (keys typed into a field disabled under them are lost); a run, or
+        // not being an administrator, locks it all the same.
+        const hard = !st.is_admin || surveyRunActive(st);
+        surveyFitFields.forEach((_f, el) => { el.disabled = lock && (hard || document.activeElement !== el); });
+        surveyFixScale.disabled = lock;
+        // What the rooms give for a value that isn't held: this fit's own,
+        // unless this fit held it (a hold just cleared): then the free fit's.
+        const free = (reg && reg.fit_free && typeof reg.fit_free === "object") ? reg.fit_free : {};
+        const rotAuto = reg ? (reg.rotation_set ? free.rotation_deg : reg.rotation_deg) : null;
+        const scaleAuto = reg ? (reg.scale_set || reg.fixed_scale ? free.scale_ratio : reg.scale_ratio) : null;
+        surveyFitAuto = { rotation_deg: surveyNum(rotAuto) ? rotAuto : null, scale: surveyNum(scaleAuto) ? scaleAuto : null };
+        surveyRotationIn.placeholder = surveyNum(rotAuto) ? `auto (${surveySigned(rotAuto, 2)})` : "auto";
+        surveyScaleIn.placeholder = surveyNum(scaleAuto) ? `auto (${scaleAuto.toFixed(3)})` : "auto";
+        const mine = surveyFitTimer !== null || surveyFitSending || surveyFitKeep;
+        if (!mine) {
+            surveyFitFields.forEach(({ key }, el) => {
+                if (document.activeElement === el) return;   // being edited: leave it be
+                el.value = surveyFitText(held[key]);
+                surveyFitLastText.set(el, el.value);
+                surveyFitDraft.delete(el);
+                // It shows the stored hold again: a refusal of it no longer applies.
+                if (surveyFitError && surveyFitError.el === el) surveyFitError = null;
+            });
+        }
+        // The toggle is Scale ×1: the stored hold, or the Scale entry the user has.
+        const typed = String(surveyScaleIn.value || "").trim();
+        surveyFixScale.checked = surveyFitDraft.has(surveyScaleIn) || document.activeElement === surveyScaleIn
+            ? typed !== "" && Number(typed) === 1 : held.scale === 1;
+    }
+
     function renderSurveyRegistration(st, lock) {
         const reg = st.registration;
         const admin = !!st.is_admin;
@@ -7080,12 +7223,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         surveyPinModeBtn.disabled = lock && !surveyPinMode;
         surveyPinModeBtn.classList.toggle("is-armed", surveyPinMode);
         surveyPinModeBtn.textContent = surveyPinMode ? "Cancel the pin" : "Add a pin";
-        surveyFixScale.disabled = lock;
-        if (reg && surveyRendered.fixScaleFor !== reg.created) {
-            // Follow the registration's own choice whenever it changes.
-            surveyFixScale.checked = !!reg.fixed_scale;
-            surveyRendered.fixScaleFor = reg.created;
-        }
+        renderSurveyFit(st, lock);
 
         let line;
         if (surveyBusy === "register") line = "Lining up…";
@@ -7101,18 +7239,30 @@ document.addEventListener('DOMContentLoaded', async () => {
             const pairs = Array.isArray(reg.pairs) ? reg.pairs : [];
             const rooms = pairs.filter(p => p && p.room).length;
             const pins = pairs.length - rooms;
+            const rotHeld = !!reg.rotation_set;
+            const scaleHeld = !!(reg.scale_set || reg.fixed_scale);
             line = `${rooms} room${rooms === 1 ? "" : "s"}${pins ? ` and ${pins} pin${pins === 1 ? "" : "s"}` : ""} on floor ${reg.floor}: `
                 + `rooms disagree by ${surveyMetres(reg.rms_m, 2)} (RMS)`
-                + (surveyNum(reg.rotation_deg) ? ` · turned ${reg.rotation_deg.toFixed(1)}°` : "")
-                + (surveyNum(reg.scale_ratio) ? ` · scale ×${reg.scale_ratio.toFixed(3)}` : "")
+                + (surveyNum(reg.rotation_deg) ? ` · turned ${surveySigned(reg.rotation_deg, 2)}°${rotHeld ? " (held)" : ""}` : "")
+                + (surveyNum(reg.scale_ratio) ? ` · scale ×${reg.scale_ratio.toFixed(3)}${scaleHeld ? " (held)" : ""}` : "")
                 + (surveyNum(reg.px_per_m) && surveyNum(reg.floor_scale)
                     ? ` (${reg.px_per_m.toFixed(1)} px/m; the floor says ${reg.floor_scale.toFixed(1)})` : "")
-                + (reg.fixed_scale ? " · floor's scale kept" : "") + ".";
+                + ".";
+            if (rotHeld || scaleHeld) {
+                // What the rooms say on their own, to compare the held fit with.
+                const free = reg.fit_free;
+                line += free && surveyNum(free.rotation_deg) && surveyNum(free.scale_ratio)
+                    ? ` Rooms alone: ${surveySigned(free.rotation_deg, 2)}° · ×${free.scale_ratio.toFixed(3)} · ${surveyMetres(free.rms_m, 2)}.`
+                    : " The rooms alone make no fit.";
+            }
             const problems = Array.isArray(reg.problems) ? reg.problems : [];
             if (!problems.some(p => /mirrored/i.test(String(p)))) {
                 line += " Mirror check: the plan isn't flipped.";
             }
             if (surveyRegError) line += ` Last Line up failed: ${surveyRegError}`;
+        }
+        if (surveyFitError && !surveyBusy) {
+            line += `${/[.!?…]$/.test(line) ? "" : "."} Not sent: ${surveyFitError.text}`;
         }
         surveyRegStatus.textContent = line;
 
@@ -7123,7 +7273,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             surveyRegProblems.innerHTML = problems.length
                 ? '<div class="bps-calib-missing"><div class="bps-calib-missing-title">This line-up doesn\'t hold up</div>'
                     + `<ul class="bps-survey-list">${problems.map(p => `<li>${escHtml(p)}</li>`).join("")}</ul>`
-                    + '<p>Spots planned from it could land in the wrong place, so Plan and Start stay off until it does. Check the room matches, add a pin, or fix the floor\'s scale (or tick Keep the floor\'s scale).</p></div>'
+                    + '<p>Spots planned from it could land in the wrong place, so Plan and Start stay off until it does. Check the room matches, add a pin, fix the floor\'s scale (or tick Keep the floor\'s scale), or set or clear the Rotation and Scale above.</p></div>'
                 : "";
         }
 
@@ -7553,23 +7703,105 @@ document.addEventListener('DOMContentLoaded', async () => {
             floor: s.floor || "",
         };
     }
+    // Every Line up (the button, a zone picked for a room, the Rotation /
+    // Scale fields, the scale toggle) sends both holds as the user left them
+    // (surveyFitTyped): a number holds it, null (an empty field) lets the
+    // rooms decide. True when the line-up went through.
     async function surveyRegister(aliases) {
+        if (surveyBusy) return false;
+        if (surveyFitTimer) { clearTimeout(surveyFitTimer); surveyFitTimer = null; }
+        const holds = surveyFitTyped();
+        if (holds.bad) {
+            // Nothing is sent: the field keeps what was typed, with why.
+            surveyFitError = { el: holds.el, text: holds.bad };
+            surveyFitKeep = true;
+            if (aliases) {
+                // Nor the zone just picked: its picker goes back to the saved one.
+                surveyRendered.regTable = null;
+                bpsToast(`Zone pick not saved: ${holds.bad}`);
+            } else {
+                bpsToast(holds.bad);
+            }
+            renderSurvey();
+            return false;
+        }
+        surveyFitError = null;
         const sent = aliases || surveyAliases();
-        const data = await surveyAction({
-            action: "register",
-            aliases: sent,
-            fix_scale: surveyFixScale.checked,
-        }, {
-            onError: (e) => surveyNoteFitFailure(e, sent),
-        });
+        surveyFitSending = true;
+        let data = null;
+        try {
+            data = await surveyAction({
+                action: "register",
+                aliases: sent,
+                rotation_deg: holds.rotation_deg,
+                scale: holds.scale,
+            }, {
+                onError: (e) => {
+                    surveyNoteFitFailure(e, sent);
+                    surveyFitKeep = true;
+                    // The backend let go of the old line-up and its plan:
+                    // show that now, not the old fit until the next poll.
+                    if (e && e.data && e.data.fit_dropped) pollSurvey();
+                },
+            });
+        } finally {
+            surveyFitSending = false;
+        }
         if (data) {
             surveyRegError = "";
             surveyRegFail = null;
         }
+        renderSurvey();
+        return !!data;
     }
     surveyRegisterBtn.addEventListener("click", () => surveyRegister());
+    // A Rotation / Scale entry not sent yet (waiting out the debounce, or
+    // refused and kept as typed) goes first: Plan, Check and Start work
+    // through the line-up the fields show, never the one before it. False
+    // when it didn't go through.
+    async function surveyFitSettle() {
+        if (surveyFitTimer === null && !surveyFitDraft.size) return true;
+        return surveyRegister();
+    }
+    // A change to Rotation or Scale (Enter, leaving the field, the spinner)
+    // lines up again once the typing settles. Another action in flight (the
+    // fields grey out meanwhile) holds the send until it is done.
+    function surveyFitFlush() {
+        surveyFitTimer = null;
+        if (surveyBusy) {
+            surveyFitTimer = setTimeout(surveyFitFlush, SURVEY_FIT_DEBOUNCE_MS);
+            return;
+        }
+        // A run started meanwhile (or the status says no admin): the line-up
+        // is locked and the backend would refuse it, so the fields go back
+        // to the stored holds instead.
+        if (!surveyStatus || !surveyStatus.is_admin || surveyRunActive()) {
+            renderSurvey();
+            return;
+        }
+        surveyRegister();
+    }
+    function surveyFitChanged(el) {
+        surveyFitCommit(el);
+        if (surveyFitTimer) clearTimeout(surveyFitTimer);
+        surveyFitTimer = setTimeout(surveyFitFlush, SURVEY_FIT_DEBOUNCE_MS);
+    }
+    surveyFitFields.forEach((_f, el) => {
+        el.addEventListener("change", () => surveyFitChanged(el));
+        el.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") surveyFitChanged(el);
+            else if (e.key === "ArrowUp" || e.key === "ArrowDown") surveyFitSeed(el);
+        });
+        el.addEventListener("input", (e) => surveyFitStepped(el, e));
+        // Leaving a field shows the stored holds again if nothing of the user's is pending.
+        el.addEventListener("blur", () => renderSurvey());
+    });
+    // The toggle is Scale ×1: on holds the floor's own scale, off lets the
+    // rooms fit it again.
     surveyFixScale.addEventListener("change", () => {
-        if (surveyStatus && surveyStatus.registration) surveyRegister();
+        surveyScaleIn.value = surveyFixScale.checked ? "1" : "";
+        surveyFitCommit(surveyScaleIn);
+        surveyRegister();
     });
     surveyRegTable.addEventListener("change", (event) => {
         const sel = event.target.closest('[data-type="surveyalias"]');
@@ -7606,13 +7838,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         const round1 = v => Math.round(v * 10) / 10;
         await surveyAction({ action: "pin", px: [round1(pos.x), round1(pos.y)] }, { onError: surveyPinFailed });
     }
-    // A pin or unpin whose re-fit found too little to stand on: the backend
-    // dropped the fit, so show its room match like a failed Line up, and
-    // fetch the status now rather than show the dropped fit until the poll.
+    // A pin or unpin whose re-fit failed (too little to stand on, a held
+    // rotation the rooms can't take): the backend dropped the fit, so show
+    // its room match (if any) like a failed Line up, and fetch the status now
+    // rather than show the dropped fit until the poll.
     function surveyPinFailed(e) {
-        if (!(e && e.data && Array.isArray(e.data.rooms))) return;
-        surveyNoteFitFailure(e, surveyAliases());
-        pollSurvey();
+        const d = (e && e.data) || {};
+        if (Array.isArray(d.rooms)) surveyNoteFitFailure(e, surveyAliases());
+        if (Array.isArray(d.rooms) || d.fit_dropped) pollSurvey();
     }
     function surveyToggleSpot(label) {
         const plan = surveyStatus && surveyStatus.plan;
@@ -7647,7 +7880,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         return body;
     }
-    surveyPlanBtn.addEventListener("click", () => {
+    surveyPlanBtn.addEventListener("click", async () => {
         const body = surveyNumbers([
             ["spacing", surveySpacing, 0.5, 10, "Spacing"],
             ["per_room", surveyPerRoom, 1, 10, "Spots per room"],
@@ -7655,6 +7888,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         ]);
         if (!body) return;
         if (body.per_room) body.per_room = Math.floor(body.per_room);
+        if (!(await surveyFitSettle())) return;
         surveyAction(Object.assign({ action: "plan" }, body));
     });
     [surveyDwell, surveyMaxSpots].forEach(el => el.addEventListener("input", () => {
@@ -7684,16 +7918,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     surveyCheckBtn.addEventListener("click", async () => {
         const body = surveyDriveBody(false);
         if (!body) return;
+        if (!(await surveyFitSettle())) return;
         surveyCheckState = null;
         const data = await surveyAction(Object.assign({ action: "preflight" }, body));
         if (data && !("state" in data)) surveyCheckState = data;
         renderSurvey();
     });
     surveyStartBtn.addEventListener("click", async () => {
-        const st = surveyStatus;
-        if (!st || !st.plan) return;
+        if (!surveyStatus || !surveyStatus.plan) return;
         const body = surveyDriveBody(true);
         if (!body) return;
+        if (!(await surveyFitSettle())) return;
+        const st = surveyStatus;
+        if (!st || !st.plan) {
+            // The Rotation / Scale just sent changed the line-up: its plan went with it.
+            bpsToast("The line-up changed, so the plan went with it: plan the spots again.");
+            return;
+        }
         const n = surveyTargets(st).filter(s => s.inRun).length + (body.revisit ? 1 : 0);
         const mins = Math.ceil(n * (surveyDwellValue() + SURVEY_TRAVEL_S) / 60);
         const ok = await bpsConfirm(

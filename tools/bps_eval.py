@@ -162,19 +162,19 @@ _load_core()
 # underscore ones), so callers and tests keep using bps_eval.<name>.
 from bps_survey_core import (  # noqa: E402 - loaded by path just above
     DEFAULT_TRACKER_HEIGHT_M, PIN_WEIGHT, RATIO_MIN_TRUTH_M, REG_MAX_LOO_M, REG_MAX_RMS_M,
-    REG_SCALE_TOL, ROBOT_DOCK_BUSY, ROBOT_DOCKED, ROBOT_FAULT, ROBOT_STOPPED, ROBOT_TRAVEL,
-    SIGN_TEST_MIN_PAIRS, STOP_MAX_MOVE_M, STOP_SETTLE_S, SURVEY_ARRIVE_HOLD_S,
-    SURVEY_BOX_MARGIN_MM, SURVEY_DEPART_S, SURVEY_DWELL_S, SURVEY_EDGE_MARGIN_M,
-    SURVEY_FRAME_TOL_M, SURVEY_HOME_BATTERY, SURVEY_MAX_MINUTES, SURVEY_MIN_BATTERY,
-    SURVEY_MIN_FIXES, SURVEY_PER_ROOM, SURVEY_POLL_S, SURVEY_READ_GAP_S, SURVEY_SPACING_M,
-    ZONE_EDGE_MARGIN_M, _LENGTH_TO_M, RegistrationError, SurveyAbort, _bbox_centre,
-    _check_robot, _classify, _mode, _norm_name, _pin_pairs, _point_in_polygon,
-    _point_seg_dist, _poly_edge_distance, _read_position, _robot_complex, _room_field,
-    _send_home, _send_home_on_cancel, _slug, _state_number, _ts, _xml, _xy_list,
-    _zone_edge_distance, apply_registration, build_plan, calibration_differences,
-    corrections_hash, dedupe_stops, drive_survey, drive_target, fit_similarity, frame_drift_m,
-    layout_snapshot, match_rooms, median_interval, order_targets, paired_compare, parse_layout,
-    percentile, plan_svg, plan_targets, polygon_centroid, register_floor,
+    REG_SCALE_TOL, ROBOT_DOCKED, ROBOT_DOCK_BUSY, ROBOT_FAULT, ROBOT_STOPPED, ROBOT_TRAVEL,
+    SCALE_RATIO_MAX, SCALE_RATIO_MIN, SIGN_TEST_MIN_PAIRS, STOP_MAX_MOVE_M, STOP_SETTLE_S,
+    SURVEY_ARRIVE_HOLD_S, SURVEY_BOX_MARGIN_MM, SURVEY_DEPART_S, SURVEY_DWELL_S,
+    SURVEY_EDGE_MARGIN_M, SURVEY_FRAME_TOL_M, SURVEY_HOME_BATTERY, SURVEY_MAX_MINUTES,
+    SURVEY_MIN_BATTERY, SURVEY_MIN_FIXES, SURVEY_PER_ROOM, SURVEY_POLL_S, SURVEY_READ_GAP_S,
+    SURVEY_SPACING_M, ZONE_EDGE_MARGIN_M, _LENGTH_TO_M, HeldRotationError, RegistrationError,
+    SurveyAbort, _bbox_centre, _check_robot, _classify, _mode, _norm_name, _pin_pairs,
+    _point_in_polygon, _point_seg_dist, _poly_edge_distance, _read_position, _real, _robot_complex,
+    _room_field, _send_home, _send_home_on_cancel, _slug, _state_number, _ts, _xml, _xy_list,
+    _zone_edge_distance, apply_registration, build_plan, calibration_differences, corrections_hash,
+    dedupe_stops, drive_survey, drive_target, fit_similarity, frame_drift_m, held_rotation_deg,
+    held_scale_ratio, layout_snapshot, match_rooms, median_interval, order_targets, paired_compare,
+    parse_layout, percentile, plan_svg, plan_targets, polygon_centroid, register_floor,
     registration_fingerprint, registration_problems, registration_report, robot_entities,
     robot_mm_for_px, robot_rooms, score_stop, score_stops, sensor_metres, stop_from_reads,
     survey_preflight, tour_length_m, tracker_trim_factor, zone_for_point, zone_points,
@@ -874,6 +874,7 @@ def cmd_register(args):
         return 2
     try:
         report = register_floor(info, rooms, aliases=aliases, pins=pins, fix_scale=args.fix_scale,
+                                scale_ratio=args.scale, rotation_deg=args.rotation,
                                 floor_name=floor, map_entity=args.map_entity, max_rms=args.max_rms,
                                 max_loo=args.max_loo, scale_tol=args.scale_tol)
     except RegistrationError as e:
@@ -881,6 +882,9 @@ def cmd_register(args):
               f"zones without a robot room: {e.unmatched_zones}", file=sys.stderr)
         print("error: need at least 2 matched rooms (use --alias 'Robot name=Zone name')", file=sys.stderr)
         return 1
+    except ValueError as e:   # a --rotation or --scale that can't be held
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     zone_point, problems = report["zone_point"], report["problems"]
     pairs, unmatched, unmatched_zones = match_rooms(rooms, info["zones"], aliases, zone_point)
 
@@ -889,8 +893,15 @@ def cmd_register(args):
     for p in report["pairs"]:
         loo = f"{p['loo_m']:.2f} m" if p["loo_m"] is not None else "-"
         print(f"  {p['name']:<20} {p['residual_m']:>8.2f} m {loo:>10}")
-    print(f"  RMS {report['rms_m']:.2f} m, rotation {report['rotation_deg']:.1f} deg, "
-          f"scale {report['px_per_m']:.1f} px/m (floor says {info['scale']:.1f})")
+    rot_held = " (held)" if report["rotation_set"] else ""
+    scale_held = " (held)" if report["scale_set"] else ""
+    print(f"  RMS {report['rms_m']:.2f} m, rotation {report['rotation_deg']:.2f} deg{rot_held}, "
+          f"scale {report['px_per_m']:.1f} px/m = x{report['scale_ratio']:.3f}{scale_held} "
+          f"(floor says {info['scale']:.1f})")
+    free = report["fit_free"]
+    if (rot_held or scale_held) and free is not None:
+        print(f"  the rooms alone (nothing held): rotation {free['rotation_deg']:.2f} deg, "
+              f"scale x{free['scale_ratio']:.3f}, RMS {free['rms_m']:.2f} m")
     if unmatched:
         print(f"  robot rooms with no zone of that name: {', '.join(unmatched)}")
     if unmatched_zones:
@@ -1521,7 +1532,13 @@ def build_parser():
     g.add_argument("--pin", action="append", metavar="RX,RY=PX,PY",
                    help="an exact robot-mm = floor-px point pair (weighs 4 rooms)")
     g.add_argument("--fix-scale", action="store_true",
-                   help="hold the floor's own px/m instead of fitting the scale")
+                   help="hold the floor's own px/m instead of fitting the scale (= --scale 1)")
+    g.add_argument("--rotation", type=float, metavar="DEG",
+                   help="hold the rotation at DEG degrees (as this prints it) and fit the rest "
+                        "around it")
+    g.add_argument("--scale", type=float, metavar="RATIO",
+                   help=f"hold the scale at RATIO times the floor's own px/m "
+                        f"({SCALE_RATIO_MIN:g}-{SCALE_RATIO_MAX:g}; wins over --fix-scale)")
     g.add_argument("--max-rms", type=float, default=REG_MAX_RMS_M)
     g.add_argument("--max-loo", type=float, default=REG_MAX_LOO_M)
     g.add_argument("--scale-tol", type=float, default=REG_SCALE_TOL)

@@ -464,7 +464,7 @@ def test_rooms_from_dataclass_objects_become_plain_dicts(tmp_path, monkeypatch):
 # The endpoint: status shape, admin gating, settings
 # --------------------------------------------------------------------------- #
 STATUS_KEYS = {"state", "is_admin", "settings", "candidates", "registration", "pins", "aliases",
-               "plan", "calibration_hold", "interrupted", "run", "runs"}
+               "fit", "plan", "calibration_hold", "interrupted", "run", "runs"}
 
 
 def test_status_payload_shape(tmp_path, monkeypatch):
@@ -485,6 +485,7 @@ def test_status_payload_shape(tmp_path, monkeypatch):
         assert cand["floors"] == ["F"]
         assert body["registration"] is None and body["plan"] is None and body["run"] is None
         assert body["pins"] == [] and body["aliases"] == {} and body["runs"] == []
+        assert body["fit"] == {"rotation_deg": None, "scale": None}
         assert body["calibration_hold"] is False and body["interrupted"] is None
 
         body = await env.ready()
@@ -621,6 +622,332 @@ def test_an_unpin_that_leaves_too_little_to_fit_says_which_rooms_matched(tmp_pat
         assert body["rooms"] == ["Kitchen", "Lounge"] and "Salon" in body["unmatched_zones"]
         status, body = await env.get()
         assert body["registration"] is None and body["pins"] == []
+    asyncio.run(main())
+
+
+# --------------------------------------------------------------------------- #
+# Holding the line-up's rotation and scale
+# --------------------------------------------------------------------------- #
+NO_HOLDS = {"rotation_deg": None, "scale": None}
+
+
+def test_register_holds_a_number_keeps_what_is_absent_and_null_lets_go(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        assert env.mgr.data["fit"] == NO_HOLDS and env.stored()["fit"] == NO_HOLDS
+        reg = env.mgr.data["registration"]
+        assert reg["rotation_set"] is False and reg["scale_set"] is False
+        assert reg["rotation_deg"] == pytest.approx(0.0, abs=1e-9)
+
+        # A number holds it; the rest is fitted around it.
+        status, body = await env.post("register", rotation_deg=3)
+        assert status == 200, body
+        body = panel_status(body, "idle")
+        assert body["fit"] == {"rotation_deg": 3.0, "scale": None}
+        assert env.stored()["fit"] == {"rotation_deg": 3.0, "scale": None}
+        reg = body["registration"]
+        assert reg["rotation_set"] is True and reg["scale_set"] is False
+        assert reg["rotation_deg"] == pytest.approx(3.0, abs=1e-9)
+        assert reg["fit_free"]["rotation_deg"] == pytest.approx(0.0, abs=1e-6)
+        assert reg["fit_free"]["rms_m"] < 1e-6 < reg["rms_m"]
+        assert body["plan"] is None, "spots planned through the old fit go with it"
+
+        # Absent keeps what is held; a scale joins it.
+        status, body = await env.post("register", scale=1.02)
+        assert status == 200 and body["fit"] == {"rotation_deg": 3.0, "scale": 1.02}
+        reg = body["registration"]
+        assert reg["scale_ratio"] == pytest.approx(1.02) and reg["rotation_deg"] == pytest.approx(3.0)
+        assert reg["rotation_set"] is True and reg["scale_set"] is True and reg["fixed_scale"] is True
+        status, body = await env.post("register")
+        assert status == 200 and body["fit"] == {"rotation_deg": 3.0, "scale": 1.02}
+        assert body["registration"]["rotation_deg"] == pytest.approx(3.0)
+
+        # null lets the rooms decide again.
+        status, body = await env.post("register", rotation_deg=None)
+        assert status == 200 and body["fit"] == {"rotation_deg": None, "scale": 1.02}
+        assert body["registration"]["rotation_set"] is False
+        assert body["registration"]["rotation_deg"] == pytest.approx(0.0, abs=1e-6)
+        # Degrees come back as the panel shows them: 363 is 3.
+        status, body = await env.post("register", rotation_deg=363, scale=None)
+        assert status == 200 and body["fit"] == {"rotation_deg": 3.0, "scale": None}
+        assert env.stored()["fit"] == {"rotation_deg": 3.0, "scale": None}
+    asyncio.run(main())
+
+
+def test_the_older_fix_scale_flag_maps_onto_the_scale_hold(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+
+        async def register(**body):
+            status, res = await env.post("register", **body)
+            assert status == 200, (body, res)
+            return res["fit"]["scale"]
+        assert await register(fix_scale=True) == 1.0
+        assert env.mgr.data["registration"]["scale_set"] is True
+        assert await register(fix_scale=False) is None
+        # Off lets go of the floor's own scale only, not a ratio someone typed.
+        assert await register(scale=1.02) == 1.02
+        assert await register(fix_scale=False) == 1.02
+        assert await register(fix_scale=True) == 1.0
+        # "scale" wins whenever it is there.
+        assert await register(fix_scale=True, scale=None) is None
+        assert await register(fix_scale=False, scale=1.03) == 1.03
+        assert await register(fix_scale=None) == 1.03
+        for bad in ({"fix_scale": "yes"}, {"fix_scale": "yes", "scale": 1.0}):
+            status, res = await env.post("register", **bad)
+            assert status == 400 and "fix_scale" in res["error"], bad
+            assert env.mgr.data["fit"]["scale"] == 1.03
+    asyncio.run(main())
+
+
+def test_an_invalid_hold_is_refused_and_nothing_is_kept(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        assert (await env.post("register", rotation_deg=2, scale=1.01))[0] == 200
+        held = {"rotation_deg": 2.0, "scale": 1.01}
+        before, saves = copy.deepcopy(env.stored()), len(env.hass._store_saves)
+        for body, message in (
+                ({"rotation_deg": "5"}, "must be a number"),
+                ({"rotation_deg": True}, "must be a number"),
+                ({"rotation_deg": [1]}, "must be a number"),
+                ({"rotation_deg": float("nan")}, "finite"),
+                ({"rotation_deg": float("inf")}, "finite"),
+                ({"rotation_deg": 10 ** 400}, "finite"),
+                ({"scale": 0.4}, "between 0.5 and 2"),
+                ({"scale": 2.5}, "between 0.5 and 2"),
+                ({"scale": float("nan")}, "between 0.5 and 2"),
+                ({"scale": False}, "must be a number"),
+                ({"scale": "1"}, "must be a number"),
+                # One bad field refuses the lot: the good ones aren't kept either.
+                ({"rotation_deg": 1, "scale": 9, "aliases": {"Lounge": "Salon"}}, "between"),
+                ({"rotation_deg": 1, "aliases": 5}, "aliases")):
+            status, res = await env.post("register", **body)
+            assert status == 400 and message in res["error"], (body, res)
+            assert env.mgr.data["fit"] == held and env.mgr.data["aliases"] == {}, body
+        assert env.stored() == before and len(env.hass._store_saves) == saves
+    asyncio.run(main())
+
+
+def test_holds_are_kept_when_the_fit_then_fails(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.post("settings", vacuum=VAC, tracker=TRACKER)
+        # Too few rooms match: refused, but the hold is the user's input.
+        env.hass.states.set(MAP_EID, "x", rooms={1: Room(*_box_mm(ZONES_PX["Kitchen"]), 1, "Kitchen"),
+                                                 2: Room(*_box_mm(ZONES_PX["Salon"]), 2, "Lounge")})
+        status, body = await env.post("register", rotation_deg=2, aliases={"Nope": "Hall"})
+        assert status == 400 and body["matched"] == 1, body
+        assert env.stored()["fit"] == {"rotation_deg": 2.0, "scale": None}
+        assert env.stored()["aliases"] == {"Nope": "Hall"}
+        # A rotation the rooms can't take: the error says what they say.
+        env.hass.states.set(MAP_EID, "x", rooms=make_rooms())
+        status, body = await env.post("register", rotation_deg=180)
+        assert status == 400, body
+        assert body["error"] == ("the rotation you set turns the map the wrong way round: "
+                                 "the rooms say about 0.0 deg")
+        assert env.stored()["fit"] == {"rotation_deg": 180.0, "scale": None}
+        assert env.mgr.data["registration"] is None
+        status, body = await env.get()
+        assert panel_status(body, "idle")["fit"] == {"rotation_deg": 180.0, "scale": None}
+        # Letting go of it fits.
+        status, body = await env.post("register", rotation_deg=None)
+        assert status == 200 and body["registration"]["problems"] == [], body
+    asyncio.run(main())
+
+
+def test_a_hold_the_rooms_cannot_take_drops_the_fit_and_its_plan(tmp_path, monkeypatch):
+    # The hold is kept (it is the user's input); the fit made without it is
+    # not, nor the plan made through that: Plan and Start wait for a fit that
+    # holds what the status says is held.
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        assert env.mgr.data["registration"] and env.mgr.data["plan"]
+        status, body = await env.post("register", rotation_deg=180)
+        assert status == 400 and "wrong way round" in body["error"], body
+        assert body["fit_dropped"] is True
+        assert env.stored()["fit"] == {"rotation_deg": 180.0, "scale": None}
+        assert env.stored()["registration"] is None and env.stored()["plan"] is None
+        status, body = await env.get()
+        assert body["registration"] is None and body["plan"] is None
+        status, body = await env.post("plan", per_room=1)
+        assert status == 400 and "Line the robot's map up" in body["error"], body
+        status, body = await env.post("preflight")
+        assert status == 200 and body["ok"] is False
+        assert any("Line the robot's map up" in p for p in body["problems"]), body
+        status, body = await env.post("start")
+        assert status == 400 and "Line the robot's map up" in body["error"], body
+
+        # A pin whose refit can't take the held rotation: the pin stays, the
+        # fit without it goes.
+        status, body = await env.post("register", rotation_deg=80)
+        assert status == 200 and body["registration"]["rotation_set"] is True, body
+        status, body = await env.post("pin", px=[960, 0])
+        assert status == 400 and "wrong way round" in body["error"], body
+        assert body["fit_dropped"] is True
+        assert env.stored()["pins"] == [{"mm": list(DOCK), "px": [960.0, 0.0]}]
+        assert env.stored()["registration"] is None
+        assert (await env.post("plan", per_room=1))[0] == 400
+    asyncio.run(main())
+
+
+def test_a_changed_hold_that_cannot_be_fitted_just_now_drops_the_fit(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        assert (await env.post("register", rotation_deg=1))[0] == 200
+        assert (await env.post("plan", per_room=1))[0] == 200
+        reg = env.mgr.data["registration"]
+        env.hass.states.set(MAP_EID, "x", rooms={})   # the robot's map has no rooms just now
+        # The same holds again: the fit in use still holds them, and stays.
+        status, body = await env.post("register", rotation_deg=1)
+        assert status == 400 and "has no rooms" in body["error"] and "fit_dropped" not in body
+        assert env.mgr.data["registration"] is reg and env.mgr.data["plan"]
+        # Another hold: the fit in use doesn't hold it, so it goes.
+        status, body = await env.post("register", rotation_deg=2)
+        assert status == 400 and "has no rooms" in body["error"] and body["fit_dropped"] is True
+        assert env.stored()["fit"] == {"rotation_deg": 2.0, "scale": None}
+        assert env.stored()["registration"] is None and env.stored()["plan"] is None
+        # A pin the refit can't take in: the fit without it goes as well.
+        env.hass.states.set(MAP_EID, "x", rooms=make_rooms())
+        assert (await env.post("register"))[0] == 200
+        env.hass.states.set(MAP_EID, "x", rooms={})
+        status, body = await env.post("pin", px=[280, 480])
+        assert status == 400 and body["fit_dropped"] is True, body
+        assert env.stored()["pins"] and env.stored()["registration"] is None
+    asyncio.run(main())
+
+
+def test_a_pin_refits_with_the_holds(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.post("settings", vacuum=VAC, tracker=TRACKER)
+        assert (await env.post("register", rotation_deg=2, scale=1.01))[0] == 200
+        for action, body in (("pin", {"px": [280, 480]}), ("unpin", {"index": 0})):
+            status, res = await env.post(action, **body)
+            assert status == 200, res
+            reg = res["registration"]
+            assert ("pin 1" in [p["name"] for p in reg["pairs"]]) == (action == "pin")
+            assert res["fit"] == {"rotation_deg": 2.0, "scale": 1.01}
+            assert reg["rotation_set"] is True and reg["scale_set"] is True, action
+            assert reg["rotation_deg"] == pytest.approx(2.0) and reg["scale_ratio"] == pytest.approx(1.01)
+    asyncio.run(main())
+
+
+def test_another_map_or_floor_lets_go_of_the_holds(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        layout = make_layout()
+        layout["floor"].append({**copy.deepcopy(layout["floor"][0]), "name": "G"})
+        await bps.save_bps_data(env.hass, layout)
+        await env.post("settings", vacuum=VAC, tracker=TRACKER, floor="F")
+        holds = {"rotation_deg": 2.0, "scale": 1.01}
+        for change in ({"floor": "G"}, {"map_entity": UPSTAIRS_EID}):
+            await env.post("settings", floor="F", map_entity=MAP_EID)
+            status, body = await env.post("register", rotation_deg=2, scale=1.01)
+            assert status == 200 and body["fit"] == holds, body
+            # Another tag keeps them: the frame is the same.
+            status, body = await env.post("settings", tracker="phone")
+            assert status == 200 and body["fit"] == holds
+            status, body = await env.post("settings", **change)
+            assert status == 200 and body["fit"] == NO_HOLDS, change
+            assert body["registration"] is None and env.stored()["fit"] == NO_HOLDS
+    asyncio.run(main())
+
+
+def test_a_robot_that_switches_maps_by_itself_leaves_the_old_maps_line_up_behind(
+        tmp_path, monkeypatch):
+    # No map saved: the survey follows the robot's selected one. When the
+    # robot switches by itself, no settings change says so; the pins (Map 0's
+    # mm), the holds and the fit made from them must not carry over anyway.
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        env.hass.states.set(UPSTAIRS_EID, "x", rooms=make_rooms(), friendly_name="Upstairs")
+        await env.ready()
+        assert (await env.post("pin", px=[280, 480]))[0] == 200
+        holds = {"rotation_deg": 2.0, "scale": 1.01}
+        status, body = await env.post("register", **holds)
+        assert status == 200 and body["fit"] == holds and body["pins"]
+        assert env.stored()["settings"]["map_entity"] is None
+
+        async def robot_on(map_name):
+            env.hass.states.set("select.robo_selected_map", map_name)
+            env.mgr._candidates = None
+            return (await env.get())[1]
+        # Shown gone at once, and nothing used from it; kept until a set-up
+        # action on the other map, so the robot switching back brings it back.
+        body = await robot_on("Upstairs")
+        assert body["settings"]["map_entity"] == UPSTAIRS_EID
+        assert (body["fit"], body["pins"], body["registration"], body["plan"]) == (NO_HOLDS, [], None, None)
+        assert env.stored()["fit"] == holds and env.stored()["pins"]
+        body = await robot_on("Something unknown")   # no map known just now: no move
+        assert body["settings"]["map_entity"] is None and body["fit"] == holds and body["registration"]
+        body = await robot_on("Map 0")
+        assert body["fit"] == holds and body["pins"] and body["registration"]["map_entity"] == MAP_EID
+
+        await robot_on("Upstairs")
+        # Any set-up action lets go of it for good: here, another tag.
+        status, body = await env.post("settings", tracker="phone")
+        assert status == 200 and body["fit"] == NO_HOLDS and body["pins"] == [], body
+        assert body["registration"] is None and body["plan"] is None
+        stored = env.stored()
+        assert (stored["fit"], stored["pins"], stored["registration"], stored["plan"]) == (
+            NO_HOLDS, [], None, None)
+        # A Line up there fits Upstairs alone, with nothing of Map 0's.
+        status, body = await env.post("register")
+        reg = body["registration"]
+        assert status == 200 and reg["map_entity"] == UPSTAIRS_EID, body
+        assert (reg["rotation_set"], reg["scale_set"]) == (False, False)
+        assert all(p.get("room") for p in reg["pairs"]), "no pin from Map 0"
+        # Back on Map 0, Map 0's line-up is gone for good.
+        body = await robot_on("Map 0")
+        assert body["registration"] is None and body["pins"] == [] and body["fit"] == NO_HOLDS
+    asyncio.run(main())
+
+
+def test_old_stores_load_without_holds(tmp_path, monkeypatch):
+    norm = survey._normalize_state
+    assert norm({})["fit"] == NO_HOLDS and norm(None)["fit"] == NO_HOLDS
+    assert norm({"registration": {"fixed_scale": False}})["fit"] == NO_HOLDS
+    # Before the holds, "Keep the floor's scale" lived on the fit: kept on.
+    assert norm({"registration": {"fixed_scale": True}})["fit"] == {"rotation_deg": None, "scale": 1.0}
+    # A stored hold is checked like a typed one; one that isn't one lets go.
+    assert norm({"fit": {"rotation_deg": 370, "scale": 7}})["fit"] == {"rotation_deg": 10.0,
+                                                                       "scale": None}
+    assert norm({"fit": {"rotation_deg": True, "scale": 1.1}, "registration": {"fixed_scale": True}}
+                )["fit"] == {"rotation_deg": None, "scale": 1.1}
+    assert norm({"fit": "x"})["fit"] == NO_HOLDS
+    # The pair the line-up is for: a store from before it has the fit's own.
+    assert norm({})["fit_for"] is None and norm({"fit_for": "x"})["fit_for"] is None
+    assert norm({"registration": {"map_entity": MAP_EID, "floor": "F"}})["fit_for"] == {
+        "vacuum": None, "map_entity": MAP_EID, "floor": "F"}
+    assert norm({"fit_for": {"vacuum": 5, "map_entity": MAP_EID, "floor": ""},
+                 "registration": {"map_entity": "image.other", "floor": "G"}})["fit_for"] == {
+        "vacuum": None, "map_entity": MAP_EID, "floor": None}
+
+    async def main():
+        # A fit saved before the holds still reads as the panel expects.
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.mgr.data["registration"]
+        for key in ("rotation_set", "scale_set", "fit_free"):
+            del reg[key]
+        reg["fixed_scale"] = True
+        body = panel_status((await env.get())[1], "idle")
+        reg = body["registration"]
+        assert (reg["rotation_set"], reg["scale_set"], reg["fit_free"]) == (False, True, None)
     asyncio.run(main())
 
 
@@ -952,6 +1279,10 @@ def test_home_refused_while_a_run_is_going(tmp_path, monkeypatch):
         assert status == 400 and "Stop" in body["error"]
         assert (await env.post("start", max_spots=1, dwell=60))[0] == 400   # one at a time
         assert (await env.post("register"))[0] == 400
+        status, body = await env.post("register", rotation_deg=3, scale=1.1)
+        assert status == 400 and "running" in body["error"]
+        assert env.mgr.data["fit"] == {"rotation_deg": None, "scale": None}
+        assert env.stored()["fit"] == {"rotation_deg": None, "scale": None}
         await survey.async_shutdown_survey(env.hass)
     asyncio.run(main())
 
@@ -1694,12 +2025,15 @@ PANEL_STATUS = {
     "registration": Maybe({
         "floor": "str", "created": "num", "a": "pt", "b": "pt", "flip": "bool", "rms_m": "num",
         "rotation_deg": "num", "scale_ratio": "num?", "px_per_m": "num", "floor_scale": "num",
-        "fixed_scale": "bool", "problems": ["str"],
+        "fixed_scale": "bool", "rotation_set": "bool", "scale_set": "bool",
+        "fit_free": Maybe({"rotation_deg": "num", "scale_ratio": "num?", "rms_m": "num"}),
+        "problems": ["str"],
         "pairs": [{"name": "str", "residual_m": "num", "loo_m": "num?"}],
         "rooms_px": [{"name": "str", "zone": "str?", "poly": ["pt"], "matched": "bool"}],
     }),
     "pins": [{"mm": "pt", "px": "pt"}],
     "aliases": Each("str"),
+    "fit": {"rotation_deg": "num?", "scale": "num?"},
     "plan": Maybe({"created": "num", "targets": [{"label": "str", "px": "pt"}], "disabled": ["str"],
                    "dock_px": "pt?", "dock_mm": "pt?", "tour_m": "num",
                    "skipped": [{"zone": "str", "why": "str"}]}),
@@ -1893,6 +2227,17 @@ def test_the_panel_speaks_the_backends_actions_and_limits():
     html = (frontend / "index.html").read_text(encoding="utf-8")
     dwell = re.search(r'<input[^>]*id="surveyDwell"[^>]*>', html).group(0)
     assert f'min="{survey.DWELL_MIN_S:g}"' in dwell and f'max="{survey.DWELL_MAX_S:g}"' in dwell
+    # The Scale hold: the field's range and the panel's own check are the core's.
+    scale = re.search(r'<input[^>]*id="surveyScale"[^>]*>', html).group(0)
+    assert f'min="{core.SCALE_RATIO_MIN:g}"' in scale and f'max="{core.SCALE_RATIO_MAX:g}"' in scale
+    lo, hi = re.search(r'read\(surveyScaleIn, "Scale", ([\d.]+), ([\d.]+)\)', block).groups()
+    assert (float(lo), float(hi)) == (core.SCALE_RATIO_MIN, core.SCALE_RATIO_MAX)
+    # A step from an empty field starts at the fitted value rounded to the
+    # field's own step: the panel's decimals are the fields' steps.
+    for field, key in (("surveyRotation", "rotation_deg"), ("surveyScale", "scale")):
+        step = re.search(r'step="([\d.]+)"', re.search(rf'<input[^>]*id="{field}"[^>]*>', html).group(0))
+        digits = re.search(rf'key: "{key}", digits: (\d+)', block)
+        assert float(step.group(1)) == 10 ** -int(digits.group(1)), field
     # The preflight's waivers are named after the panel's own tick boxes.
     for _cli, panel in survey._PANEL_WORDING:
         for label in re.findall(r'"([^"]+)"', panel):

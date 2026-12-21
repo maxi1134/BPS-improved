@@ -3512,6 +3512,9 @@ body[data-tab="survey"] .bps-survey-panel {
 .bps-survey-panel .bps-calib-status:empty { display: none; }
 .bps-survey-panel .bps-calib-missing p { margin: 4px 0; }
 .bps-survey-nums .bps-input { text-align: right; }
+/* Rotation / Scale holds under the Line up buttons; empty = fitted ("auto (…)"). */
+.bps-survey-panel .bps-survey-fit { margin: 10px 0 4px; }
+.bps-survey-fit-hint { color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.4; margin: 0 0 4px; }
 .bps-survey-checks { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 2px; }
 /* The pin-placing button reads as "on" while the next map click places a pin. */
 #surveyPinMode.is-armed { border-color: hsl(var(--sidebar-primary)); color: hsl(var(--sidebar-primary)); }

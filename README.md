@@ -711,7 +711,20 @@ the floor's scale**.
 
 Want it tighter? Press **Add a pin** and click where the robot is on the map.
 Docked is the easiest: you know exactly where the dock is. Each pin pulls the
-fit toward a spot you're sure of.
+fit toward a spot you're sure of. Pins at the two far ends of the house do
+the most for the angle; one near the middle mostly fixes where things sit.
+
+Know better than the rooms? Type it in **Rotation (°)** or **Scale (×)**, and
+the fit works out the rest around it. Empty means the rooms decide, and the
+empty field shows what they came up with. In my house the robot's own walls
+sit at about −1.6° against mine, and one line-up had the rooms saying −2.1°,
+so I typed `-1.6`. Scale is relative to your floor's: `1` is the same as
+**Keep the floor's scale**. A value that makes the rooms disagree still keeps
+Plan and Start off, and an angle the rooms can't take at all drops the
+line-up until you clear it or type another.
+
+If the robot switches to another map by itself, the line-up, pins and held
+values made for the old map are set aside: line up again on the new one.
 
 #### 4: Plan the spots
 
@@ -823,6 +836,10 @@ up:
   two names swapped);
 - a scale more than 10% off your floor's;
 - a floor plan that looks mirrored.
+
+`--rotation -1.6` and `--scale 1.0` hold the angle or the scale (relative to
+your floor's) and fit the rest around them, like the panel's fields.
+`--fix-scale` is the same as `--scale 1`.
 
 Check it with the robot docked:
 
