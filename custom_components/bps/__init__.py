@@ -826,6 +826,25 @@ def _scanner_diagnostics(hass, coordinates_json):
     return {"unmatched_receivers": unmatched, "unplaced_scanners": unplaced}
 
 
+def register_links_listener(hass):
+    """A Bermuda distance sensor added, renamed or enabled: work out again
+    which sensor each receiver is read from (the tracking loop does it). One
+    listener, whatever the reloads; unload removes it."""
+    old_unsub = hass.data.pop("bps_links_listener_unsub", None)
+    if old_unsub:
+        old_unsub()
+    hass.data["bps_links_listener_unsub"] = hass.bus.async_listen(
+        "entity_registry_updated", links_mod.on_registry_updated(hass))
+
+
+def _registry_has(registry, entity_id):
+    """Whether the entity registry has entity_id (False on any trouble)."""
+    try:
+        return registry is not None and registry.async_get(entity_id) is not None
+    except Exception:  # noqa: BLE001 - a debug view's detail
+        return False
+
+
 def _scanner_linking(hass, coordinates_json):
     """Debug view for issue #64: for every placed receiver, the Bermuda distance
     sensors that feed it and each one's current state.
@@ -861,11 +880,17 @@ def _scanner_linking(hass, coordinates_json):
     states = {s["entity_id"]: s for rows_ in by_slug.values() for s in rows_}
     relinked = {}
     bucket = hass.data.get(DOMAIN) if isinstance(getattr(hass, "data", None), dict) else None
-    for device, found in ((bucket or {}).get(IDENTITY_LINKS_KEY) or {}).items():
+    links = (bucket or {}).get(IDENTITY_LINKS_KEY) or {}
+    registry = er.async_get(hass) if links else None
+    for device, found in links.items():
         for slug, eid in (found or {}).items():
             st = states.get(eid)
+            named = f"sensor.{device}_distance_to_{slug}"
             relinked.setdefault(slug, {})[device] = {
                 "device": device, "entity_id": eid, "via": "identity",
+                # The sensor named after the receiver exists, another board's
+                # (a replaced one): not an old name, a new board's sensor.
+                "replaced": named in states or _registry_has(registry, named),
                 "state": st["state"] if st else None}
 
     placed = _placed_receivers(coordinates_json)
@@ -1157,6 +1182,9 @@ async def update_receiver_radii(hass, eids):
     # sensors is read from the sensor for that probe, whatever it is called
     # (links.py); every other one by its name. {} for nearly every tracker.
     linked = links_mod.linked_sensors(hass, eids["entity"])
+    # Each reading's age, read once a cycle: a receiver placed on two floors
+    # is kept or dropped on both, and the capture's flag is that decision.
+    ages = {}
     for floor in (f for f in eids["data"]["floor"] if f["scale"] is not None):
         for receiver in floor["receivers"]:
             entity_id = linked.get(receiver["entity_id"]) or \
@@ -1169,8 +1197,10 @@ async def update_receiver_radii(hass, eids):
                 # fix to a receiver that can no longer see the device. Removing
                 # "distance" takes this receiver out of the cycle's candidate
                 # solve (see extract_candidate_floors).
-                age = _reading_age_secs(rec_value)
-                stale = bool(max_age) and age is not None and age > max_age
+                if entity_id not in ages:
+                    age = _reading_age_secs(rec_value)
+                    ages[entity_id] = (age, bool(max_age) and age is not None and age > max_age)
+                age, stale = ages[entity_id]
                 if captured is not None:
                     _capture_reading(captured, floor, receiver, rec_value, age, stale)
                 if stale:
@@ -2087,13 +2117,7 @@ async def async_setup(hass, config):
 
         hass.bus.async_listen_once("homeassistant_stop", handle_homeassistant_stop)
 
-        # A Bermuda distance sensor added, renamed or enabled: work out again
-        # which sensor each receiver is read from (the tracking loop does it).
-        old_unsub = hass.data.pop("bps_links_listener_unsub", None)
-        if old_unsub:
-            old_unsub()
-        hass.data["bps_links_listener_unsub"] = hass.bus.async_listen(
-            "entity_registry_updated", links_mod.on_registry_updated(hass))
+        register_links_listener(hass)
 
         await async_restore_calibration_state(hass)
         await async_start_auto_if_enabled(hass)

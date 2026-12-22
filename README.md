@@ -777,11 +777,17 @@ after a receiver is missing (or is another probe's), and the tracker has exactly
 one working sensor for that receiver's probe under another name, BPS reads
 that one. It only does it when there's no doubt: the other trackers have to
 agree on which probe the receiver is, and a disabled sensor or an offline
-probe stays a warning, because there's nothing to read. **Check** then lists
-the receiver as a note instead of a warning, and the Debugging tab's
-**Receiver linking** marks the sensor it reads with *old name*. Renaming the
-sensor is still the tidy fix; it just doesn't cost you the receiver in the
-meantime. I replayed my second survey run with my three renamed probes read
+probe stays a warning, because there's nothing to read. When a name moved to
+another probe (a new board took over "Salon" while the old one lives on as
+"Shed"), Bermuda's names for the sensors say which probe is called what now,
+and BPS goes by them; where they can't tell, it leaves things as they are,
+since a wrong guess puts another probe's distance at the receiver. **Check**
+then lists the receiver as a note instead of a warning, and the Debugging
+tab's **Receiver linking** marks the sensor it reads with *old name* (or *new
+board*, when the sensor named after the receiver is an old board's). Renaming
+the sensor is still the tidy fix; it just doesn't cost you the receiver in the
+meantime. The command line's `survey drive` and `record --sensors` read the
+same sensors BPS does. I replayed my second survey run with my three renamed probes read
 this way: the tag's mean error went from 1.76 m to 1.02 m, and it landed in
 the right room at 16 of 18 spots instead of 11.
 
@@ -838,9 +844,11 @@ old), the corrections on each floor, the trim and the tag's height. If you
 save the layout while a run is going, it keeps the new one too, and the end of
 the file says the layout changed. That's what lets me replay a run later under
 other settings and know the answer is the one BPS would have given, not a
-guess from the 5-second sensor samples. I checked it on my three runs: the
-replay lands within a millimetre of every one of BPS's 4,346 positions, on
-the same floor and in the same room.
+guess from the 5-second sensor samples. I checked it on my three runs: from
+the settle time to the end of each stop, the replay lands within a millimetre
+of every one of BPS's 970 positions, on the same floor and in the same room.
+The 30 seconds kept before each stop are there for the math to warm up, so
+the replay's first few seconds of each window can differ.
 
 Run the same plan again later: the spots keep their names, so you can compare
 runs spot by spot. Voila!

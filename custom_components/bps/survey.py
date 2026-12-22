@@ -480,12 +480,20 @@ def _duration(minutes):
     return f"{h} hours" if not m else f"{h} h {m:02d} min"
 
 
-def relinked_note(tracker, receiver, sensor):
-    """The panel's note for a receiver read through its probe's identity."""
+def relinked_note(tracker, receiver, sensor, taken=False):
+    """The panel's note for a receiver read through its probe's identity.
+    taken: sensor.<tracker>_distance_to_<receiver> exists (another board's,
+    an old or replaced one): it has to go before the names can agree."""
+    expected = f"sensor.{tracker}_distance_to_{receiver}"
+    if taken:
+        return (f"{receiver}: the tag's {expected} is another board's (an old or replaced one), "
+                f"so BPS reads {sensor}, the sensor for the probe the other trackers hear at "
+                f"{receiver}, matched by its identity, and the receiver counts. To make the "
+                f"names agree, delete or rename {expected} in Settings > Entities first, then "
+                f"rename {sensor} to {expected}.")
     return (f"{receiver}: Bermuda kept this probe's old name in the tag's sensor ({sensor}), "
             "so BPS reads that one, matched by the probe's identity, and the receiver counts. "
-            f"Renaming it to sensor.{tracker}_distance_to_{receiver} in Settings > Entities "
-            "makes the names agree.")
+            f"Renaming it to {expected} in Settings > Entities makes the names agree.")
 
 
 def _split_links(links):
@@ -720,8 +728,14 @@ class InputLog:
         if src is None:
             return len(self.layouts) - 1
         if src is not self._layout_src:
+            # One the tracking loop copes with but layout_snapshot doesn't
+            # (a junk field it reads strictly): the cycles say it's unknown,
+            # never the previous layout's.
+            try:
+                snap = _json_safe(core.layout_snapshot(src)) if isinstance(src, dict) else None
+            except Exception as e:  # noqa: BLE001 - the caller is the tracking loop
+                snap = {"unreadable": str(e)[:200]}
             self._layout_src = src
-            snap = _json_safe(core.layout_snapshot(src)) if isinstance(src, dict) else None
             if snap is not None and (not self.layouts or snap != self.layouts[-1]):
                 self.layouts.append(snap)
         return len(self.layouts) - 1
@@ -772,10 +786,14 @@ class InputLog:
         limit), "settings"?: {"trim", "tracker_height", "max_age", "via"?:
         {receiver: sensor} (read through their probe's identity, links.py)},
         "corrections"?: [[receiver index, floor index, factor], ...], "layout"?:
-        layout_snapshot}]}. Settings, corrections and the layout appear on the
-        first cycle kept and again only when they change. t is unrounded: the
-        Kalman step is time-based, and a replay at millisecond times already
-        drifts the published fix."""
+        layout_snapshot, or {"unreadable": why} for one that couldn't be
+        taken}]}. Settings, corrections and the layout appear on the first
+        cycle kept and again only when they change. t is unrounded: the Kalman
+        step is time-based, and a replay at millisecond times already drifts
+        the published fix. What the solver carries from cycle to cycle (the
+        Kalman, the floor it's on) isn't recorded: a replay starts it cold at
+        a window's first cycle and matches BPS once it has settled, well
+        before the stop's scored part."""
         out, last_sid, last_lid, last_corr = [], None, None, {}
         for t, sid, lid, idx, metres, ages, stale, cidx, cfloor, cval in self.cycles:
             if not keep(t):
@@ -1642,12 +1660,14 @@ class SurveyManager:
         # Receivers BPS never hears this tag through: the run measures BPS
         # without them, which no other tracker may share. Not a refusal -
         # that is how BPS tracks the tag today - but worth knowing first.
+        entries = []
         try:
-            links = core.receiver_links(tracker, placed_receivers(snap),
-                                        bermuda_distance_entries(self.hass))
+            entries = bermuda_distance_entries(self.hass)
+            links = core.receiver_links(tracker, placed_receivers(snap), entries)
         except Exception as e:  # noqa: BLE001 - a check that can't run refuses nothing
             _LOGGER.debug("Robot survey: could not check the tag's receiver links: %s", e)
             links = []
+        registered = {e.get("entity_id") for e in entries}
         # Receivers whose probe was renamed after Bermuda made the tag's
         # sensors count all the same: the tracking loop reads the sensor for
         # that probe whatever it is called (links.py). Worked out afresh here,
@@ -1656,7 +1676,9 @@ class SurveyManager:
         relinked = dict(links_mod.linked_sensors(self.hass, tracker))
         links = [f for f in links if f.get("receiver") not in relinked]
         warnings = [link_warning(finding) for finding in links]
-        notes += [relinked_note(tracker, rx, eid) for rx, eid in sorted(relinked.items())]
+        notes += [relinked_note(tracker, rx, eid,
+                                taken=f"sensor.{tracker}_distance_to_{rx}" in registered)
+                  for rx, eid in sorted(relinked.items())]
         if targets:
             minutes = core.survey_estimate_minutes(len(targets), dwell)
             notes.append(f"{len(targets)} spot(s), about {minutes:.0f} minutes, then back to the dock. "
@@ -2123,7 +2145,10 @@ class SurveyManager:
         finally:
             # Written (or not to be): nothing reads it after this, and the
             # finished run stays on as the panel's last run until the next.
+            # The hook went with stop() above; its bound method still held
+            # the old log.
             recorder.inputs = InputLog()
+            recorder._capture = recorder.inputs.add
         self._unregister_shutdown()
         _LOGGER.info("Robot survey %s ended: %s (%s)", run["id"], run["ended"], run["counts"])
         if recancel:
