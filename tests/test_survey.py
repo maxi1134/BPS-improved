@@ -2859,11 +2859,44 @@ def test_the_run_stops_at_the_limit_worked_out_for_its_plan(tmp_path, monkeypatc
 
 
 def test_the_panel_says_when_the_cap_cuts_a_plan_short():
-    assert survey._limit_note(2, 60) == (
+    assert survey._limit_note(21.0, 2, 60) == (
         "If it's still going after 21 minutes, it's sent home after the spot it's on.")
-    assert survey._limit_note(43, 120).startswith("If it's still going after 3 h 07 min")
-    assert survey._limit_note(200, 600).startswith(
-        "Runs stop at 6 hours whatever the plan, so it may be sent home before the last spots")
-    assert [survey._duration(m) for m in (21, 119, 120, 187, 360)] == [
-        "21 minutes", "119 minutes", "2 hours", "3 h 07 min", "6 hours"]
+    assert survey._limit_note(187.0, 43, 120).startswith("If it's still going after 3 h 07 min")
+    assert survey._limit_note(360.0, 200, 600) == (
+        "No new spot is started after 6 hours, whatever the plan, so it may be sent home before "
+        'the last spots: set "Only the first N spots" to make it shorter.')
+    # Cut short by the night, not the cap: preflight's own note says why.
+    assert survey._limit_note(60.0, 200, 600).startswith("If it's still going after 60 minutes")
+    assert [survey._duration(m) for m in (1, 21, 119, 120, 187, 360)] == [
+        "1 minute", "21 minutes", "119 minutes", "2 hours", "3 h 07 min", "6 hours"]
+
+
+def test_the_cap_and_the_night_reach_the_run(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        monkeypatch.setattr(core, "SURVEY_STOP_ALLOW_S", 12000.0)     # uncapped: 417 minutes
+        status, res = await env.post("preflight", max_spots=2, dwell=60)
+        assert status == 200 and any("No new spot is started after 6 hours" in n
+                                     for n in res["notes"]), res["notes"]
+        status, body = await env.post("start", max_spots=2, dwell=60)
+        assert status == 200, body
+        assert env.mgr.run["header"]["time_limit_min"] == 360.0
+        await env.mgr.task
+        # Started at 21:50 without "Allow at night": no new spot after 22:00
+        # (the plan's own limit is 21 minutes).
+        monkeypatch.setattr(core, "SURVEY_STOP_ALLOW_S", 120.0)
+        evening = NOON.replace(hour=21, minute=50)
+        monkeypatch.setattr(survey.dt_util, "now", lambda: evening)
+        env.world.advance(5)
+        status, res = await env.post("preflight", max_spots=2, dwell=60)
+        assert res["ok"] is True and any(
+            'no new spot is started after 22:00, 10 minutes from now (tick "Allow at night" to go '
+            'on)' in n for n in res["notes"]), res
+        status, body = await env.post("start", max_spots=2, dwell=60)
+        assert status == 200, body
+        assert env.mgr.run["header"]["time_limit_min"] == 10.0
+        await env.mgr.task
+    asyncio.run(main())
 

@@ -1430,7 +1430,8 @@ def cmd_survey_drive(args):
         return 1
     minutes = survey_estimate_minutes(len(targets), args.dwell)
     print(f"\nAbout to drive {args.robot} to {len(targets)} spot(s), about {minutes:.0f} minutes, "
-          f"then back to the dock (sent home after {args.max_minutes:g} minutes at the latest).")
+          f"then back to the dock (no new spot after {args.max_minutes:g} minutes; the one under "
+          "way finishes).")
     print("  - the tag sits flat on top, off the lidar turret")
     print("  - doors are open, nothing on the floor it can catch on, someone is home")
     print("  - no Roborock app schedule starts in the meantime")

@@ -1829,7 +1829,8 @@ def test_a_timed_out_leg_whose_read_never_comes_back():
     assert reason == "couldn't read where it stopped"
 
 
-def _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=1, extra=None, linking=None):
+def _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=1, extra=None, linking=None,
+               spots=1):
     import argparse
     layout = {"floor": [
         {"name": "F", "scale": 0.04, "zones": [],
@@ -1863,8 +1864,9 @@ def _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=1, extra=None, 
             return (0.0, 0.0)
 
     (tmp_path / "reg.json").write_text(json.dumps({"floor": "F"}))
-    (tmp_path / "plan.json").write_text(json.dumps({"targets": [{"label": "s1", "mm": [1, 1]}],
-                                                    "dock_mm": [0, 0]}))
+    (tmp_path / "plan.json").write_text(json.dumps({
+        "targets": [{"label": f"s{i + 1}", "mm": [1, 1]} for i in range(spots)],
+        "dock_mm": [0, 0]}))
     monkeypatch.setattr(ev, "_token", lambda a: "t")
     monkeypatch.setattr(ev, "_fetch_layout", lambda b, t: layout)
     monkeypatch.setattr(ev, "_map_rooms", lambda *a: {})
@@ -1878,10 +1880,11 @@ def _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=1, extra=None, 
                         else (linking or {"placed": []}) if url.endswith("/scanner_linking")
                         else states)
     monkeypatch.setattr("builtins.input", lambda prompt="": "no")
-    args = argparse.Namespace(url="http://ha", reg=str(tmp_path / "reg.json"),
-                              plan=str(tmp_path / "plan.json"), max_targets=None, map_entity=None,
-                              revisit=False, robot="vacuum.q", position_service=None, tracker="tag",
-                              height=0.1, dwell=60.0, yes=False, **(extra or {}))
+    args = argparse.Namespace(**{
+        "url": "http://ha", "reg": str(tmp_path / "reg.json"), "plan": str(tmp_path / "plan.json"),
+        "max_targets": None, "map_entity": None, "revisit": False, "robot": "vacuum.q",
+        "position_service": None, "tracker": "tag", "height": 0.1, "dwell": 60.0, "yes": False,
+        **(extra or {})})
     rc = ev.cmd_survey_drive(args)
     return rc, capsys.readouterr()
 
@@ -1968,10 +1971,81 @@ def test_cli_drive_takes_its_time_limit_from_the_plan(tmp_path, monkeypatch, cap
     states = [{"entity_id": "sensor.tag_distance_to_rx_a", "attributes": {}},
               {"entity_id": "sensor.tag_distance_to_rx_b", "attributes": {}}]
     _rc, out = _cli_drive(tmp_path, monkeypatch, capsys, states)
-    assert "about 2 minutes, then back to the dock (sent home after 18 minutes at the latest)" \
-        in out.out, out.out
+    assert "about 2 minutes, then back to the dock (no new spot after 18 minutes; the one under " \
+        "way finishes)" in out.out, out.out
     _rc, out = _cli_drive(tmp_path, monkeypatch, capsys, states, extra={"max_minutes": 45.0})
-    assert "(sent home after 45 minutes at the latest)" in out.out, out.out
+    assert "(no new spot after 45 minutes;" in out.out, out.out
+
+
+def test_the_parser_leaves_the_time_limit_to_the_plan():
+    args = ev.build_parser().parse_args([
+        "survey", "drive", "--url", "u", "--plan", "p", "--reg", "r", "--robot", "vacuum.q",
+        "--tracker", "tag", "--out", "o", "--stops-out", "s"])
+    assert args.max_minutes is None
+
+
+@pytest.mark.parametrize("extra, want", [
+    ({"max_targets": 1, "revisit": True}, (2, 21.0)),     # what's driven: 2 * 180 s + 15 min
+    ({"dwell": 30000.0}, (3, 360.0)),                    # the cap
+    ({"max_minutes": 45.0}, (3, 45.0)),                  # your own
+])
+def test_cli_drive_hands_the_plans_time_limit_to_the_drive(tmp_path, monkeypatch, capsys,
+                                                           extra, want):
+    states = [{"entity_id": "sensor.tag_distance_to_rx_a", "attributes": {}},
+              {"entity_id": "sensor.tag_distance_to_rx_b", "attributes": {}}]
+    seen = []
+
+    class Rec:
+        def __init__(self, *a, **k):
+            pass
+
+        def open(self):
+            return self
+
+        def run(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def close(self):
+            pass
+
+    async def drive(link, targets, dock_mm, opts, emit, log, heard=None, counts=None):
+        seen.append((len(targets), opts.max_minutes))
+        return "all spots done", counts
+    monkeypatch.setattr(ev, "Recorder", Rec)
+    monkeypatch.setattr(ev, "drive_survey", drive)
+    rc, out = _cli_drive(tmp_path, monkeypatch, capsys, states, spots=3, extra={
+        "yes": True, "out": str(tmp_path / "rec.jsonl"), "stops_out": str(tmp_path / "s.jsonl"),
+        "sensors": None, **extra})
+    assert rc == 0 and seen == [want], out
+
+
+def test_the_night_rule_holds_for_the_whole_run():
+    import datetime as dt
+    reg, rooms = _survey_reg()
+    plan = {"registration": ev.registration_fingerprint(reg)}
+
+    def preflight(hour, minute, allow_night=False, max_minutes=187.0, dwell=120.0):
+        opts = types.SimpleNamespace(ignore_dock_error=False, min_battery=60, allow_autocal=False,
+                                     allow_night=allow_night, max_minutes=max_minutes, dwell=dwell)
+        problems, notes = asyncio.run(ev.survey_preflight(
+            FakeRobot(), opts, {}, reg, rooms, plan, dt.datetime(2026, 12, 20, hour, minute)))
+        return problems, notes, opts.max_minutes
+    # Started at 20:30: no new spot after 22:00, 90 minutes on.
+    problems, notes, limit = preflight(20, 30)
+    assert problems == [] and limit == 90.0
+    assert "no new spot is started after 22:00, 90 minutes from now (--allow-night to go on)" in notes
+    assert preflight(12, 0)[2] == 187.0                    # ends long before the night
+    assert preflight(20, 30, allow_night=True)[2] == 187.0
+    # Too late for a single spot (120 s dwell + 120 s): refused, not a run that ends at once.
+    problems, _notes, _limit = preflight(21, 57)
+    assert any("nearly 22:00" in p and "--allow-night to run anyway" in p for p in problems)
+    assert preflight(21, 56)[0] == [] and preflight(21, 56)[2] == 4.0
+    # A caller with no limit (the record step): nothing to cap.
+    problems, notes, limit = preflight(20, 30, max_minutes=None)
+    assert problems == [] and limit is None and not any("22:00" in n for n in notes)
 
 
 # --------------------------------------------------------------------------- #

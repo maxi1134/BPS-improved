@@ -104,6 +104,7 @@ _ROOM_FIELDS = ("x0", "y0", "x1", "y1", "name", "number")
 _PANEL_WORDING = (
     ("(sort it out, or --ignore-dock-error)", '(sort it out, or tick "Ignore the dock error")'),
     ("--allow-night to run anyway", 'tick "Allow at night" to run anyway'),
+    ("(--allow-night to go on)", '(tick "Allow at night" to go on)'),
     ("(or --allow-autocal)", ""),
 )
 
@@ -462,12 +463,13 @@ def link_warning(link):
             "trackers have one). Reloading Bermuda may add it.")
 
 
-def _limit_note(spots, dwell):
-    """What the panel says about the run's time limit (survey_time_limit)."""
-    limit = core.survey_time_limit(spots, dwell)
-    if core.survey_time_limit(spots, dwell, cap=None) > limit:
-        return (f"Runs stop at {_duration(limit)} whatever the plan, so it may be sent home "
-                "before the last spots: Only the first N spots makes it shorter.")
+def _limit_note(limit, spots, dwell):
+    """What the panel says about the run's time limit: `limit`, the one the
+    run gets (survey_time_limit, or less to stop before the night)."""
+    if limit >= core.SURVEY_LIMIT_CAP_MIN and core.survey_time_limit(spots, dwell, cap=None) > limit:
+        return (f"No new spot is started after {_duration(limit)}, whatever the plan, so it may "
+                'be sent home before the last spots: set "Only the first N spots" to make it '
+                "shorter.")
     return f"If it's still going after {_duration(limit)}, it's sent home after the spot it's on."
 
 
@@ -475,7 +477,7 @@ def _duration(minutes):
     """90 -> "90 minutes", 150 -> "2 h 30 min", 360 -> "6 hours"."""
     minutes = int(round(minutes))
     if minutes < 120:
-        return f"{minutes} minutes"
+        return "1 minute" if minutes == 1 else f"{minutes} minutes"
     h, m = divmod(minutes, 60)
     return f"{h} hours" if not m else f"{h} h {m:02d} min"
 
@@ -1681,8 +1683,8 @@ class SurveyManager:
                   for rx, eid in sorted(relinked.items())]
         if targets:
             minutes = core.survey_estimate_minutes(len(targets), dwell)
-            notes.append(f"{len(targets)} spot(s), about {minutes:.0f} minutes, then back to the dock. "
-                         + _limit_note(len(targets), dwell))
+            notes.append(f"{len(targets)} spot(s), about {_duration(minutes)}, then back to the "
+                         "dock. " + _limit_note(opts.max_minutes, len(targets), dwell))
         prepared = SimpleNamespace(link=link, opts=opts, targets=targets, snap=snap, reg=reg,
                                    plan=plan, tracker=tracker, vacuum=vacuum, entities=entities,
                                    links=links, relinked=relinked)

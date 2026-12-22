@@ -2178,4 +2178,15 @@ async def survey_preflight(link, opts, layout, reg, rooms, plan, now_local):
     hour = now_local.hour
     if (hour >= 22 or hour < 7) and not opts.allow_night:
         problems.append("it's night (22:00-07:00); --allow-night to run anyway")
+    elif not opts.allow_night and getattr(opts, "max_minutes", None) is not None:
+        # The night rule holds for the whole run, not just its start: the time
+        # limit can be hours, and it is only checked before each spot.
+        left = 22 * 60 - (hour * 60 + now_local.minute)
+        if left * 60 < float(opts.dwell) + SURVEY_STOP_ALLOW_S:
+            problems.append("it's nearly 22:00, too late for a spot to finish before the "
+                            "night; --allow-night to run anyway")
+        elif opts.max_minutes > left:
+            opts.max_minutes = float(left)
+            notes.append(f"no new spot is started after 22:00, {left} minutes from now "
+                         "(--allow-night to go on)")
     return problems, notes

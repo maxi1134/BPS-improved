@@ -809,8 +809,10 @@ after 33 spots. Since 2.6.1 it comes from the plan: every spot gets its
 listening time plus 2 minutes (mine took about 1 extra minute, a bit over 2 at
 worst), and the run gets 15 minutes more for map reads that fail and get
 retried. 43 spots at 120 seconds gives just over 3 hours. It's checked before
-each spot, so the spot it's on always finishes, and no run goes past 6 hours.
-**Check** tells you the limit along with the estimate.
+each spot, so the spot it's on always finishes, and no new spot is started
+after 6 hours, whatever the plan. Without **Allow at night**, no new spot is
+started after 22:00 either. **Check** tells you the limit along with the
+estimate.
 
 Reading the robot's position fails now and then ("Something went wrong
 creating the map"), sometimes for minutes. Two of my first three runs died
