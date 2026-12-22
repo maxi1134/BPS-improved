@@ -20,6 +20,7 @@ import pytest
 
 import bps
 from bps import calibration as cal_mod
+from bps.const import SURVEY_CAPTURE_KEY
 from bps import survey
 from bps import survey_core as core
 from conftest import make_hass
@@ -352,7 +353,10 @@ class Env:
         hass.async_add_shutdown_job = add_shutdown_job
 
         def background(coro, name, eager_start=True):
-            return asyncio.get_running_loop().create_task(coro, name=name)
+            # Eager, as Home Assistant starts them: the task runs up to its
+            # first wait inside this call.
+            return asyncio.Task(coro, loop=asyncio.get_running_loop(), name=name,
+                                eager_start=eager_start)
         hass.async_create_background_task = background
         hass.states.set("select.robo_selected_map", "Map 0")
         hass.states.set(MAP_EID, "2026-12-20T10:00:00", rooms=make_rooms(), friendly_name="Robo map")
@@ -373,6 +377,9 @@ class Env:
 
     async def get(self, user=ADMIN, **query):
         res = await survey.BPSSurveyAPI().get(Req(self.hass, None, user, query))
+        if not hasattr(res, "json_body"):        # a file served as it is on disk
+            assert res.content_type == "application/json" and isinstance(res.body, bytes)
+            return res.status, json.loads(res.body)
         return res.status, res.json_body
 
     async def ready(self, **plan):
@@ -1884,6 +1891,7 @@ def test_an_unload_during_the_launch_is_seen_before_the_first_command(tmp_path, 
         assert cal_mod.calibration_hold(env.hass) is None
         assert env.stored()["active_run"] is None and env.stored()["runs"] == []
         assert env.hass.shutdown_jobs == []
+        assert not env.hass.data["bps"].get(SURVEY_CAPTURE_KEY)   # the recording's hook too
     asyncio.run(main())
 
 
@@ -2631,3 +2639,76 @@ def test_the_panel_speaks_the_backends_actions_and_limits():
     for _cli, panel in survey._PANEL_WORDING:
         for label in re.findall(r'"([^"]+)"', panel):
             assert f"<span>{label}</span>" in html
+
+
+# --------------------------------------------------------------------------- #
+# The run file holds the tracking loop's own inputs
+# --------------------------------------------------------------------------- #
+def _drive_sync(coro):
+    """Run update_receiver_radii to the end right here: it never awaits."""
+    try:
+        coro.send(None)
+    except StopIteration:
+        return
+    raise AssertionError("update_receiver_radii awaited")
+
+
+def test_a_run_records_what_the_tracking_loop_read(tmp_path, monkeypatch):
+    """The real update_receiver_radii runs with every simulated fix, as the
+    loop does: the run file gets its inputs inside the stop windows, the hook
+    is gone afterwards, the log is let go once written, and a layout saved
+    mid-run is recorded and flagged."""
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.hass.states.set("sensor.tag_distance_to_probe_a", "2.0", unit_of_measurement="m")
+        env.hass.states.set("sensor.tag_distance_to_probe_b", "3.0", unit_of_measurement="m")
+        monkeypatch.setattr(bps, "time", types.SimpleNamespace(time=env.world.ha_now))
+        real_fix, fixes = env.world._fix, []
+
+        def fix():
+            real_fix()
+            fixes.append(1)
+            if len(fixes) == 120:          # a panel save: probe_b moved
+                moved = copy.deepcopy(bps.get_bps_data(env.hass))
+                moved["floor"][0]["receivers"][1]["cords"]["x"] += 25
+                env.hass.data["bps"]["layout"] = moved
+            source = bps.get_bps_data(env.hass)
+            _drive_sync(bps.update_receiver_radii(
+                env.hass, {"entity": TRACKER, "data": copy.deepcopy(source), "source": source}))
+        env.world._fix = fix
+        status, body = await env.post("start", max_spots=2, dwell=60)
+        assert status == 200, body
+        assert callable(env.hass.data["bps"][SURVEY_CAPTURE_KEY].get(TRACKER))
+        recorder = env.mgr.run["recorder"]
+        await env.mgr.task
+        assert not env.hass.data["bps"].get(SURVEY_CAPTURE_KEY)
+        assert len(recorder.inputs) == 0                    # let go once written
+        status, raw = await env.get(run=body["run"]["id"], raw="1")
+        assert status == 200 and raw["version"] == 2
+        inp = raw["inputs"]
+        assert inp["ent"] == TRACKER and set(inp["receivers"]) == {"probe_a", "probe_b"}
+        assert len(inp["cycles"]) > 60
+        windows = [(s["t0"] - 30, s["t1"] + 5) for s in raw["stops"]]
+        assert all(any(lo <= c["t"] <= hi for lo, hi in windows) for c in inp["cycles"])
+        with_layout = [c for c in inp["cycles"] if "layout" in c]
+        assert len(with_layout) == 2 and with_layout[0] is inp["cycles"][0]
+        assert raw["end"]["layout_changed_mid_run"] is True
+        assert raw["end"]["changed_mid_run"] is False           # corrections didn't change
+    asyncio.run(main())
+
+
+def test_shutdown_unhooks_a_recording_whose_run_never_started(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        recorder = survey.SurveyRecorder(env.hass, TRACKER, {})
+        recorder.start()
+        recorder.task.cancel()
+        env.mgr.run, env.mgr.task = {"recorder": recorder}, None
+        assert env.hass.data["bps"][SURVEY_CAPTURE_KEY].get(TRACKER)
+        await survey.async_shutdown_survey(env.hass)
+        assert not env.hass.data["bps"][SURVEY_CAPTURE_KEY]
+    asyncio.run(main())
+

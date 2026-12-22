@@ -658,7 +658,11 @@ async def update_tracked_entities(hass):
             unique_values = list(set(cleaned))
             # Use a separate copy per entity to avoid cross-entity mutation side effects.
             layout = get_bps_data(hass)
-            new_global_data = [{"entity": ent, "data": copy.deepcopy(layout)} for ent in unique_values]
+            # "source": the layout object the copy was made from. A survey's
+            # capture notes when it changes (a save replaces it), to record
+            # the layout a run was solved under.
+            new_global_data = [{"entity": ent, "data": copy.deepcopy(layout), "source": layout}
+                               for ent in unique_values]
 
             await process_entities(hass, new_global_data)
 
@@ -1122,16 +1126,15 @@ async def update_receiver_radii(hass, eids):
     tracker_factor = _tracker_distance_factor(eids["data"], eids["entity"])
     max_age = _reading_max_age(eids["data"])
     # A robot survey measuring this tracker gets the cycle's inputs as read:
-    # {receiver: (metres before correction and trim, age s or None, correction)},
-    # stale readings included, so a run can be replayed exactly later.
+    # {receiver: (metres before correction and trim, age s or None, dropped as
+    # stale, {floor: correction})}, stale readings included, so a run can be
+    # replayed exactly later.
     capture = _survey_capture(hass, eids["entity"])
     captured = {} if capture is not None else None
     for floor in (f for f in eids["data"]["floor"] if f["scale"] is not None):
         for receiver in floor["receivers"]:
             entity_id = "sensor." + eids["entity"] + "_distance_to_" + receiver["entity_id"]
             rec_value = hass.states.get(entity_id)
-            if captured is not None and rec_value is not None:
-                _capture_reading(captured, receiver, rec_value)
             if rec_value is not None:
                 # Drop a STUCK reading: when a scanner stops hearing the
                 # tracker its distance sensor keeps the last value instead of
@@ -1140,7 +1143,10 @@ async def update_receiver_radii(hass, eids):
                 # "distance" takes this receiver out of the cycle's candidate
                 # solve (see extract_candidate_floors).
                 age = _reading_age_secs(rec_value)
-                if max_age and age is not None and age > max_age:
+                stale = bool(max_age) and age is not None and age > max_age
+                if captured is not None:
+                    _capture_reading(captured, floor, receiver, rec_value, age, stale)
+                if stale:
                     receiver.pop("distance", None)
                     _LOGGER.debug(
                         "Ignoring stale distance for %s (%.0fs old, max %.0fs)",
@@ -1213,27 +1219,30 @@ async def update_receiver_radii(hass, eids):
     if capture is not None:
         try:
             capture({"t": time.time(), "trim": tracker_factor, "h": tracker_h,
-                     "max_age": max_age, "readings": captured})
+                     "max_age": max_age, "readings": captured, "layout": eids.get("source")})
         except Exception as e:  # noqa: BLE001 - a survey recording must never break tracking
             _LOGGER.debug("Robot survey capture for %s failed: %s", eids["entity"], e)
 
 
-def _capture_reading(captured, receiver, state):
+def _capture_reading(captured, floor, receiver, state, age, stale):
     """One receiver's reading for the survey capture, as update_receiver_radii
     reads it: metres before the correction and the trim, its age (None when
-    the state carries no usable time) and the correction that applies. A
-    receiver placed on two floors keeps its first floor's entry. Never raises."""
+    the state carries no usable time), whether the loop dropped it as stale,
+    and the correction it applies on this floor. A receiver placed on several
+    floors gets one entry with each floor's correction: calibration solves
+    them per floor. Never raises."""
     rid = receiver.get("entity_id")
-    if rid in captured:
-        return
     try:
-        metres = _state_distance_m(state)
         correction = receiver.get("correction")
         if not (isinstance(correction, (int, float)) and correction > 0):
             correction = 1.0
-        captured[rid] = (metres, _reading_age_secs(state), float(correction))
+        entry = captured.get(rid)
+        if entry is None:
+            entry = captured[rid] = (_state_distance_m(state), age, stale, {})
+        entry[3][floor.get("name")] = float(correction)
     except Exception:  # noqa: BLE001 - not a number (or worse): nothing to keep
         return
+
 
 async def update_trilateration_and_zone(hass, new_global_data, entity):
     """Trilateration with floor hypothesis competition, soft radius-jump

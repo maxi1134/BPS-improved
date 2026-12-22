@@ -652,23 +652,51 @@ def _rounded(value, digits):
 class InputLog:
     """The tracking loop's solver inputs for one tracker, one entry per cycle,
     as update_receiver_radii read them (see its capture): per receiver the
-    distance in metres before the correction and the trim, the reading's age
-    and the correction; per cycle the trim factor, the tracker height and the
-    reading age limit. Kept in arrays: a long run is thousands of cycles of
-    twenty-odd readings, and Python floats in lists would cost ten times the
-    memory."""
+    distance in metres before the correction and the trim, the reading's age,
+    whether the loop dropped it as stale, and the correction on each floor the
+    receiver is placed on; per cycle the trim factor, the tracker height and
+    the reading age limit; and the layout, whenever it changed. Kept in
+    arrays: a long run is thousands of cycles of twenty-odd readings, and
+    Python floats in lists would cost ten times the memory."""
 
     def __init__(self):
         self.receivers = []        # index -> placed receiver entity_id
         self._index = {}
+        self.floors = []           # index -> floor name
+        self._floor_index = {}
         self.settings = []         # distinct (trim, height, max_age), by id
         self._settings_index = {}
-        # (t, settings id, receiver indexes 'H', metres 'd', age 'd' (nan =
-        # unknown), correction 'd')
+        self.layouts = []          # layout_snapshot each time it changed
+        self._layout_src = None    # the layout object last seen (held: no id reuse)
+        # (t, settings id, layout id or -1, receiver indexes 'H', metres 'd',
+        # ages 'd' (nan = unknown), stale receiver indexes 'H', correction
+        # receiver indexes 'H', floor indexes 'H', factors 'd')
         self.cycles = []
 
     def __len__(self):
         return len(self.cycles)
+
+    def _intern(self, value, items, index):
+        i = index.get(value)
+        if i is None:
+            if len(items) >= 65535:
+                raise OverflowError("too many names")
+            i = index[value] = len(items)
+            items.append(value)
+        return i
+
+    def _layout_id(self, src):
+        """The index of the layout this cycle was solved under: a new
+        snapshot only when the layout object changed (a save replaces it)
+        and what it holds did too."""
+        if src is None:
+            return len(self.layouts) - 1
+        if src is not self._layout_src:
+            self._layout_src = src
+            snap = _json_safe(core.layout_snapshot(src)) if isinstance(src, dict) else None
+            if snap is not None and (not self.layouts or snap != self.layouts[-1]):
+                self.layouts.append(snap)
+        return len(self.layouts) - 1
 
     def add(self, cycle):
         """One cycle from update_receiver_radii's capture. Anything malformed
@@ -677,55 +705,77 @@ class InputLog:
             t = float(cycle["t"])
             key = (float(cycle["trim"]), float(cycle["h"]),
                    float(cycle["max_age"]) if cycle.get("max_age") else None)
-            sid = self._settings_index.get(key)
-            if sid is None:
-                sid = self._settings_index[key] = len(self.settings)
-                self.settings.append(key)
-            idx, metres, ages, corr = array.array("H"), array.array("d"), array.array("d"), array.array("d")
-            for rid, (m, age, c) in (cycle.get("readings") or {}).items():
-                i = self._index.get(rid)
-                if i is None:
-                    if len(self.receivers) >= 65535:
-                        continue
-                    i = self._index[rid] = len(self.receivers)
-                    self.receivers.append(rid)
+            sid = self._intern(key, self.settings, self._settings_index)
+            lid = self._layout_id(cycle.get("layout"))
+            idx, metres, ages = array.array("H"), array.array("d"), array.array("d")
+            stale = array.array("H")
+            cidx, cfloor, cval = array.array("H"), array.array("H"), array.array("d")
+            for rid, (m, age, dropped, corrections) in (cycle.get("readings") or {}).items():
+                try:
+                    i = self._intern(rid, self.receivers, self._index)
+                except OverflowError:
+                    continue
                 idx.append(i)
                 metres.append(float(m))
                 ages.append(float("nan") if age is None else float(age))
-                corr.append(float(c))
-            self.cycles.append((t, sid, idx, metres, ages, corr))
+                if dropped:
+                    stale.append(i)
+                for floor, c in corrections.items():
+                    cidx.append(i)
+                    cfloor.append(self._intern(floor, self.floors, self._floor_index))
+                    cval.append(float(c))
+            self.cycles.append((t, sid, lid, idx, metres, ages, stale, cidx, cfloor, cval))
         except Exception as e:  # noqa: BLE001
             _LOGGER.debug("Robot survey: a malformed input cycle was dropped: %s", e)
 
+    def layout_changed(self, start_layout):
+        """Whether the run was solved under another layout than `start_layout`
+        (the header's snapshot) at any point."""
+        start = _json_safe(start_layout)
+        return any(snap != start for snap in self.layouts)
+
     def encode(self, keep=lambda t: True):
-        """The cycles `keep` accepts, ready for the run file:
-        {"version", "receivers": [entity_id...], "cycles": [{"t", "d": [[receiver
-        index, metres, age s], ...], "settings"?: {...}, "corrections"?: [[receiver
-        index, factor], ...]}]}. Settings and corrections appear on the first
-        cycle kept and again only when they change."""
-        out, last_sid, last_corr = [], None, {}
-        for t, sid, idx, metres, ages, corr in self.cycles:
+        """The cycles `keep` accepts, ready for the run file (JSON-safe as it
+        is, no copy needed):
+        {"version", "receivers": [entity_id...], "floors": [name...], "cycles":
+        [{"t", "d": [receiver index, metres, age s, ...] (flat triples; age None
+        when unknown), "stale"?: [receiver index...] (dropped by the loop's age
+        limit), "settings"?: {"trim", "tracker_height", "max_age"},
+        "corrections"?: [[receiver index, floor index, factor], ...], "layout"?:
+        layout_snapshot}]}. Settings, corrections and the layout appear on the
+        first cycle kept and again only when they change. t is unrounded: the
+        Kalman step is time-based, and a replay at millisecond times already
+        drifts the published fix."""
+        out, last_sid, last_lid, last_corr = [], None, None, {}
+        for t, sid, lid, idx, metres, ages, stale, cidx, cfloor, cval in self.cycles:
             if not keep(t):
                 continue
-            # t unrounded: the Kalman step is time-based, and a replay at
-            # millisecond times already drifts the published fix.
-            entry = {"t": t,
-                     "d": [[i, _rounded(m, 4), _rounded(a, 3)] for i, m, a in zip(idx, metres, ages)]}
+            d = []
+            for i, m, a in zip(idx, metres, ages):
+                d += (i, _rounded(m, 4), _rounded(a, 3))
+            entry = {"t": t, "d": d}
+            if stale:
+                entry["stale"] = list(stale)
             if sid != last_sid:
                 trim, height, max_age = self.settings[sid]
-                entry["settings"] = {"trim": round(trim, 6), "tracker_height": round(height, 3),
-                                     "max_age": max_age}
+                entry["settings"] = {"trim": _rounded(trim, 6),
+                                     "tracker_height": _rounded(height, 3),
+                                     "max_age": _rounded(max_age, 3)}
                 last_sid = sid
             changed = []
-            for i, c in zip(idx, corr):
-                c = round(c, 6)
-                if last_corr.get(i) != c:
-                    last_corr[i] = c
-                    changed.append([i, c])
+            for i, f, c in zip(cidx, cfloor, cval):
+                c = _rounded(c, 6)
+                if (i, f) not in last_corr or last_corr[(i, f)] != c:
+                    last_corr[(i, f)] = c
+                    changed.append([i, f, c])
             if changed:
                 entry["corrections"] = changed
+            if lid != last_lid and lid >= 0:
+                entry["layout"] = self.layouts[lid]
+            last_lid = lid
             out.append(entry)
-        return {"version": 1, "receivers": list(self.receivers), "cycles": out}
+        return {"version": 1, "receivers": list(self.receivers), "floors": list(self.floors),
+                "cycles": out}
 
 
 class SurveyRecorder:
@@ -860,13 +910,16 @@ def _raw_payload(run_id, header, stop_rows, tracker, fixes, sensors, scores, end
 
     def inside(t):
         return any(lo <= t <= hi for lo, hi in windows)
-    return _json_safe({
+    payload = _json_safe({
         "version": 2, "id": run_id, "header": header, "stops": stop_rows,
         "fixes": [{"ent": tracker, **f} for f in fixes if inside(f["updated"])],
         "sensors": [{"type": "sensor", "ent": tracker, **s} for s in sensors if inside(s["t"])],
-        "inputs": dict(inputs.encode(inside), ent=tracker) if inputs is not None else None,
         "scores": scores, "end": end, "log": log,
     })
+    # JSON-safe as encode builds them: not copied again (a long run's inputs
+    # are megabytes, and this runs in the executor holding the GIL).
+    payload["inputs"] = dict(inputs.encode(inside), ent=tracker) if inputs is not None else None
+    return payload
 
 
 def _write_json(path, data):
@@ -882,6 +935,14 @@ def _read_json(path):
     try:
         with open(path, encoding="utf-8") as fh:
             return json.load(fh)
+    except FileNotFoundError:
+        return None
+
+
+def _read_bytes(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
     except FileNotFoundError:
         return None
 
@@ -1039,6 +1100,9 @@ class SurveyManager:
 
     async def async_read_raw(self, run_id):
         return await self.hass.async_add_executor_job(_read_json, self._raw_path(run_id))
+
+    async def async_read_raw_bytes(self, run_id):
+        return await self.hass.async_add_executor_job(_read_bytes, self._raw_path(run_id))
 
     def _raw_path(self, run_id):
         return self.hass.config.path(".storage", RUNS_DIRNAME, f"{run_id}.json")
@@ -1821,6 +1885,11 @@ class SurveyManager:
         # The run's own finally releases the hold; this is for a run that never
         # got that far. A hold left behind would pause calibration until restart.
         release_auto_calibration_hold(self.hass, HOLD_BY)
+        # Likewise the recording's hook into the tracking loop: one left behind
+        # would grow its log every second until Home Assistant restarts.
+        recorder = (self.run or {}).get("recorder")
+        if recorder is not None and not self.active:
+            recorder.stop()
 
     def _say(self, run, message):
         text = str(message).strip()
@@ -1982,7 +2051,12 @@ class SurveyManager:
         try:
             end = {"ended": run["ended"], "ended_at": run["ended_at"], "counts": dict(run["counts"]),
                    "corrections_hash": self._corrections_now(),
-                   "changed_mid_run": run["changed_mid_run"]}
+                   "changed_mid_run": run["changed_mid_run"],
+                   # Receivers moved, a floor rescaled, zones redrawn...: a
+                   # panel save during the run (inputs.cycles' "layout" says
+                   # what it was from then on).
+                   "layout_changed_mid_run": recorder.inputs.layout_changed(
+                       run["header"].get("layout"))}
             payload = functools.partial(_raw_payload, run["id"], run["header"], list(run["stop_rows"]),
                                         run["tracker"], fixes, sensors, result, end, list(run["log"]),
                                         recorder.inputs)
@@ -1995,6 +2069,10 @@ class SurveyManager:
             _LOGGER.warning("Robot survey %s: cancelled while writing the raw run file", run["id"])
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Robot survey %s: couldn't write the raw run file", run["id"])
+        finally:
+            # Written (or not to be): nothing reads it after this, and the
+            # finished run stays on as the panel's last run until the next.
+            recorder.inputs = InputLog()
         self._unregister_shutdown()
         _LOGGER.info("Robot survey %s ended: %s (%s)", run["id"], run["ended"], run["counts"])
         if recancel:
@@ -2077,10 +2155,13 @@ class BPSSurveyAPI(HomeAssistantView):
             if summary is None:
                 return web.json_response({"error": "No such run"}, status=404)
             if request.query.get("raw") in ("1", "true", "yes"):
-                raw = await manager.async_read_raw(run_id)
+                # The file as written (_write_json: valid JSON, no NaN): a long
+                # run's is megabytes, too much to parse and dump again on the
+                # event loop.
+                raw = await manager.async_read_raw_bytes(run_id)
                 if raw is None:
                     return web.json_response({"error": "This run's raw data isn't on disk"}, status=404)
-                return web.json_response(raw)
+                return web.Response(body=raw, content_type="application/json")
             return web.json_response(_json_safe(summary))
         return web.json_response(_json_safe(manager.status(is_admin(request))))
 
