@@ -165,7 +165,8 @@ from bps_survey_core import (  # noqa: E402 - loaded by path just above
     REG_SCALE_TOL, ROBOT_DOCKED, ROBOT_DOCK_BUSY, ROBOT_FAULT, ROBOT_STOPPED, ROBOT_TRAVEL,
     SCALE_RATIO_MAX, SCALE_RATIO_MIN, SIGN_TEST_MIN_PAIRS, STOP_MAX_MOVE_M, STOP_SETTLE_S,
     SURVEY_ARRIVE_HOLD_S, SURVEY_BOX_MARGIN_MM, SURVEY_DEPART_S, SURVEY_DWELL_S,
-    SURVEY_EDGE_MARGIN_M, SURVEY_FRAME_TOL_M, SURVEY_HOME_BATTERY, SURVEY_MAX_MINUTES,
+    SURVEY_EDGE_MARGIN_M, SURVEY_FRAME_TOL_M, SURVEY_HOME_BATTERY, SURVEY_LIMIT_CAP_MIN,
+    SURVEY_LIMIT_SLACK_MIN, SURVEY_STOP_ALLOW_S, SURVEY_STOP_OVERHEAD_S,
     SURVEY_MIN_BATTERY, SURVEY_MIN_FIXES, SURVEY_PER_ROOM, SURVEY_POLL_S, SURVEY_READ_BUDGET_S,
     SURVEY_READ_GAP_S, SURVEY_READ_RETRY_S,
     SURVEY_SPACING_M, ZONE_EDGE_MARGIN_M, _LENGTH_TO_M, HeldRotationError, RegistrationError,
@@ -179,7 +180,8 @@ from bps_survey_core import (  # noqa: E402 - loaded by path just above
     parse_layout, percentile, plan_svg, plan_targets, polygon_centroid, register_floor,
     registration_fingerprint, registration_problems, registration_report, robot_entities,
     robot_mm_for_px, robot_rooms, score_stop, score_stops, sensor_metres, stop_from_reads,
-    survey_preflight, tour_length_m, tracker_trim_factor, zone_for_point, zone_points,
+    survey_estimate_minutes, survey_preflight, survey_time_limit, tour_length_m,
+    tracker_trim_factor, zone_for_point, zone_points,
 )
 
 
@@ -1337,6 +1339,8 @@ def cmd_survey_drive(args):
         targets = targets[:args.max_targets]
     if args.revisit and targets:
         targets.append({**targets[0], "label": targets[0]["label"] + "-again"})
+    if getattr(args, "max_minutes", None) is None:   # as the panel does: spots and dwell
+        args.max_minutes = survey_time_limit(len(targets), args.dwell)
     offset = _ha_clock_offset(base, token)
     link = RobotLink(base, token, args.robot, offset, args.position_service)
     problems, notes = asyncio.run(survey_preflight(link, args, snap, reg, rooms, plan,
@@ -1381,9 +1385,9 @@ def cmd_survey_drive(args):
         print("Not driving: the dock isn't where the plan has it (re-mapped, or the dock moved). "
               "Register and plan again.")
         return 1
-    minutes = len(targets) * (args.dwell + 90) / 60.0
+    minutes = survey_estimate_minutes(len(targets), args.dwell)
     print(f"\nAbout to drive {args.robot} to {len(targets)} spot(s), about {minutes:.0f} minutes, "
-          "then back to the dock.")
+          f"then back to the dock (sent home after {args.max_minutes:g} minutes at the latest).")
     print("  - the tag sits flat on top, off the lidar turret")
     print("  - doors are open, nothing on the floor it can catch on, someone is home")
     print("  - no Roborock app schedule starts in the meantime")
@@ -1668,7 +1672,9 @@ def build_parser():
     sd.add_argument("--settle", type=float, default=STOP_SETTLE_S, help=argparse.SUPPRESS)
     sd.add_argument("--min-battery", type=float, default=SURVEY_MIN_BATTERY)
     sd.add_argument("--home-battery", type=float, default=SURVEY_HOME_BATTERY)
-    sd.add_argument("--max-minutes", type=float, default=SURVEY_MAX_MINUTES)
+    sd.add_argument("--max-minutes", type=float, default=None,
+                    help="send the robot home after this long (default: from the spots and the "
+                         "dwell, as the panel does)")
     sd.add_argument("--allow-autocal", action="store_true", help="drive with BPS auto calibration on")
     sd.add_argument("--allow-night", action="store_true", help="drive between 22:00 and 07:00")
     sd.add_argument("--ignore-dock-error", action="store_true", help="drive despite a dock error")

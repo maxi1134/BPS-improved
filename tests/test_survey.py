@@ -2552,7 +2552,9 @@ def test_every_field_the_panel_reads_through_a_whole_survey(tmp_path, monkeypatc
         conforms(wire(res), {"ok": "bool", "problems": ["str"], "warnings": ["str"],
                              "notes": ["str"]})
         assert res["ok"] is True and "state" not in res     # the panel tells it from a status
-        assert any("2 spot(s), about 5 minutes" in n for n in res["notes"])
+        assert any("2 spot(s), about 5 minutes" in n
+                   and "If it's still going after 21 minutes, it's sent home" in n
+                   for n in res["notes"]), res["notes"]
         # A refused start: the panel lists the problems and notes.
         env.world.status = "idle"
         env.world.publish_states()
@@ -2752,4 +2754,42 @@ def test_shutdown_unhooks_a_recording_whose_run_never_started(tmp_path, monkeypa
         await survey.async_shutdown_survey(env.hass)
         assert not env.hass.data["bps"][SURVEY_CAPTURE_KEY]
     asyncio.run(main())
+
+
+# --------------------------------------------------------------------------- #
+# The run's time limit follows the plan
+# --------------------------------------------------------------------------- #
+def test_the_run_stops_at_the_limit_worked_out_for_its_plan(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        # Two spots at 60 s: 2 * 180 s + 15 min = 21 minutes, recorded.
+        status, body = await env.post("start", max_spots=2, dwell=60)
+        assert status == 200, body
+        await env.mgr.task
+        raw = await env.mgr.async_read_raw(body["run"]["id"])
+        assert raw["header"]["time_limit_min"] == 21.0
+        assert raw["end"]["ended"] == "all spots done"
+        # A limit the first spot alone overruns: the second is never driven to.
+        monkeypatch.setattr(core, "SURVEY_STOP_ALLOW_S", -59.0)
+        monkeypatch.setattr(core, "SURVEY_LIMIT_SLACK_MIN", 0.0)
+        env.world.advance(5)
+        status, body = await env.post("start", max_spots=2, dwell=60)
+        assert status == 200, body
+        await env.mgr.task
+        raw = await env.mgr.async_read_raw(body["run"]["id"])
+        assert raw["header"]["time_limit_min"] == 1.0
+        assert raw["end"]["ended"] == "the 1-minute limit" and raw["end"]["counts"]["kept"] == 1
+    asyncio.run(main())
+
+
+def test_the_panel_says_when_the_cap_cuts_a_plan_short():
+    assert survey._limit_note(2, 60) == (
+        "If it's still going after 21 minutes, it's sent home after the spot it's on.")
+    assert survey._limit_note(43, 120).startswith("If it's still going after 3 h 07 min")
+    assert survey._limit_note(200, 600).startswith(
+        "Runs stop at 6 hours whatever the plan, so it may be sent home before the last spots")
+    assert [survey._duration(m) for m in (21, 119, 120, 187, 360)] == [
+        "21 minutes", "119 minutes", "2 hours", "3 h 07 min", "6 hours"]
 

@@ -1829,7 +1829,7 @@ def test_a_timed_out_leg_whose_read_never_comes_back():
     assert reason == "couldn't read where it stopped"
 
 
-def _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=1):
+def _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=1, extra=None):
     import argparse
     layout = {"floor": [
         {"name": "F", "scale": 0.04, "zones": [],
@@ -1880,7 +1880,7 @@ def _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=1):
     args = argparse.Namespace(url="http://ha", reg=str(tmp_path / "reg.json"),
                               plan=str(tmp_path / "plan.json"), max_targets=None, map_entity=None,
                               revisit=False, robot="vacuum.q", position_service=None, tracker="tag",
-                              height=0.1, dwell=60.0, yes=False)
+                              height=0.1, dwell=60.0, yes=False, **(extra or {}))
     rc = ev.cmd_survey_drive(args)
     return rc, capsys.readouterr()
 
@@ -1900,6 +1900,42 @@ def test_cli_drive_warns_about_unheard_receivers_and_retries_the_dock_read(tmp_p
     rc, out = _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=2)
     assert rc == 1 and "couldn't read the robot's position when starting (2 tries)" in out.err
     assert "About to drive" not in out.out
+
+
+def test_cli_drive_takes_its_time_limit_from_the_plan(tmp_path, monkeypatch, capsys):
+    # One spot at 60 s: (60 + 120) / 60 + 15 = 18 minutes.
+    states = [{"entity_id": "sensor.tag_distance_to_rx_a", "attributes": {}},
+              {"entity_id": "sensor.tag_distance_to_rx_b", "attributes": {}}]
+    _rc, out = _cli_drive(tmp_path, monkeypatch, capsys, states)
+    assert "about 2 minutes, then back to the dock (sent home after 18 minutes at the latest)" \
+        in out.out, out.out
+    _rc, out = _cli_drive(tmp_path, monkeypatch, capsys, states, extra={"max_minutes": 45.0})
+    assert "(sent home after 45 minutes at the latest)" in out.out, out.out
+
+
+# --------------------------------------------------------------------------- #
+# The run's time limit follows the plan
+# --------------------------------------------------------------------------- #
+def test_the_time_limit_grows_with_the_spots_and_the_dwell():
+    # The run that hit the old flat 90 minutes: 43 spots at 120 s.
+    assert ev.survey_time_limit(43, 120) == 187.0          # 43 * 240 s + 15 min
+    assert ev.survey_time_limit(7, 90) == 40.0              # 24.5 + 15, rounded up
+    assert ev.survey_time_limit(0, 90) == 15.0
+    assert ev.survey_time_limit(200, 600) == ev.SURVEY_LIMIT_CAP_MIN == 360.0
+    assert ev.survey_time_limit(200, 600, cap=None) == 2415.0      # 200 * 720 s + 15 min
+    assert ev.survey_estimate_minutes(43, 120) == pytest.approx(150.5)     # 43 * 210 s
+    last = 0.0
+    for spots in range(1, 120):
+        for dwell in (60.0, 90.0, 120.0, 300.0, 600.0):
+            limit = ev.survey_time_limit(spots, dwell, cap=None)
+            # A run at the estimate's pace (dwell + 90 s a spot) never hits it,
+            # with the slack for failed map reads to spare.
+            assert limit >= ev.survey_estimate_minutes(spots, dwell) + ev.SURVEY_LIMIT_SLACK_MIN
+            # Nor does one at the pace my four runs actually went at
+            # (dwell + 55 s typical, + 95 s at their 90th percentile).
+            assert limit * 60 >= spots * (dwell + 95.0)
+        assert limit >= last
+        last = limit
 
 
 def test_read_position_watches_the_status_its_caller_allows():

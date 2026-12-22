@@ -793,10 +793,18 @@ At each spot it waits for the robot to really stop, reads its position,
 listens for 90 seconds, reads it again, and keeps the stop only if the robot
 didn't move and BPS heard the tag. It never sends **Start** (that would clean
 the house). It sends the robot home at the end, when you press **Stop and send
-home**, on a low battery, after 90 minutes, or after two spots in a row that
-didn't work out. If the robot reports an error, gets paused, or something
-else starts using it (a schedule, the app), it stops sending anything and
-tells you to check on it.
+home**, on a low battery, when the run goes past its time limit, or after two
+spots in a row that didn't work out. If the robot reports an error, gets
+paused, or something else starts using it (a schedule, the app), it stops
+sending anything and tells you to check on it.
+
+The time limit used to be a flat 90 minutes, and my 43-spot run got sent home
+after 33 spots. Since 2.6.1 it comes from the plan: every spot gets its
+listening time plus 2 minutes (mine took about 1 extra minute, a bit over 2 at
+worst), and the run gets 15 minutes more for map reads that fail and get
+retried. 43 spots at 120 seconds gives just over 3 hours. It's checked before
+each spot, so the spot it's on always finishes, and no run goes past 6 hours.
+**Check** tells you the limit along with the estimate.
 
 Reading the robot's position fails now and then ("Something went wrong
 creating the map"), sometimes for minutes. Two of my first three runs died
@@ -1020,7 +1028,8 @@ At each spot it waits for the robot to really stop, reads its position,
 listens for 90 seconds, reads it again, and keeps the stop only if the robot
 didn't move and BPS heard the tag. It never sends **Start** (that would clean
 the house). It sends the robot home at the end, on Ctrl-C, on a low battery,
-once a spot finishes past the 90-minute mark, or after two spots in a row that
+once a spot finishes past the run's time limit (from the spots and the dwell,
+as in the panel; `--max-minutes` sets your own), or after two spots in a row that
 it refused, that timed out, where BPS didn't hear the tag, or where the
 robot's position couldn't be read for 6 minutes. When only the read at the
 end of a stop fails, the stop is kept on its arrival read, but only if the

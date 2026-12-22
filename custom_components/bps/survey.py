@@ -462,6 +462,24 @@ def link_warning(link):
             "trackers have one). Reloading Bermuda may add it.")
 
 
+def _limit_note(spots, dwell):
+    """What the panel says about the run's time limit (survey_time_limit)."""
+    limit = core.survey_time_limit(spots, dwell)
+    if core.survey_time_limit(spots, dwell, cap=None) > limit:
+        return (f"Runs stop at {_duration(limit)} whatever the plan, so it may be sent home "
+                "before the last spots: Only the first N spots makes it shorter.")
+    return f"If it's still going after {_duration(limit)}, it's sent home after the spot it's on."
+
+
+def _duration(minutes):
+    """90 -> "90 minutes", 150 -> "2 h 30 min", 360 -> "6 hours"."""
+    minutes = int(round(minutes))
+    if minutes < 120:
+        return f"{minutes} minutes"
+    h, m = divmod(minutes, 60)
+    return f"{h} hours" if not m else f"{h} h {m:02d} min"
+
+
 def relinked_note(tracker, receiver, sensor):
     """The panel's note for a receiver read through its probe's identity."""
     return (f"{receiver}: Bermuda kept this probe's old name in the tag's sensor ({sensor}), "
@@ -1603,7 +1621,8 @@ class SurveyManager:
         link = self._make_link(vacuum, context, entities)
         opts = SimpleNamespace(
             dwell=dwell, settle=core.STOP_SETTLE_S, tracker=tracker, height=SURVEY_TAG_HEIGHT_M,
-            reg=reg, max_minutes=core.SURVEY_MAX_MINUTES, home_battery=core.SURVEY_HOME_BATTERY,
+            reg=reg, max_minutes=core.survey_time_limit(len(targets), dwell),
+            home_battery=core.SURVEY_HOME_BATTERY,
             min_battery=core.SURVEY_MIN_BATTERY, ignore_dock_error=ignore_dock_error,
             allow_night=allow_night,
             # The run holds auto calibration itself (async_hold_auto_calibration),
@@ -1639,8 +1658,9 @@ class SurveyManager:
         warnings = [link_warning(finding) for finding in links]
         notes += [relinked_note(tracker, rx, eid) for rx, eid in sorted(relinked.items())]
         if targets:
-            minutes = len(targets) * (dwell + 90) / 60.0
-            notes.append(f"{len(targets)} spot(s), about {minutes:.0f} minutes, then back to the dock.")
+            minutes = core.survey_estimate_minutes(len(targets), dwell)
+            notes.append(f"{len(targets)} spot(s), about {minutes:.0f} minutes, then back to the dock. "
+                         + _limit_note(len(targets), dwell))
         prepared = SimpleNamespace(link=link, opts=opts, targets=targets, snap=snap, reg=reg,
                                    plan=plan, tracker=tracker, vacuum=vacuum, entities=entities,
                                    links=links, relinked=relinked)
@@ -1720,6 +1740,7 @@ class SurveyManager:
                 "plan": {"registration": prep.plan.get("registration"),
                          "created": prep.plan.get("created"), "targets": prep.targets},
                 "auto": True, "layout": snap,
+                "time_limit_min": prep.opts.max_minutes,
                 "scales": {name: f["scale"] for name, f in snap["floors"].items() if f.get("scale")},
                 "corrections_hash": start_hash, "sensors": sorted(sensors),
                 # Receivers BPS couldn't hear the tag through (receiver_links):

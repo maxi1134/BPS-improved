@@ -1235,7 +1235,14 @@ SURVEY_PER_ROOM = 2
 SURVEY_DWELL_S = 90.0          # STOP_SETTLE_S of it settles, the rest counts
 SURVEY_MIN_BATTERY = 60
 SURVEY_HOME_BATTERY = 35
-SURVEY_MAX_MINUTES = 90
+# How long a run may go on before the robot is sent home, from how many spots
+# it has (survey_time_limit). A spot takes its dwell plus about 45-95 s
+# (travel, two position reads, settling): on my first four runs, 55 s typical
+# and 141 s at worst.
+SURVEY_STOP_OVERHEAD_S = 90.0   # per spot, on top of its dwell: the estimate
+SURVEY_STOP_ALLOW_S = 120.0     # per spot, on top of its dwell: the limit
+SURVEY_LIMIT_SLACK_MIN = 15.0   # and a few map reads that fail and are tried again
+SURVEY_LIMIT_CAP_MIN = 360.0    # never longer, however many spots
 SURVEY_READ_GAP_S = 20.0       # each position read is a cloud map fetch
 # Roborock's map fetch fails now and then ("Something went wrong creating the
 # map"), sometimes for minutes on end: a failed read is tried again, further
@@ -1248,6 +1255,25 @@ SURVEY_ARRIVE_HOLD_S = 10.0    # mid-job the robot can show idle for ~6 s
 SURVEY_MIN_FIXES = 3           # fixes BPS must publish during a stop: is the tag heard?
 SURVEY_FRAME_TOL_M = 0.3       # the robot's map moved: register again
 SURVEY_HOME_BLIND_S = 60.0     # sent home, status unreadable this long after: stop waiting
+
+
+def survey_estimate_minutes(spots, dwell):
+    """About how long a run of `spots` spots at `dwell` s each takes."""
+    return max(0, int(spots)) * (float(dwell) + SURVEY_STOP_OVERHEAD_S) / 60.0
+
+
+def survey_time_limit(spots, dwell, cap=SURVEY_LIMIT_CAP_MIN):
+    """Minutes a run may go on before the robot is sent home: every spot its
+    dwell plus SURVEY_STOP_ALLOW_S, and SURVEY_LIMIT_SLACK_MIN for map reads
+    that fail and are tried again, rounded up, at most SURVEY_LIMIT_CAP_MIN.
+    It used to be 90 minutes whatever the plan: a 43-spot run at 120 s needs
+    about two hours, and was sent home after 33. The limit is checked before
+    each spot, so the spot under way always finishes. cap=None: uncapped."""
+    minutes = max(0, int(spots)) * (float(dwell) + SURVEY_STOP_ALLOW_S) / 60.0 \
+        + SURVEY_LIMIT_SLACK_MIN
+    minutes = float(math.ceil(minutes))
+    return minutes if cap is None else min(float(cap), minutes)
+
 
 # Values of the Roborock status sensor (python-roborock RoborockStateCode).
 # The vacuum entity can't be used: it reads "cleaning" during a go-to.
