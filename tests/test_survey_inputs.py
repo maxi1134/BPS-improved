@@ -126,8 +126,12 @@ def test_the_stale_flag_is_the_loops_own_decision(monkeypatch):
         calls.append(state)
         return real(state)
     monkeypatch.setattr(bps, "_reading_age_secs", age)
+    now = 1797809680.0                                      # a frozen clock: exact ages
+    monkeypatch.setattr(bps, "time", types.SimpleNamespace(time=lambda: now))
+    states = {_sensor("probe_a"): _state("2.5"), _sensor("probe_b"): _state("3.0")}
+    states[_sensor("probe_a")].last_updated = types.SimpleNamespace(timestamp=lambda: now - 45.0004)
+    states[_sensor("probe_b")].last_updated = types.SimpleNamespace(timestamp=lambda: now - 2.0)
     cycles = []
-    states = {_sensor("probe_a"): _state("2.5", age=45.0004), _sensor("probe_b"): _state("3.0")}
     live = _radii(_hass(states, {TAG: cycles.append}), _layout())
     assert len(calls) == 2                                  # once per reading, not twice
     r = cycles[0]["readings"]
@@ -135,7 +139,9 @@ def test_the_stale_flag_is_the_loops_own_decision(monkeypatch):
     log = survey.InputLog()
     log.add(cycles[0])
     cyc = log.encode()["cycles"][0]
-    assert cyc["stale"] == [0] and cyc["d"][2] == pytest.approx(45.0, abs=0.002)
+    # Rounded to the ms, the age reads exactly the limit, not over it: only
+    # the flag says the loop dropped it.
+    assert cyc["stale"] == [0] and cyc["d"][2] == 45.0 == cyc["settings"]["max_age"]
 
 
 def test_without_a_survey_nothing_is_captured_and_no_hass_data_is_fine():
