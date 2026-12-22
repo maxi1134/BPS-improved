@@ -9,11 +9,14 @@ a fixed 8 px (0.1 m at 80 px/m) offset, once per simulated second.
 import asyncio
 import copy
 import dataclasses
+import gc
 import datetime
 import json
 import math
+import os
 import re
 import types
+import weakref
 from pathlib import Path
 
 import pytest
@@ -2667,6 +2670,8 @@ def test_a_run_records_what_the_tracking_loop_read(tmp_path, monkeypatch):
         monkeypatch.setattr(bps, "time", types.SimpleNamespace(time=env.world.ha_now))
         real_fix, fixes = env.world._fix, []
 
+        saved = []
+
         def fix():
             real_fix()
             fixes.append(1)
@@ -2674,6 +2679,7 @@ def test_a_run_records_what_the_tracking_loop_read(tmp_path, monkeypatch):
                 moved = copy.deepcopy(bps.get_bps_data(env.hass))
                 moved["floor"][0]["receivers"][1]["cords"]["x"] += 25
                 env.hass.data["bps"]["layout"] = moved
+                saved.append(env.world.ha_now())
             source = bps.get_bps_data(env.hass)
             _drive_sync(bps.update_receiver_radii(
                 env.hass, {"entity": TRACKER, "data": copy.deepcopy(source), "source": source}))
@@ -2682,9 +2688,12 @@ def test_a_run_records_what_the_tracking_loop_read(tmp_path, monkeypatch):
         assert status == 200, body
         assert callable(env.hass.data["bps"][SURVEY_CAPTURE_KEY].get(TRACKER))
         recorder = env.mgr.run["recorder"]
+        held = weakref.ref(recorder.inputs)
+        x0 = bps.get_bps_data(env.hass)["floor"][0]["receivers"][1]["cords"]["x"]
         await env.mgr.task
         assert not env.hass.data["bps"].get(SURVEY_CAPTURE_KEY)
-        assert len(recorder.inputs) == 0                    # let go once written
+        gc.collect()
+        assert held() is None                               # let go once written
         status, raw = await env.get(run=body["run"]["id"], raw="1")
         assert status == 200 and raw["version"] == 2
         inp = raw["inputs"]
@@ -2694,8 +2703,25 @@ def test_a_run_records_what_the_tracking_loop_read(tmp_path, monkeypatch):
         assert all(any(lo <= c["t"] <= hi for lo, hi in windows) for c in inp["cycles"])
         with_layout = [c for c in inp["cycles"] if "layout" in c]
         assert len(with_layout) == 2 and with_layout[0] is inp["cycles"][0]
+        rx = with_layout[1]["layout"]["floors"]["F"]["receivers"]["probe_b"]
+        assert rx["x"] == x0 + 25
+        i = inp["cycles"].index(with_layout[1])
+        assert all(c["t"] < saved[0] for c in inp["cycles"][:i])
+        assert all(c["t"] >= saved[0] for c in inp["cycles"][i:])
         assert raw["end"]["layout_changed_mid_run"] is True
         assert raw["end"]["changed_mid_run"] is False           # corrections didn't change
+
+        # A run with nothing saved says so; a run file gone is a 404.
+        env.world._fix = real_fix
+        env.world.advance(5)
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200, body
+        await env.mgr.task
+        status, raw = await env.get(run=body["run"]["id"], raw="1")
+        assert status == 200 and raw["end"]["layout_changed_mid_run"] is False
+        os.remove(env.mgr._raw_path(body["run"]["id"]))
+        status, res = await env.get(run=body["run"]["id"], raw="1")
+        assert status == 404, res
     asyncio.run(main())
 
 

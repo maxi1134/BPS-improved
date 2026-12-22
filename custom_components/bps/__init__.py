@@ -1131,6 +1131,9 @@ async def update_receiver_radii(hass, eids):
     # replayed exactly later.
     capture = _survey_capture(hass, eids["entity"])
     captured = {} if capture is not None else None
+    # Each reading's age, read once a cycle: a receiver placed on two floors
+    # is kept or dropped on both, and the capture's flag is that decision.
+    ages = {}
     for floor in (f for f in eids["data"]["floor"] if f["scale"] is not None):
         for receiver in floor["receivers"]:
             entity_id = "sensor." + eids["entity"] + "_distance_to_" + receiver["entity_id"]
@@ -1142,8 +1145,10 @@ async def update_receiver_radii(hass, eids):
                 # fix to a receiver that can no longer see the device. Removing
                 # "distance" takes this receiver out of the cycle's candidate
                 # solve (see extract_candidate_floors).
-                age = _reading_age_secs(rec_value)
-                stale = bool(max_age) and age is not None and age > max_age
+                if entity_id not in ages:
+                    age = _reading_age_secs(rec_value)
+                    ages[entity_id] = (age, bool(max_age) and age is not None and age > max_age)
+                age, stale = ages[entity_id]
                 if captured is not None:
                     _capture_reading(captured, floor, receiver, rec_value, age, stale)
                 if stale:
