@@ -106,7 +106,9 @@ canvas {
     width: min(380px, calc(100% - 40px));
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
 }
-.bps-modal-msg { font-size: 14px; line-height: 1.5; margin-bottom: 18px; }
+/* pre-line: a message may carry a short checklist, one item per line (the
+   robot survey's start confirmation); single-line messages are unaffected. */
+.bps-modal-msg { font-size: 14px; line-height: 1.5; margin-bottom: 18px; white-space: pre-line; }
 .bps-modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 /* Numeric input of bpsPromptNumber (receiver mount height). */
 .bps-modal-input {
@@ -3468,3 +3470,106 @@ input[type="checkbox"] { accent-color: hsl(var(--sidebar-primary)); }
     white-space: nowrap;
 }
 .bps-history-status { margin: 0; }
+
+/* ---- Robot survey tab ----------------------------------------------------
+   The tab has no section of its own: it re-uses the Map section, whose canvas
+   every draw helper is tied to. body[data-tab=survey] (set by the tab switch)
+   hides the setup row and the Zones & Receivers sidebar and shows the survey
+   panel in the sidebar's place, so zoom, pan and the map's overlays keep
+   working unchanged. Layout tools are cancelled on the way in, so their
+   floating bars have nothing to show; hiding them is only a backstop. */
+.bps-survey-panel { display: none; }
+body[data-tab="survey"] .bps-setup-row,
+body[data-tab="survey"] .bps-sidebar { display: none; }
+body[data-tab="survey"] #bpsAdjustControls,
+body[data-tab="survey"] #mapToolActions { display: none !important; }
+body[data-tab="survey"] .bps-survey-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex: 0 0 420px;
+    min-width: 0;
+    position: sticky;
+    top: 12px;
+    max-height: calc(100vh - 24px); /* refined at runtime to the viewport bottom */
+    overflow-y: auto;
+}
+/* With the setup row gone the map has the height it was giving up to it.
+   Not in the ultrawide grid: there the map is sized by its column instead
+   (width:100%, no max-height), and a cap here would squash it. */
+@media not all and (min-width: 1600px) and (min-aspect-ratio: 5/2) {
+    body[data-tab="survey"] .bps-canvas-wrap canvas { max-height: calc(100vh - 150px); }
+}
+@media (min-width: 1600px) and (min-aspect-ratio: 5/2) {
+    /* The setup column is hidden: give its share to the map and the panel. */
+    body[data-tab="survey"] .bps-main { grid-template-columns: minmax(0, 8fr) minmax(400px, 2fr); }
+    body[data-tab="survey"] #zonediv { grid-column: 1; grid-row: 1; }
+    body[data-tab="survey"] #bpsAdjustControls { grid-column: 1; grid-row: 2; }
+    body[data-tab="survey"] .bps-canvas-wrap { grid-column: 1; grid-row: 3; }
+    body[data-tab="survey"] #historyBar { grid-column: 1; grid-row: 4; }
+    body[data-tab="survey"] .bps-survey-panel { grid-column: 2; grid-row: 1 / 5; }
+}
+@media (max-width: 1100px) {
+    body[data-tab="survey"] .bps-survey-panel { flex: 1 1 auto; width: 100%; position: static; max-height: none; }
+}
+.bps-survey-card { padding: 14px; }
+.bps-survey-card .bps-section-head { margin-bottom: 8px; }
+.bps-survey-panel .bps-input { min-width: 0; width: 100%; }
+.bps-survey-panel .bps-viewrow .bps-input { width: auto; flex: 1 1 auto; }
+.bps-survey-panel .bps-field-row { margin-bottom: 6px; }
+.bps-survey-panel .bps-btnrow { margin-top: 6px; align-items: center; }
+.bps-survey-panel .bps-btn:disabled,
+.bps-survey-panel .bps-input:disabled { opacity: 0.5; cursor: not-allowed; }
+.bps-survey-panel .bps-switch:has(input:disabled) { opacity: 0.5; cursor: not-allowed; }
+.bps-survey-panel .bps-calib-status { margin: 6px 0; }
+.bps-survey-panel .bps-calib-status:empty { display: none; }
+.bps-survey-panel .bps-calib-missing p { margin: 4px 0; }
+.bps-survey-nums .bps-input { text-align: right; }
+/* Rotation / Scale holds under the Line up buttons; empty = fitted ("auto (…)"). */
+.bps-survey-panel .bps-survey-fit { margin: 10px 0 4px; }
+.bps-survey-fit-hint { color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.4; margin: 0 0 4px; }
+.bps-survey-checks { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 2px; }
+/* The pin-placing button reads as "on" while the next map click places a pin. */
+#surveyPinMode.is-armed { border-color: hsl(var(--sidebar-primary)); color: hsl(var(--sidebar-primary)); }
+.bps-survey-panel .bps-debug-tablewrap { margin-top: 8px; }
+.bps-survey-panel .bps-debug-table th,
+.bps-survey-panel .bps-debug-table td { padding: 4px 8px; font-size: 12px; vertical-align: middle; }
+.bps-survey-panel .bps-debug-table td.bps-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bps-survey-panel .bps-debug-table select.bps-input { height: 26px; font-size: 12px; padding: 0 6px; }
+.bps-survey-list { margin: 4px 0; padding-left: 18px; font-size: 12.5px; line-height: 1.45; }
+.bps-survey-ok { color: hsl(142 61% 38%); }
+.bps-survey-bad { color: hsl(0 74% 52%); }
+.bps-survey-muted { color: hsl(var(--muted-foreground)); }
+.bps-survey-pin {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 12px; padding: 2px 0;
+}
+.bps-survey-pin > span { flex: 1 1 auto; min-width: 0; }
+.bps-survey-pin .bps-btn { height: 24px; padding: 0 8px; font-size: 11px; }
+.bps-survey-run { font-size: 13px; }
+.bps-survey-run:empty { display: none; }
+.bps-survey-run-head { font-weight: 600; margin: 10px 0 4px; }
+.bps-survey-run-line { color: hsl(var(--muted-foreground)); margin: 2px 0; }
+.bps-survey-log {
+    margin-top: 6px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: hsl(var(--muted) / 0.45);
+    font-family: monospace;
+    font-size: 11.5px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.bps-survey-log .bps-survey-muted { margin-right: 6px; }
+/* Results tables in the ~420px panel: tighter cells, long names wrap. */
+.bps-survey-panel .bps-survey-results th,
+.bps-survey-panel .bps-survey-results td { padding: 4px 6px; }
+.bps-survey-panel .bps-survey-results .bps-debug-name { overflow-wrap: anywhere; font-size: 11.5px; }
+.bps-survey-panel .bps-debug-table tbody tr.bps-survey-why { border-top: none; }
+.bps-survey-panel .bps-debug-table tr.bps-survey-why td {
+    padding-top: 0;
+    font-size: 11.5px;
+    color: hsl(var(--muted-foreground));
+}
+#surveyInterrupted { margin: 0 0 10px; }
