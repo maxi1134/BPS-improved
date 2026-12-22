@@ -659,6 +659,156 @@ learned against the flat distances and would double-correct otherwise. (The
 panel reminds you, and blocks a calibration Apply while unsaved layout edits
 are pending.)
 
+## Measuring accuracy with a robot vacuum
+
+Every accuracy number BPS ever gave me came from the receivers finding each
+other. That's a fine bench test, but it's optimistic, and it never answered
+the question I actually cared about: when a tracker sits in my kitchen, how
+far off is the dot?
+
+Then it clicked. My Roborock knows where it is to a few centimetres, all day
+long. Stick a BLE tag on it, park it somewhere, and that's a tracker at a
+known spot. No tape measure, no guessing.
+
+`tools/bps_eval.py` now does exactly that. It's **read-only**: it never drives
+the vacuum (you park it with the Roborock app) and never writes to Home
+Assistant or BPS. Idea credit goes to [padspanHA](https://github.com/gbroeckling/padspanHA),
+which does something similar; this is a separate implementation.
+
+| You need | Why |
+|---|---|
+| A Roborock on Home Assistant's own Roborock integration | Its `roborock.get_vacuum_current_position` action says where the robot is |
+| [Roborock Custom Map](https://github.com/Lash-L/RoborockCustomMap) | Its map entity lists the robot's rooms, used to line the two maps up |
+| A BLE tag on the robot, tracked by Bermuda and BPS | The thing being measured |
+| A long-lived access token (Profile → Security) and Python 3 on any machine | The tool talks to HA's REST API, standard library only |
+
+#### 1: Put a tag on the robot
+
+Stick it on top, near the middle and away from the lidar turret. Add it to
+Bermuda like any other tracker and check it shows up in BPS. Its tracker id is
+the part before `_distance_to_` in its Bermuda sensors, e.g.
+`bermuda_robot_tag` for `sensor.bermuda_robot_tag_distance_to_kitchen_proxy`.
+
+Then, in the panel, set the tag's **Tracker height (m)** to about `0.1`, and
+give your receivers their **mount heights** if you haven't yet. Save. Do
+this before recording: every recording keeps a copy of the heights it was
+made with, so changing them later means recording again.
+
+#### 2: Pause auto calibration
+
+Auto calibration re-applies corrections every 15 minutes. A survey that
+straddles one of those writes is measuring two different setups, so turn it
+off while you measure.
+
+#### 3: Line the robot's map up with your floor plan
+
+```bash
+export BPS_TOKEN=<your long-lived token>
+python3 tools/bps_eval.py register --url http://homeassistant.local:8123 \
+    --map-entity image.<your_vacuum>_map_0_custom --out reg.json
+```
+
+The map entity is the one Roborock Custom Map adds (it ends in `_custom`);
+the plain Roborock map image has no room list. Rooms are matched to BPS zones
+**by name**, so name them the same in both places, or add
+`--alias "Living room=Salon"`. You get a line per room:
+
+```
+floor 'Home': 10 rooms matched (zone centroid centres), 0 pins
+  room                  fit error   left out
+  Kitchen                  0.41 m     0.49 m
+  Bedroom                  0.55 m     0.62 m
+  ...
+  RMS 0.50 m, rotation -2.0 deg, scale 78.2 px/m (floor says 81.0)
+```
+
+Half a metre is normal: the robot's rooms stop at the furniture, your zones
+run to the walls. What it refuses, writing nothing, is a fit that doesn't hold
+up:
+- fewer than 3 matched rooms;
+- rooms disagreeing by more than 0.75 m RMS;
+- one room landing more than 1.5 m away when fitted from the others (usually
+  two names swapped);
+- a scale more than 10% off your floor's;
+- a floor plan that looks mirrored.
+
+Check it with the robot docked:
+
+```bash
+python3 tools/bps_eval.py where --url ... --robot vacuum.<your_vacuum> --reg reg.json
+```
+
+That should land on your dock. If the robot ever re-maps the house, redo
+this step.
+
+#### 4: Record and mark stops
+
+Two terminals. One records what BPS publishes:
+
+```bash
+python3 tools/bps_eval.py record --url ... --out run1.jsonl --sensors <tag_tracker>
+```
+
+The other marks stops:
+
+```bash
+python3 tools/bps_eval.py mark --url ... --robot vacuum.<your_vacuum> --reg reg.json \
+    --tracker <tag_tracker> --then <your_phone> --out stops1.jsonl
+```
+
+For each stop: send the robot somewhere with the app, wait until it has
+stopped, press Enter, leave it a good minute, press Enter. The robot's
+position is read at both ends; a stop where it moved is thrown out, and the
+next one keeps the same label so you just redo it.
+
+With `--then`, you then hold your phone about 1 m above the robot for a
+second window. **Do that.** A tag 10 cm off the floor, going under the
+couch, is not a phone in a pocket. The phone stops tell you whether what you
+learn from the robot holds for people.
+
+Ten stops across the house is plenty. Voila!
+
+#### 5: Score it
+
+```bash
+python3 tools/bps_eval.py score run1.jsonl --stops stops1.jsonl
+```
+
+Per stop: whether BPS got the floor, how far off it was, and whether it
+named the right room. A stop on the wrong floor counts as a failure, not as a
+small error. A stop within half a metre of a room edge isn't judged on the
+room, because the line-up between the two maps isn't that precise.
+
+Per receiver, two columns. `Bermuda` is its raw reading against the true
+distance: `x1.40 (+4.4 dB)` reads 40% long, which is the correction it
+needs. `after BPS correction` is the same reading with the correction it
+already has, the distance BPS actually solves with. Near `x1.00` there means
+that correction is doing its job. A receiver with no mount height is judged
+on the horizontal distance only, and the report says so.
+
+#### 6: Compare two runs
+
+Do the same stops twice and compare (same stop labels, same spots):
+
+```bash
+python3 tools/bps_eval.py score run2.jsonl --stops stops2.jsonl \
+    --baseline run1.jsonl --baseline-stops stops1.jsonl
+```
+
+You get the median change with a 95% interval, plus how many stops changed
+floor or room for the better or the worse. It needs at least 6 stops in both
+runs to give a verdict; fewer, and it says so instead of guessing.
+
+Run it twice with nothing changed first: that's your noise floor. To test
+whether your calibration corrections actually help, reset them, do a second
+run, and add `--ab`. Without it, the tool refuses to compare runs made under
+different calibration, and tells you what differs.
+
+The robot's position is good to a few centimetres, but the line-up between
+the two maps is only good to about half a metre. So read a single small error
+with a pinch of salt, and trust comparisons between runs, where that offset
+is the same on both sides.
+
 ## Floor election by hypothesis competition
 
 Which floor a tracker is on used to be decided by **one number**: the floor
