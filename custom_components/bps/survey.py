@@ -80,9 +80,10 @@ ACTIONS = ("settings", "register", "pin", "unpin", "plan", "spot", "preflight", 
 # Stopping a run and sending the robot home are safety actions: any logged-in
 # user may. Everything else drives or reconfigures the robot.
 ANYONE_ACTIONS = ("stop", "home")
-# HTTP 400 with a code the Robot survey tab reads, not access.denied()'s marked
-# 403: this route decides per action, and the tab keys its notes off `code`.
-# The admin test itself is access.is_admin, the same one every other route uses.
+# HTTP 400 with code admin_required, not access.denied()'s marked 403: this
+# route decides per action (anyone may Stop or send home), so it can't use
+# @admin_only. The tab toasts `error` and takes its non-admin notes from
+# status.is_admin. The admin test is access.is_admin, like every other route.
 ADMIN_REQUIRED = {"error": "Only an administrator can drive the robot.", "code": "admin_required"}
 
 # role -> (domain, Roborock entity key). Every Roborock entity's unique_id is

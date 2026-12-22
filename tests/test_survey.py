@@ -525,7 +525,7 @@ def test_admin_gating(tmp_path, monkeypatch):
         for action in admin_actions:
             for user in (USER, None):
                 status, body = await env.post(action, user=user)
-                # 400, never 401/403: those make the panel back off every call.
+                # 400 with code admin_required (a plain 401/403 makes bpsFetch back off).
                 assert status == 400, action
                 assert body == {"error": "Only an administrator can drive the robot.",
                                 "code": "admin_required"}
