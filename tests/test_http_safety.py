@@ -8,7 +8,7 @@ import asyncio
 import io
 
 import bps
-from conftest import make_hass
+from conftest import ADMIN, NON_ADMIN, make_hass
 
 
 MAPS = "/config/www/bps_maps"
@@ -178,9 +178,13 @@ def test_delete_traversal_still_blocked(tmp_path):
 class _Req:
     """Minimal aiohttp-request stand-in: .app["hass"] + await .json()."""
 
-    def __init__(self, hass, body):
+    def __init__(self, hass, body, user=ADMIN):
         self.app = {"hass": hass}
         self._body = body
+        self._user = user
+
+    def get(self, key, default=None):
+        return self._user if key == "hass_user" else default
 
     async def json(self):
         if self._body is _BAD_JSON:

@@ -50,6 +50,7 @@ from .storage import (
     save_bps_data,
 )
 from .const import ACCURACY_ENTITY_ID
+from .access import admin_only, is_admin
 from . import history as history_mod
 from .zone_adjust import adjust_zones, adjust_subzones
 
@@ -129,6 +130,11 @@ MAX_MAP_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
 # Non-map files that live in www/bps_maps and must never be deletable via the
 # save_text "remove" field (that field is only meant to drop an old map image).
 _PROTECTED_MAPS_FILES = {"bpsdata.txt", "bps_calibration_state.json"}
+# Tracker icons land in www/bps_icons, which Home Assistant serves to anyone
+# at /local/bps_icons/ with a content type guessed from the extension. Images
+# only: an uploaded .html would run as part of the Home Assistant site.
+_ALLOWED_ICON_EXTS = frozenset({".png", ".jpg", ".jpeg", ".jfif", ".jpe", ".webp", ".svg"})
+MAX_ICON_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
 # Longest to wait on Bermuda's dump_devices before treating it as unavailable,
 # so a hung/slow service can't stall the liveness or calibration loops.
 DUMP_DEVICES_TIMEOUT_S = 10.0
@@ -2133,6 +2139,7 @@ class BPSSaveAPIText(HomeAssistantView):
     name = "api:bps:save_text"
     requires_auth = True
 
+    @admin_only
     async def post(self, request):
         """Handle saving coordinates to a text file."""
         hass = request.app["hass"]
@@ -2241,6 +2248,7 @@ class BPSAdjustZonesAPI(HomeAssistantView):
     name = "api:bps:adjust_zones"
     requires_auth = True
 
+    @admin_only
     async def post(self, request):
         hass = request.app["hass"]
         try:
@@ -2316,6 +2324,10 @@ class BPSReadAPIText(HomeAssistantView):
                 # slug has no Bermuda distance sensor, and reporting scanners not
                 # placed anywhere.
                 "scanner_diagnostics": _scanner_diagnostics(hass, content),
+                # Only admins may change BPS (access.py); the panel shows a
+                # view-only notice instead of letting a non-admin edit and then
+                # lose the edits on Save.
+                "is_admin": is_admin(request),
             })
 
         except Exception as e:
@@ -2405,7 +2417,7 @@ class BPSTrackerIconsListAPI(HomeAssistantView):
             return [
                 {"value": f"/local/bps_icons/{entry.name}", "label": entry.name}
                 for entry in entries
-                if entry.is_file() and entry.name.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".svg"))
+                if entry.is_file() and Path(entry.name).suffix.lower() in _ALLOWED_ICON_EXTS
             ]
 
     async def get(self, request):
@@ -2430,6 +2442,7 @@ class BPSUploadTrackerIconAPI(HomeAssistantView):
     name = "api:bps:upload_tracker_icon"
     requires_auth = True
 
+    @admin_only
     async def post(self, request):
         hass = request.app["hass"]
         data = await request.post()
@@ -2440,13 +2453,19 @@ class BPSUploadTrackerIconAPI(HomeAssistantView):
         safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(icon_file.filename).name)
         if not safe_name:
             return web.Response(status=400, text="Invalid filename")
+        # These are served publicly from /local: images only (see _ALLOWED_ICON_EXTS).
+        if Path(safe_name).suffix.lower() not in _ALLOWED_ICON_EXTS:
+            return web.Response(status=400, text="Icons must be PNG, JPEG, WebP or SVG images.")
+        icon_bytes = icon_file.file.read()
+        if len(icon_bytes) > MAX_ICON_UPLOAD_BYTES:
+            return web.Response(status=413, text="Icons can be at most 5 MB.")
 
         icons_path = hass.config.path("www/bps_icons")
         try:
             await aiofiles.os.makedirs(icons_path, exist_ok=True)
             target_path = Path(icons_path) / safe_name
             async with aiofiles.open(target_path, "wb") as f:
-                await f.write(icon_file.file.read())
+                await f.write(icon_bytes)
         except Exception as e:
             _LOGGER.error(f"Failed to upload tracker icon: {e}")
             return web.Response(status=500, text="Failed to upload icon")
@@ -2779,6 +2798,7 @@ class BPSTrackerTuneAPI(HomeAssistantView):
     name = "api:bps:tracker_tune"
     requires_auth = True
 
+    @admin_only
     async def post(self, request):
         hass = request.app["hass"]
         try:
@@ -2918,6 +2938,7 @@ class BPSHistoryAPI(HomeAssistantView):
         data["config"] = cfg
         return web.json_response(data)
 
+    @admin_only
     async def post(self, request):
         """Clear the record — for one tracker, or all of it.
 
