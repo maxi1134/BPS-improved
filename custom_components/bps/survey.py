@@ -52,6 +52,7 @@ _LOGGER = logging.getLogger(__name__)
 HOLD_BY = "robot survey"
 SURVEY_TAG_HEIGHT_M = 0.1     # the tag lies flat on top of the robot
 POSITION_TIMEOUT_S = 30.0     # a position read is a cloud map fetch (10 s RPC + refresh)
+START_READ_BUDGET_S = 30.0    # the dock read a Start waits on: two tries, 20 s apart
 GOTO_TIMEOUT_S = 45.0         # local, then MQTT, 10 s each, plus the entity's refresh
 COMMAND_TIMEOUT_S = 30.0      # vacuum.stop / vacuum.return_to_base
 SHUTDOWN_WAIT_S = 15.0        # unload/shutdown waits this long for the quick send-home
@@ -372,6 +373,104 @@ def bermuda_distance_sensors(hass, tracker=None):
     return out
 
 
+def bermuda_distance_entries(hass):
+    """Every Bermuda distance sensor in the entity registry, every tracker's,
+    enabled or not, as survey_core.receiver_links takes them. The registry,
+    not the states: a disabled sensor has no state, and an old-name one is
+    only recognisable by its unique_id (or its name)."""
+    out = []
+    for entry in _registry_entries(er.async_get(hass)):
+        eid = getattr(entry, "entity_id", None)
+        if not isinstance(eid, str) or not eid.startswith("sensor.") or "_distance_to_" not in eid:
+            continue
+        if getattr(entry, "platform", None) != "bermuda":
+            continue
+        st = hass.states.get(eid)
+        name = getattr(entry, "original_name", None)
+        if not name:
+            name = st.attributes.get("friendly_name") if st is not None else None
+        disabled = getattr(entry, "disabled_by", None)
+        uid = getattr(entry, "unique_id", None)
+        out.append({"entity_id": eid, "name": name if isinstance(name, str) else None,
+                    "scanner": core.bermuda_scanner_key(uid), "device": core.bermuda_device_key(uid),
+                    "disabled_by": str(getattr(disabled, "value", disabled)) if disabled else None,
+                    # False: enabled, but no integration provides it right now
+                    # (Home Assistant's restored placeholder: a leftover, or an
+                    # offline scanner). None: disabled, so its state says nothing.
+                    "live": None if disabled else
+                    (st is not None and not st.attributes.get("restored"))})
+    return out
+
+
+def placed_receivers(snap):
+    """The receivers BPS solves with: every floor's that has a scale."""
+    out = []
+    for floor in (snap.get("floors") or {}).values():
+        if floor.get("scale"):
+            out.extend(floor.get("receivers") or {})
+    return out
+
+
+def link_warning(link):
+    """One survey_core.receiver_links finding, as the panel says it."""
+    rx, expected, sensor = link["receiver"], link["expected"], link.get("sensor")
+    if link["kind"] == "disabled":
+        return (f"{rx}: BPS reads {expected}, which is disabled ({link.get('disabled_by')}), so "
+                "this receiver never counts for the tag. Enable it in Settings > Entities.")
+    also = " It is disabled too: enable it as well." if link.get("disabled_by") else ""
+    if link["kind"] == "renamed":
+        return (f"{rx}: BPS reads {expected}, but Bermuda named this tag's sensor for that "
+                f"receiver {sensor} (the receiver's old name), so it never counts for the tag. "
+                f"Rename that sensor's entity ID to {expected} in Settings > Entities.{also}")
+    if link["kind"] == "wrong_scanner":
+        if link.get("live"):
+            fix = (f"Rename it, then rename {sensor} (this tag's sensor for that receiver) to "
+                   f"{expected}, in Settings > Entities.{also}" if sensor else
+                   "Rename it in Settings > Entities.")
+            return (f"{rx}: BPS reads {expected}, but that sensor is another scanner's (a probe "
+                    f"renamed or replaced since): while that probe is on, its distances to the "
+                    f"tag are placed at {rx}, and this receiver's own never count. {fix}")
+        fix = (f"Rename or delete it, then rename {sensor} (this tag's sensor for that receiver) "
+               f"to {expected}, in Settings > Entities.{also}" if sensor else
+               "Rename or delete it in Settings > Entities.")
+        return (f"{rx}: BPS reads {expected}, but that sensor is another scanner's (left over "
+                f"from a renamed or replaced probe), so this receiver never counts for the tag. "
+                f"{fix}")
+    if link["kind"] == "dead":
+        swap = (f" If this probe's board was replaced instead, Bermuda's sensor for the new one "
+                f"is likely {sensor}: rename {expected} out of the way, then rename {sensor} to "
+                f"{expected}, in Settings > Entities.{also}" if sensor and sensor != expected
+                else "")
+        if link.get("offline"):
+            return (f"{rx}: BPS reads {expected}, and none of the Bermuda sensors for this "
+                    "receiver is working, so it never counts. Is the probe online? Bermuda "
+                    "brings them back by itself once it is." + swap)
+        return (f"{rx}: BPS reads {expected}, which no integration provides right now, so this "
+                "receiver never counts for the tag. Reloading Bermuda may bring it back." + swap)
+    if link.get("unmatched"):
+        return (f"{rx}: no tracker has a Bermuda sensor named after this receiver, so it never "
+                "counts. Check its name in the Debugging tab's Receiver linking.")
+    if link.get("offline"):
+        return (f"{rx}: none of the Bermuda sensors for this receiver is working, so it never "
+                "counts. Is the probe online? Bermuda adds the tag's sensor by itself once it is.")
+    return (f"{rx}: Bermuda has no {expected}, so this receiver never counts for the tag (other "
+            "trackers have one). Reloading Bermuda may add it.")
+
+
+def _split_links(links):
+    """Receiver names from receiver_links findings (or a run header's record
+    of them): (left out of the solve, read with another probe's distances).
+    A wrong_scanner sensor that still works puts its own probe's distances
+    at the receiver: that receiver isn't missing from the run, it's wrong."""
+    left_out, misread = [], []
+    for f in links:
+        if not isinstance(f, dict) or not f.get("receiver"):
+            continue
+        live_wrong = f.get("kind") == "wrong_scanner" and f.get("live")
+        (misread if live_wrong else left_out).append(f["receiver"])
+    return left_out, misread
+
+
 def normalize_rooms(rooms):
     """roborock_custom_map's `rooms` as plain dicts {segment id: {x0, y0, x1,
     y1, name, number}}. In-process the attribute is {int: Room dataclass},
@@ -634,7 +733,8 @@ def _stop_entry(row, score=None, note=None):
         "floor_ok": score.get("floor_ok"), "zone_ok": score.get("zone_ok"),
         "zone_truth": score.get("zone_truth"), "zone_reported": score.get("zone_reported"),
         "valid": row.get("valid"), "reason": row.get("reason"), "outcome": row.get("outcome"),
-        "miss_m": row.get("miss_m"), "moved_m": row.get("moved_m"), "note": note,
+        "miss_m": row.get("miss_m"), "moved_m": row.get("moved_m"),
+        "single_read": bool(row.get("single_read")), "note": note,
     }
 
 
@@ -1265,7 +1365,9 @@ class SurveyManager:
 
     async def _prepare(self, body, context, preflight):
         """Everything start checks before the robot moves, shared with
-        preflight. Returns (problems, notes, prepared run or None)."""
+        preflight. Returns (problems, warnings, notes, prepared run or None):
+        problems refuse the run, warnings don't but matter to its results
+        (receivers BPS can't hear the tag through), notes are by the way."""
         max_spots = _number(body, "max_spots", None, 1, 1000, integer=True)
         dwell = _number(body, "dwell", core.SURVEY_DWELL_S, DWELL_MIN_S, DWELL_MAX_S)
         revisit = _flag(body, "revisit")
@@ -1289,7 +1391,7 @@ class SurveyManager:
         if not plan:
             problems.append("Plan the spots first.")
         if problems:
-            return problems, notes, None
+            return problems, [], notes, None
         if reg.get("problems"):
             problems.append(_UNSOUND_FIT + str(reg["problems"][0]))
         if reg.get("floor") != settings["floor"] or reg.get("map_entity") != settings["map_entity"]:
@@ -1324,16 +1426,27 @@ class SurveyManager:
         note = _height_note(tracker, snap["tracker_heights"])
         if note:
             notes.append(note)
+        # Receivers BPS never hears this tag through: the run measures BPS
+        # without them, which no other tracker may share. Not a refusal -
+        # that is how BPS tracks the tag today - but worth knowing first.
+        try:
+            links = core.receiver_links(tracker, placed_receivers(snap),
+                                        bermuda_distance_entries(self.hass))
+        except Exception as e:  # noqa: BLE001 - a check that can't run refuses nothing
+            _LOGGER.debug("Robot survey: could not check the tag's receiver links: %s", e)
+            links = []
+        warnings = [link_warning(finding) for finding in links]
         if targets:
             minutes = len(targets) * (dwell + 90) / 60.0
             notes.append(f"{len(targets)} spot(s), about {minutes:.0f} minutes, then back to the dock.")
         prepared = SimpleNamespace(link=link, opts=opts, targets=targets, snap=snap, reg=reg,
-                                   plan=plan, tracker=tracker, vacuum=vacuum, entities=entities)
-        return problems, notes, prepared
+                                   plan=plan, tracker=tracker, vacuum=vacuum, entities=entities,
+                                   links=links)
+        return problems, warnings, notes, prepared
 
     async def _act_preflight(self, body, context):
-        problems, notes, _prepared = await self._prepare(body, context, preflight=True)
-        return {"ok": not problems, "problems": problems, "notes": notes}
+        problems, warnings, notes, _prepared = await self._prepare(body, context, preflight=True)
+        return {"ok": not problems, "problems": problems, "warnings": warnings, "notes": notes}
 
     async def _act_start(self, body, context):
         if self.active:
@@ -1342,22 +1455,27 @@ class SurveyManager:
         # stop it: an unload/reload/HA stop (the epoch moves) or a Stop.
         self._stop_pending = False
         epoch = self._epoch
-        problems, notes, prep = await self._prepare(body, context, preflight=False)
+        problems, warnings, notes, prep = await self._prepare(body, context, preflight=False)
         if problems:
             more = f" (and {len(problems) - 1} more)" if len(problems) > 1 else ""
-            raise SurveyError(f"Not starting: {problems[0]}{more}", problems=problems, notes=notes)
+            raise SurveyError(f"Not starting: {problems[0]}{more}", problems=problems,
+                              warnings=warnings, notes=notes)
         link = prep.link
         try:
-            dock_mm = await link.position()
+            # Tried twice: Roborock's map fetch fails now and then, and a
+            # Start the panel waits on can't sit out the run's long retries.
+            dock_mm = await core._read_position(link, "starting", budget_s=START_READ_BUDGET_S)
         except Exception as e:  # noqa: BLE001
-            raise SurveyError(f"Couldn't read where the docked robot is: {e}") from e
+            raise SurveyError(f"Couldn't read where the docked robot is: {e}",
+                              warnings=warnings, notes=notes) from e
         self._refuse_if_called_off(epoch)
         plan_dock = prep.plan.get("dock_mm")
         if plan_dock and math.hypot(dock_mm[0] - plan_dock[0],
                                     dock_mm[1] - plan_dock[1]) / 1000.0 > core.SURVEY_FRAME_TOL_M:
             problem = ("the dock isn't where the plan has it (the robot re-mapped, or the dock "
                        "moved): line the map up and plan again")
-            raise SurveyError(f"Not starting: {problem}", problems=[problem], notes=notes)
+            raise SurveyError(f"Not starting: {problem}", problems=[problem], warnings=warnings,
+                              notes=notes)
         await self._launch(prep, dock_mm, context, epoch)
 
     def _refuse_if_called_off(self, epoch):
@@ -1397,6 +1515,11 @@ class SurveyManager:
                 "auto": True, "layout": snap,
                 "scales": {name: f["scale"] for name, f in snap["floors"].items() if f.get("scale")},
                 "corrections_hash": start_hash, "sensors": sorted(sensors),
+                # Receivers BPS couldn't hear the tag through (receiver_links):
+                # the run measured BPS without them.
+                "unlinked": [{"receiver": f["receiver"], "kind": f["kind"],
+                              "sensor": f.get("sensor"), "live": bool(f.get("live"))}
+                             for f in prep.links],
             }
             recorder = SurveyRecorder(hass, tracker, sensors, **self.recorder_options)
             run = {
@@ -1419,6 +1542,15 @@ class SurveyManager:
             prep.link.on_command = functools.partial(self._on_command, run)
             self._register_shutdown()
             recorder.start()
+            left_out, misread = _split_links(prep.links)
+            if left_out:
+                self._say(run, f"heads-up: BPS can't hear the tag through {len(left_out)} "
+                               f"receiver(s), so this run measures it without them: "
+                               f"{', '.join(left_out)} (Check says why)")
+            if misread:
+                self._say(run, f"heads-up: BPS reads another probe's distances in place of "
+                               f"{len(misread)} receiver(s) during this run: {', '.join(misread)} "
+                               "(Check says why)")
             # The last look before the robot gets its first command, with no
             # await between it and the task: an unload or a Stop that came in
             # during the hold or the save above is still seen.
@@ -1586,6 +1718,8 @@ class SurveyManager:
             run["index"], run["label"], run["phase"] = int(m.group(1)), m.group(3), "setting off"
         elif "listening" in text:
             run["phase"] = "listening"
+        elif text.startswith("couldn't read the robot's position"):
+            run["phase"] = "reading its position again"
         elif text.startswith(("sending the robot home", "cancelled: sending")):
             run["phase"] = "going home"
 
@@ -1770,6 +1904,8 @@ class SurveyManager:
             "ended": run["ended"], "tracker": run["tracker"], "vacuum": run["vacuum"],
             "floor": run["floor"], "counts": dict(run["counts"]),
             "changed_mid_run": run["changed_mid_run"], "summary": summary, "stops": stops,
+            **dict(zip(("unlinked", "misread"),
+                       _split_links(run["header"].get("unlinked") or []))),
         })
 
 

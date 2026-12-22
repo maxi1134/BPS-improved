@@ -747,6 +747,20 @@ robot or the dock, no cleaning job open, BPS already hearing the tag, the
 robot's map unchanged since you lined it up, and not at night (unless you
 tick **Allow at night**).
 
+**Check** also lists the receivers BPS can't hear the tag through. That one
+bit me. Bermuda names a sensor once, when it makes it, after the scanner's
+name at the time. A few of my probes had been renamed to `bermuda_*` since,
+so my phone's sensors carried the new names and the tag's still carried the
+old ones (and two were disabled). BPS only reads
+`sensor.<tag>_distance_to_<receiver>`, so those receivers never counted for
+the tag, and my Salon spots came out 4 to 5 m off. The box names the sensor
+to rename (and what to rename it to) or the one to enable. It also catches a
+sensor left over from another probe under the receiver's name (a board you
+swapped, a name you handed to a new probe), and a probe that's offline, where
+no tracker's sensor for it works and there's nothing to rename. It doesn't
+stop the run: that's how BPS tracks the tag today, and the results say which
+receivers were left out, or read with another probe's distances.
+
 You don't need to touch auto calibration. BPS pauses its own calibration for
 the length of the run and picks it back up after; the Calibration tab says
 so while it's paused.
@@ -759,6 +773,14 @@ home**, on a low battery, after 90 minutes, or after two spots in a row that
 didn't work out. If the robot reports an error, gets paused, or something
 else starts using it (a schedule, the app), it stops sending anything and
 tells you to check on it.
+
+Reading the robot's position fails now and then ("Something went wrong
+creating the map"), sometimes for minutes. Two of my first three runs died
+on it. Now BPS tries again, further apart each time, for up to 6 minutes. If
+it never comes back, that one spot is skipped and the run moves on; two
+spots in a row like that and the robot goes home. When only the read at the
+end of a stop fails, the stop is kept on the first read, but only if the
+robot reported standing still the whole time. Results marks those with ¹.
 
 Only an admin can set up and start a survey. Anyone logged in can press
 **Stop**.
@@ -954,16 +976,23 @@ there's no second terminal this time.
 It only starts from the dock, charged to at least 60%, with no error on the
 robot or the dock, no open cleaning job, BPS auto calibration paused, BPS
 already seeing the tag, the robot's map unchanged since you registered, and
-not at night. Then it asks you to type `yes`.
+not at night. Then it asks you to type `yes`. Before that, it prints a
+`warning:` line for every receiver BPS can't hear the tag through, like the
+panel's **Check** does (it only sees enabled sensors, so a missing one may
+just be disabled).
 
 At each spot it waits for the robot to really stop, reads its position,
 listens for 90 seconds, reads it again, and keeps the stop only if the robot
 didn't move and BPS heard the tag. It never sends **Start** (that would clean
 the house). It sends the robot home at the end, on Ctrl-C, on a low battery,
 once a spot finishes past the 90-minute mark, or after two spots in a row that
-it refused, that timed out, or where BPS didn't hear the tag. If the robot
-reports an error, gets paused, or something else starts using it (a
-schedule, the app), it stops sending anything and tells you to check on it.
+it refused, that timed out, where BPS didn't hear the tag, or where the
+robot's position couldn't be read for 6 minutes. When only the read at the
+end of a stop fails, the stop is kept on its arrival read, but only if the
+robot reported standing still the whole time; those carry `"single_read":
+true` in the stops file. If the robot reports an error, gets paused, or
+something else starts using it (a schedule, the app), it stops sending
+anything and tells you to check on it.
 
 Keep the computer awake while it runs. If you want a safety net for the day
 it doesn't, add an automation in Home Assistant that sends the vacuum home

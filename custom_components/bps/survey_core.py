@@ -924,6 +924,218 @@ def calibration_differences(layout_a, layout_b, trackers):
     return diffs
 
 
+# --------------------------------------------------------------------------- #
+# Linking: the receivers BPS can hear a tracker through
+# --------------------------------------------------------------------------- #
+def _bermuda_range_uid(unique_id):
+    """(device part, scanner part) of a Bermuda per-scanner distance sensor's
+    unique_id ("<device>_<scanner address>_range", or "..._range_raw" for the
+    unfiltered one), or (None, None) for any other unique_id."""
+    uid = str(unique_id or "")
+    for suffix in ("_range_raw", "_range"):
+        if uid.endswith(suffix):
+            head = uid[:-len(suffix)]
+            if "_" not in head:
+                return None, None
+            device, scanner = head.rsplit("_", 1)
+            scanner = scanner.strip().lower()
+            return (device.strip().lower() or None, scanner) if scanner else (None, None)
+    return None, None
+
+
+def bermuda_scanner_key(unique_id):
+    """The scanner part of a Bermuda per-scanner distance sensor's unique_id,
+    lowercased; None for any other unique_id. The same physical scanner gives
+    the same key on every tracker's sensor, whatever either was renamed to.
+    It is an address: match on it, never show it."""
+    return _bermuda_range_uid(unique_id)[1]
+
+
+def bermuda_device_key(unique_id):
+    """The tracker-device part of the same unique_id (shared by a tracker and
+    its _unfiltered twin), or None. An address too: never show it."""
+    return _bermuda_range_uid(unique_id)[0]
+
+
+def _scanner_label(name):
+    """The scanner's name inside a Bermuda distance sensor's name ("Distance
+    to Salon TV probe", "Unfiltered Distance to ...", or a friendly name that
+    ends that way), as _norm_name compares names; None if it has none."""
+    text = str(name or "")
+    i = text.casefold().rfind("distance to ")
+    if i < 0:
+        return None
+    return _norm_name(text[i + len("distance to "):]) or None
+
+
+def receiver_links(tracker, receivers, sensors):
+    """The placed receivers BPS can't hear `tracker` through, and why.
+
+    BPS reads sensor.<tracker>_distance_to_<receiver> and nothing else. Bermuda
+    names that sensor once, after the scanner's name when it makes it, so a
+    scanner renamed later keeps its old name in the sensors made before (the
+    tag's), while trackers that came along after get the new one (the
+    phone's): the receiver counts for the phone and silently not for the tag.
+    A disabled sensor has no state at all, so it doesn't count either. Nor
+    does one left over from another scanner under the receiver's name (a
+    probe swapped for a new board, a name given to another probe).
+
+    sensors: Bermuda's distance sensors, every tracker's, enabled or not, as
+    dicts {"entity_id"; "name": Bermuda's own name for it ("Distance to
+    <scanner>") or a friendly name ending that way, may be None; "scanner" and
+    "device": bermuda_scanner_key / bermuda_device_key of its unique_id, or
+    None; "disabled_by": None when enabled; "live": False for a sensor no
+    integration provides right now (Home Assistant's restored placeholder: a
+    leftover, or a scanner that is offline), None when that isn't known (a
+    disabled sensor has no state), True when not given}.
+
+    Returns a dict per receiver that doesn't count, in `receivers` order:
+    {"receiver", "expected" (the entity id BPS reads), "kind", "sensor",
+    "disabled_by", "unmatched", "offline", "live"}. kind is
+      "disabled":      `expected` exists but is disabled;
+      "renamed":       `expected` doesn't exist, but this tracker's sensor for
+                       the same scanner does, as `sensor` (disabled_by is that
+                       one's);
+      "wrong_scanner": `expected` is another scanner's than the receiver's:
+                       the other trackers' working sensors for the receiver
+                       carry another scanner key. `sensor` is this
+                       tracker's sensor for the right scanner, if it has one;
+                       "live" is True when `expected` still works, so BPS
+                       places that other probe's distances at the receiver;
+      "dead":          `expected` exists but no integration provides it.
+                       `sensor` is `expected`, or this tracker's sensor named
+                       after the same probe for another scanner: the new
+                       board's, IF the board was replaced (Bermuda names it
+                       <receiver>_2) - nothing here tells that from an
+                       offline probe;
+      "missing":       this tracker has no sensor for that scanner at all.
+    "unmatched" is True when no tracker has a sensor named after the receiver
+    either: the placement's own name is the likelier culprit then. "offline"
+    is True when no tracker's sensor for the receiver works, though some
+    exist: the probe is likely offline, and nothing on this tracker's side
+    would fix it. A tracker none of whose own sensors works (not seen since
+    Home Assistant started) gets no "dead" findings: they'd say nothing about
+    the receivers.
+    A same-scanner match goes by scanner key where both sensors have one, and
+    by the scanner's name in the sensor names otherwise."""
+    prefix = f"sensor.{tracker}_distance_to_"
+    by_id = {}
+    for s in sensors or ():
+        eid = s.get("entity_id") if isinstance(s, dict) else None
+        if isinstance(eid, str) and eid.startswith("sensor.") and "_distance_to_" in eid:
+            by_id[eid] = s
+
+    def dead(s):
+        return s.get("live", True) is False
+
+    def working(s):
+        return not dead(s) and not s.get("disabled_by")
+
+    placed = list(dict.fromkeys(r for r in receivers or () if isinstance(r, str) and r))
+    placed_set = set(placed)
+    own = {eid[len(prefix):]: s for eid, s in by_id.items() if eid.startswith(prefix)}
+    # This tracker's device (and so its _unfiltered twin): not "another tracker".
+    own_devices = {s.get("device") for s in own.values() if s.get("device")}
+    own_alive = any(working(s) for s in own.values())
+    # What identifies each placed receiver's scanner, from every tracker's
+    # sensor named after it (and the receiver's own name, for the label).
+    keys_live, keys_all, others_live, labels, named, heard = {}, {}, {}, {}, set(), set()
+    for eid, s in by_id.items():
+        rx = eid.split("_distance_to_", 1)[1]
+        if rx not in placed_set:
+            continue
+        named.add(rx)
+        key = s.get("scanner")
+        if key:
+            keys_all.setdefault(rx, set()).add(key)
+        if working(s):
+            heard.add(rx)
+            if key and not eid.startswith(prefix) and s.get("device") not in own_devices:
+                others_live.setdefault(rx, set()).add(key)
+        if key and not dead(s):
+            keys_live.setdefault(rx, set()).add(key)
+        label = _scanner_label(s.get("name"))
+        if label:
+            labels.setdefault(rx, set()).add(label)
+
+    # Scanners Bermuda doesn't know today: a tracker that is around has a
+    # placeholder for them (it makes every tracker's sensors for every
+    # scanner it knows at once).
+    alive_devices = {o.get("device") for o in by_id.values() if o.get("device") and working(o)}
+    gone = {o.get("scanner") for o in by_id.values()
+            if o.get("scanner") and dead(o) and o.get("device") in alive_devices}
+
+    def pick(found):
+        """The enabled one first, then a working one, then by entity id."""
+        off, slug, cand = min(found, key=lambda f: (f[0], dead(f[2]), f[1]))
+        return prefix + slug, (str(cand["disabled_by"]) if cand.get("disabled_by") else None)
+
+    out = []
+    for rx in placed:
+        expected = prefix + rx
+        s = by_id.get(expected)
+        base = {"receiver": rx, "expected": expected, "unmatched": False, "offline": False,
+                "live": False}
+        if s is not None:
+            if s.get("disabled_by"):
+                out.append({**base, "kind": "disabled", "sensor": expected,
+                            "disabled_by": str(s["disabled_by"])})
+                continue
+            right = others_live.get(rx)
+            key = s.get("scanner")
+            if key and right and key not in right:
+                found = [(bool(c.get("disabled_by")), slug, c) for slug, c in own.items()
+                         if slug != rx and c.get("scanner") in right]
+                sensor, disabled_by = pick(found) if found else (None, None)
+                out.append({**base, "kind": "wrong_scanner", "sensor": sensor,
+                            "disabled_by": disabled_by, "live": not dead(s)})
+            elif dead(s) and own_alive:
+                # Nothing provides what BPS reads: a probe that's offline, or a
+                # swapped-out board's leftover (the new board's sensor got a _2
+                # name, and Bermuda makes those disabled). Nothing here tells
+                # those apart, so a same-name sibling is only offered as "if
+                # the board was replaced", and not one the data rules out: one
+                # the user disabled, or a scanner that a tracker which is
+                # around has only a placeholder for (Bermuda doesn't know it).
+                # Named as this scanner is (or was), not as whatever other
+                # scanner another tracker's sensor for the receiver is.
+                rx_labels = {_norm_name(rx), _scanner_label(s.get("name"))} | {
+                    _scanner_label(o.get("name")) for o in by_id.values()
+                    if key and o.get("scanner") == key}
+                rx_labels.discard(None)
+                found = [(bool(c.get("disabled_by")), slug, c) for slug, c in own.items()
+                         if slug not in placed_set and not dead(c)
+                         and str(c.get("disabled_by") or "") != "user"
+                         and not (c.get("scanner") and c.get("scanner") in gone)
+                         and _scanner_label(c.get("name")) in rx_labels
+                         and not (key and c.get("scanner") == key)]
+                sensor, disabled_by = pick(found) if found else (expected, None)
+                out.append({**base, "kind": "dead", "sensor": sensor, "disabled_by": disabled_by,
+                            "offline": rx not in heard})
+            continue
+        rx_keys = keys_live.get(rx) or keys_all.get(rx, set())
+        rx_labels = labels.get(rx, set()) | {_norm_name(rx)}
+        found = []
+        for slug, cand in own.items():
+            if slug in placed_set:
+                continue   # named after another placed receiver: that one's
+            key = cand.get("scanner")
+            same = key in rx_keys if (key and rx_keys) else \
+                _scanner_label(cand.get("name")) in rx_labels
+            if same:
+                found.append((bool(cand.get("disabled_by")), slug, cand))
+        if found:
+            sensor, disabled_by = pick(found)
+            out.append({**base, "kind": "renamed", "sensor": sensor, "disabled_by": disabled_by})
+        else:
+            out.append({**base, "kind": "missing", "sensor": None, "disabled_by": None,
+                        "unmatched": rx not in named,
+                        "offline": rx not in heard and any(
+                            dead(c) for eid, c in by_id.items()
+                            if eid.split("_distance_to_", 1)[1] == rx)})
+    return out
+
+
 def stop_from_reads(read_a, read_b, max_move_m=STOP_MAX_MOVE_M):
     """(truth_mm, moved_m, valid) from the robot's position at both ends of a
     stop, in its own millimetres. A robot that moved more than max_move_m in
@@ -948,6 +1160,11 @@ SURVEY_MIN_BATTERY = 60
 SURVEY_HOME_BATTERY = 35
 SURVEY_MAX_MINUTES = 90
 SURVEY_READ_GAP_S = 20.0       # each position read is a cloud map fetch
+# Roborock's map fetch fails now and then ("Something went wrong creating the
+# map"), sometimes for minutes on end: a failed read is tried again, further
+# apart each time (the last wait repeats), for up to SURVEY_READ_BUDGET_S.
+SURVEY_READ_BUDGET_S = 360.0
+SURVEY_READ_RETRY_S = (20.0, 30.0, 45.0, 60.0)
 SURVEY_POLL_S = 3.0
 SURVEY_DEPART_S = 75.0
 SURVEY_ARRIVE_HOLD_S = 10.0    # mid-job the robot can show idle for ~6 s
@@ -960,7 +1177,10 @@ SURVEY_HOME_BLIND_S = 60.0     # sent home, status unreadable this long after: s
 ROBOT_DOCKED = {"charging", "charging_complete"}
 ROBOT_DOCK_BUSY = {"emptying_the_bin", "washing_the_mop", "going_to_wash_the_mop",
                    "air_drying_stopping", "attaching_the_mop", "detaching_the_mop",
-                   "updating", "back_to_dock_washing_duster"}
+                   "updating", "back_to_dock_washing_duster",
+                   # On its dock: a Qrevo re-seating on its contacts reads
+                   # charging -> docking -> charging for 30-70 s.
+                   "docking"}
 ROBOT_TRAVEL = {"going_to_target", "starting"}
 ROBOT_STOPPED = {"idle", "charger_disconnected"}
 # "paused" is deliberately in no set: the survey never pauses the robot, so a
@@ -981,6 +1201,11 @@ class SurveyAbort(Exception):
     def __init__(self, kind, message):
         super().__init__(message)
         self.kind = kind
+
+
+class PositionUnread(Exception):
+    """A position read that failed every time it was tried, for the whole of
+    SURVEY_READ_BUDGET_S. Costs the spot it happened at, not the survey."""
 
 
 def registration_fingerprint(reg):
@@ -1242,24 +1467,68 @@ async def _check_robot(link, allowed, unknown_since, what):
     return status, kind
 
 
-async def _read_position(link, when):
-    """A position read, tried twice (each is a cloud map fetch that can fail).
-    Not knowing where the robot is ends the survey: it is sent home."""
-    for attempt in (1, 2):
+_READ_ALLOWED = frozenset({"docked", "dock_busy", "stopped", "travel"})
+_MID_HOUSE = frozenset({"stopped", "travel"})   # out at a spot, as the travel and dwell loops
+
+
+async def _read_position(link, when, say=None, budget_s=SURVEY_READ_BUDGET_S,
+                         allowed=_READ_ALLOWED, unknown_since=None):
+    """The robot's position, in its own millimetres.
+
+    Each read is a cloud map fetch, and Roborock's fails now and then
+    ("Something went wrong creating the map"), sometimes for minutes. A failed
+    read is tried again, SURVEY_READ_RETRY_S apart (the last wait repeats),
+    until budget_s has gone by since the first failure. In between, the
+    robot's status is still watched: a fault, or a status outside `allowed`
+    (someone else taking it over; mid-house that includes the robot turning
+    up on its dock), ends the survey as it always does, and a Stop from the
+    panel lands in the wait. No status at all (an outage) is waited out here,
+    for the whole budget; a status read again clears the caller's
+    `unknown_since`, so the outage isn't counted against what comes next.
+    Raises PositionUnread when every try failed: the caller decides what that
+    costs (one spot, not the survey)."""
+    first_fail = None
+    tries = 0
+    while True:
         try:
             return await link.position()
         except SurveyAbort:
             raise
         except Exception as e:  # noqa: BLE001
-            if attempt == 2:
-                raise SurveyAbort("stopped", f"couldn't read the robot's position when {when}: {e}") from e
-    return None
+            now = link.now()
+            if first_fail is None:
+                first_fail = now
+            tries += 1
+            wait = SURVEY_READ_RETRY_S[min(tries, len(SURVEY_READ_RETRY_S)) - 1]
+            if now + wait - first_fail > budget_s:
+                spent = now - first_fail
+                over = f" over {spent / 60.0:.0f} min" if spent >= 60 else ""
+                raise PositionUnread(f"couldn't read the robot's position when {when} "
+                                     f"({tries} tries{over}): {e}") from e
+            if say is not None and tries == 1:
+                say(f"  couldn't read the robot's position ({e}); trying again for up to "
+                    f"{budget_s / 60.0:.0f} min")
+            await link.sleep(wait)
+            # A fresh unknown_since each time: no status is no reason to give
+            # up on a read (see above); a fault or a takeover still is.
+            _status, kind = await _check_robot(link, set(allowed), [None],
+                                               f"reading its position when {when}")
+            if unknown_since is not None and kind != "unknown":
+                unknown_since[0] = None
 
 
 async def drive_target(link, target, start_mm, opts, emit, say, heard=None):
     """Drive to one target and take a stop there. Returns (outcome, end_mm,
-    reason): outcome is "kept", "invalid", "rejected", or "timed_out+" in front
-    of kept/invalid. Raises SurveyAbort to end the whole survey.
+    reason): outcome is "kept", "invalid", "rejected", "unread" (no position
+    could be read, so no stop: the spot is lost, not the survey), or
+    "timed_out+" in front of kept/invalid/unread. end_mm is where the robot
+    was last read, or None when that isn't known (start_mm None then makes
+    the next drive's time limit the longest one). Raises SurveyAbort to end
+    the whole survey.
+
+    A stop whose end read can't be had is kept on its arrival read alone
+    ("single_read" on its row) when every status poll of the stop read
+    stopped; otherwise it isn't kept.
 
     Sets link.goto_pending while a go-to may still be waiting to set off (see
     _send_home): from the moment it is sent - or fails, since a go-to that
@@ -1313,6 +1582,9 @@ async def drive_target(link, target, start_mm, opts, emit, say, heard=None):
     # the battery read) is honoured here, before a new go-to goes out - not
     # after. Outside the try: a stop is not "the go-to was refused".
     await link.sleep(0)
+    # Where it sets off from: out at a spot, its dock turning up later (while
+    # a read is retried) is someone else's doing, as for the other reads.
+    from_dock = kind in ("docked", "dock_busy")
     try:
         link.goto_pending = True
         await link.goto(target["mm"])
@@ -1324,9 +1596,12 @@ async def drive_target(link, target, start_mm, opts, emit, say, heard=None):
     departed = False
     depart_by = t_cmd + SURVEY_DEPART_S
     hard_limit = t_cmd + 300
+    # Set off from a spot, the dock turning up is someone else's doing here
+    # too, however it is first seen (a poll here, or a retried read below).
+    depart_ok = ({"docked", "stopped", "travel", "dock_busy"} if from_dock
+                 else {"stopped", "travel"})
     while link.now() < depart_by:
-        _status, kind = await _check_robot(link, {"docked", "stopped", "travel", "dock_busy"},
-                                           unknown_since, "setting off")
+        _status, kind = await _check_robot(link, depart_ok, unknown_since, "setting off")
         if kind == "travel":
             departed = True
             link.goto_pending = False
@@ -1339,21 +1614,35 @@ async def drive_target(link, target, start_mm, opts, emit, say, heard=None):
     a = None
     if not departed:
         # Never seen travelling: it may have been there already, or ignored us.
-        a = await _read_position(link, "checking whether it moved")
+        try:
+            a = await _read_position(link, "checking whether it moved", say,
+                                     allowed=_READ_ALLOWED if from_dock else _MID_HOUSE,
+                                     unknown_since=unknown_since)
+        except PositionUnread as e:
+            unread = e
         # Either way the go-to is over: at the target there is nothing left
         # to do, and one that sat out the whole departure window was refused.
         # Not if the window ran out with the dock still busy (or no status):
         # that go-to may yet set off once the dock is done.
         if kind not in ("dock_busy", "unknown"):
             link.goto_pending = False
+        if a is None:
+            say(f"  {target['label']}: {unread}; skipped")
+            return "unread", None, "couldn't read where the robot is"
         if math.hypot(a[0] - target["mm"][0], a[1] - target["mm"][1]) > 500:
             say(f"  {target['label']}: the robot didn't set off; skipped")
             return "rejected", a, "didn't set off"
 
     timed_out = False
     if departed:
-        dist_m = math.hypot(target["mm"][0] - start_mm[0], target["mm"][1] - start_mm[1]) / 1000.0
-        timeout = min(600.0, 120.0 + dist_m / 0.2)
+        if start_mm is None:
+            # Where it set off from isn't known (the last spot's reads all
+            # failed): the longest time limit, not one guessed too short.
+            timeout = 600.0
+        else:
+            dist_m = math.hypot(target["mm"][0] - start_mm[0],
+                                target["mm"][1] - start_mm[1]) / 1000.0
+            timeout = min(600.0, 120.0 + dist_m / 0.2)
         stopped_since = None
         while True:
             if link.now() - t_cmd > timeout:
@@ -1381,40 +1670,81 @@ async def drive_target(link, target, start_mm, opts, emit, say, heard=None):
                 stopped_since = None
             await link.sleep(SURVEY_POLL_S)
         await link.sleep(10)
-        a = await _read_position(link, "it arrived")
+        try:
+            # Mid-house: on its dock now would be someone else's doing.
+            a = await _read_position(link, "it arrived", say, allowed=_MID_HOUSE,
+                                     unknown_since=unknown_since)
+        except PositionUnread as e:
+            say(f"  {target['label']}: {e}; skipped")
+            return ("timed_out+" if timed_out else "") + "unread", None, \
+                "couldn't read where it stopped"
 
     t0 = link.ha_now()
     say(f"  {target['label']}: stopped {math.hypot(a[0] - target['mm'][0], a[1] - target['mm'][1]) / 1000:.2f} m "
         f"from the target; listening {dwell:.0f} s")
     reason = None
+    blind = False   # a status poll of the stop that didn't read "stopped"
     end = link.now() + dwell
     while link.now() < end:
         _status, kind = await _check_robot(link, {"stopped", "travel"}, unknown_since, "listening")
         if kind == "travel":
             reason = "the robot moved during the stop"
             break
+        if kind != "stopped":
+            blind = True
         await link.sleep(min(5.0, max(0.0, end - link.now())))
     t1 = link.ha_now()
-    b = await _read_position(link, "the stop ended")
-    truth_mm, moved, valid = stop_from_reads(a, b)
-    if reason:
-        valid = False
-    elif not valid:
-        reason = f"robot moved {moved:.2f} m during the stop"
+    try:
+        b = await _read_position(link, "the stop ended", say, allowed=_MID_HOUSE,
+                                 unknown_since=unknown_since)
+    except PositionUnread as e:
+        b = None
+        say(f"  {target['label']}: {e}")
+    single = False
+    if b is None:
+        # The arrival read is all there is. It stands for the stop only if
+        # every poll of the stop said the robot sat still: no status for a
+        # while is not "sat still", and a nudge that never showed as
+        # travelling can't be ruled out either way - the second read is
+        # what would have caught it.
+        truth_mm, moved = a, None
+        if reason:
+            valid = False
+        elif blind:
+            valid = False
+            reason = ("couldn't read its position at the end, and its status went unread "
+                      "during the stop")
+        else:
+            valid = single = True
+    else:
+        truth_mm, moved, valid = stop_from_reads(a, b)
+        if reason:
+            valid = False
+        elif not valid:
+            reason = f"robot moved {moved:.2f} m during the stop"
     fixes = heard(t0 + opts.settle, t1) if heard else None
     if valid and fixes is not None and fixes < SURVEY_MIN_FIXES:
         valid, reason = False, f"tag not heard ({fixes} fixes from BPS)"
     reg = opts.reg
-    emit({"type": "stop", "label": target["label"], "tracker": opts.tracker, "floor": reg["floor"],
-          "truth_px": list(apply_registration(reg, truth_mm)), "height_m": opts.height,
-          "t0": t0, "t1": t1, "source": "robot-goto", "robot_mm_a": list(a), "robot_mm_b": list(b),
-          "moved_m": round(moved, 3), "valid": valid, "reason": reason,
-          "target_mm": list(target["mm"]),
-          "miss_m": round(math.hypot(a[0] - target["mm"][0], a[1] - target["mm"][1]) / 1000.0, 2),
-          "timed_out": timed_out})
-    say(f"  {target['label']}: {'kept' if valid else 'NOT kept: ' + reason}")
+    row = {"type": "stop", "label": target["label"], "tracker": opts.tracker, "floor": reg["floor"],
+           "truth_px": list(apply_registration(reg, truth_mm)), "height_m": opts.height,
+           "t0": t0, "t1": t1, "source": "robot-goto", "robot_mm_a": list(a),
+           "robot_mm_b": list(b) if b is not None else None,
+           "moved_m": round(moved, 3) if moved is not None else None,
+           "valid": valid, "reason": reason, "target_mm": list(target["mm"]),
+           "miss_m": round(math.hypot(a[0] - target["mm"][0], a[1] - target["mm"][1]) / 1000.0, 2),
+           "timed_out": timed_out}
+    if single:
+        row["single_read"] = True
+    emit(row)
+    if valid and single:
+        say(f"  {target['label']}: kept on its arrival read (it reported stopped all through)")
+    else:
+        say(f"  {target['label']}: {'kept' if valid else 'NOT kept: ' + reason}")
     outcome = ("timed_out+" if timed_out else "") + ("kept" if valid else "invalid")
-    return outcome, b, reason
+    # Where it is now: the end read, or with none the arrival read when it
+    # never left "stopped"; otherwise not known.
+    return outcome, b if b is not None else (a if single else None), reason
 
 
 async def _send_home(link, say, attempts=3, wait_s=900):
@@ -1564,7 +1894,7 @@ async def drive_survey(link, targets, dock_mm, opts, emit, say=print, heard=None
     if result is None:
         result = {}
     result["home_ok"] = None
-    streak = {"rejected": 0, "timed_out": 0, "deaf": 0}
+    streak = {"rejected": 0, "timed_out": 0, "unread": 0, "deaf": 0}
     started = link.now()
     here = dock_mm
     send_home = True
@@ -1597,10 +1927,15 @@ async def drive_survey(link, targets, dock_mm, opts, emit, say=print, heard=None
                 counts["kept" if kept else "invalid"] += 1
                 streak["rejected"] = 0
             streak["timed_out"] = streak["timed_out"] + 1 if outcome.startswith("timed_out") else 0
+            # A spot lost to a position read that failed for minutes: the
+            # next spot is tried (a map fetch outage comes and goes), but two
+            # in a row means it isn't coming back soon.
+            streak["unread"] = streak["unread"] + 1 if outcome.endswith("unread") else 0
             deaf = bool(reason) and reason.startswith("tag not heard")
             streak["deaf"] = streak["deaf"] + 1 if deaf else 0
             for key, why in (("rejected", "the robot refused two spots in a row"),
                              ("timed_out", "two spots in a row timed out"),
+                             ("unread", "couldn't read the robot's position at two spots in a row"),
                              ("deaf", "two stops in a row weren't kept: is the tag still on?")):
                 if streak[key] >= 2:
                     raise SurveyAbort("stopped", why)

@@ -1052,6 +1052,381 @@ def test_spot_selection_for_a_run(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 # Runs
 # --------------------------------------------------------------------------- #
+def _bermuda(eid, uid, original_name=None, disabled_by=None):
+    return types.SimpleNamespace(entity_id=eid, platform="bermuda", unique_id=uid,
+                                 disabled_by=disabled_by, name=None, original_name=original_name)
+
+
+def test_check_and_start_say_which_receivers_bps_cant_hear_the_tag_through(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        status, res = await env.post("preflight", tracker=TRACKER)
+        assert status == 200 and res["warnings"] == []      # every receiver linked
+        reg = env.registry.entities
+        # probe_a: the tag's sensor is disabled. probe_b: the tag's sensor
+        # kept the scanner's old name (same scanner as the phone's, by its
+        # unique id), while the phone's carries the new one.
+        reg["sensor.tag_distance_to_probe_a"] = _bermuda(
+            "sensor.tag_distance_to_probe_a", "tagdev_aa:bb:cc:00:00:01_range", "Distance to probe a",
+            disabled_by=types.SimpleNamespace(value="integration"))
+        del reg["sensor.tag_distance_to_probe_b"]
+        reg["sensor.tag_distance_to_old_b"] = _bermuda(
+            "sensor.tag_distance_to_old_b", "tagdev_aa:bb:cc:00:00:02_range", "Distance to probe b")
+        reg["sensor.phone_distance_to_probe_b"] = _bermuda(
+            "sensor.phone_distance_to_probe_b", "phonedev_AA:BB:CC:00:00:02_range", "Distance to probe b")
+        status, res = await env.post("preflight", tracker=TRACKER)
+        assert status == 200 and res["ok"] is True          # a heads-up, not a refusal
+        conforms(wire(res), {"ok": "bool", "problems": ["str"], "warnings": ["str"],
+                             "notes": ["str"]})
+        warnings = res["warnings"]
+        assert len(warnings) == 2, warnings
+        assert warnings[0].startswith("probe_a: BPS reads sensor.tag_distance_to_probe_a, which is "
+                                      "disabled (integration)")
+        assert warnings[1].startswith("probe_b: BPS reads sensor.tag_distance_to_probe_b") \
+            and "sensor.tag_distance_to_old_b" in warnings[1] and "Rename" in warnings[1]
+        assert "aa:bb" not in json.dumps(res).lower()        # never a scanner address
+
+        env.world.advance(5)
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200, body
+        said = [line["msg"] for line in body["run"]["log"]]
+        assert any(m.startswith("heads-up: BPS can't hear the tag through 2 receiver(s)")
+                   and "probe_a, probe_b" in m for m in said), said
+        await env.mgr.task
+        summary = env.stored()["runs"][0]
+        assert summary["unlinked"] == ["probe_a", "probe_b"] and summary["misread"] == []
+        raw = await env.mgr.async_read_raw(summary["id"])
+        assert raw["header"]["unlinked"] == [
+            {"receiver": "probe_a", "kind": "disabled", "sensor": "sensor.tag_distance_to_probe_a",
+             "live": False},
+            {"receiver": "probe_b", "kind": "renamed", "sensor": "sensor.tag_distance_to_old_b",
+             "live": False}]
+        status, st = await env.get()
+        assert status == 200 and st["runs"][0]["id"] == summary["id"]
+    asyncio.run(main())
+
+
+def test_a_refused_start_still_lists_the_receivers(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        del env.registry.entities["sensor.tag_distance_to_probe_b"]
+        env.world.status = "idle"                   # off its dock: refused
+        env.world.publish_states()
+        status, res = await env.post("start", max_spots=1, dwell=60)
+        assert status == 400 and res["problems"]
+        assert [w.split(":")[0] for w in res["warnings"]] == ["probe_b"]
+    asyncio.run(main())
+
+
+async def _warnings(env):
+    status, res = await env.post("preflight", tracker=TRACKER)
+    assert status == 200 and res["ok"] is True, res
+    return res["warnings"]
+
+
+def test_an_old_name_sensor_is_found_without_a_scanner_to_match(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.registry.entities
+        del reg["sensor.tag_distance_to_probe_b"]
+        # Disabled, so no state: only the registry's own name says which scanner.
+        reg["sensor.tag_distance_to_old_b"] = _bermuda(
+            "sensor.tag_distance_to_old_b", "tagdev_k2_range", "Distance to probe b",
+            disabled_by=types.SimpleNamespace(value="user"))
+        [w] = await _warnings(env)
+        assert w.startswith("probe_b:") and "sensor.tag_distance_to_old_b" in w \
+            and "disabled too" in w, w
+        # Enabled, no registry name: the state's friendly name says it.
+        reg["sensor.tag_distance_to_old_b"] = _bermuda(
+            "sensor.tag_distance_to_old_b", "tagdev_k2_range", None)
+        env.hass.states.set("sensor.tag_distance_to_old_b", "2.0",
+                            friendly_name="Tag Distance to probe b")
+        [w] = await _warnings(env)
+        assert "sensor.tag_distance_to_old_b" in w and "disabled" not in w, w
+    asyncio.run(main())
+
+
+def test_only_bermudas_sensors_count_as_links(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.registry.entities
+        # A look-alike from another integration: BPS doesn't solve with it.
+        reg["sensor.tag_distance_to_probe_b"] = _entry("sensor.tag_distance_to_probe_b",
+                                                       "template", "tpl-b")
+        [w] = await _warnings(env)
+        assert w.startswith("probe_b:"), w
+    asyncio.run(main())
+
+
+def test_the_panel_says_why_a_receiver_has_no_sensor(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.registry.entities
+        # probe_a: the phone hears it, the tag has nothing for it yet.
+        del reg["sensor.tag_distance_to_probe_a"]
+        # probe_b: no tracker has a sensor named after it.
+        del reg["sensor.tag_distance_to_probe_b"]
+        a, b = await _warnings(env)
+        assert a.startswith("probe_a: Bermuda has no sensor.tag_distance_to_probe_a") \
+            and "Reloading Bermuda may add it" in a, a
+        assert b.startswith("probe_b: no tracker has a Bermuda sensor named after this receiver") \
+            and "Debugging tab's Receiver linking" in b, b
+        # probe_a again, but the phone's sensor is a restored placeholder: no
+        # integration provides it, the probe is offline, a reload adds nothing.
+        env.hass.states.set("sensor.phone_distance_to_probe_a", "unavailable", restored=True)
+        a, _b = await _warnings(env)
+        assert "Is the probe online?" in a and "Reloading" not in a, a
+        # The phone's is disabled instead: no state, but that says nothing
+        # about the probe.
+        env.hass.states._states.pop("sensor.phone_distance_to_probe_a")
+        reg["sensor.phone_distance_to_probe_a"].disabled_by = types.SimpleNamespace(value="user")
+        a, _b = await _warnings(env)
+        assert "Reloading Bermuda may add it" in a and "online" not in a, a
+    asyncio.run(main())
+
+
+def test_a_sensor_left_over_from_a_replaced_probe_is_called_out(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.registry.entities
+        # probe_a got a new board: the tag's probe_a sensor is the old one's,
+        # the new board's is probe_a_2; the phone (newer) has the new one.
+        reg["sensor.tag_distance_to_probe_a"] = _bermuda(
+            "sensor.tag_distance_to_probe_a", "tagdev_aa:bb:cc:00:00:01_range", "Distance to probe a")
+        reg["sensor.tag_distance_to_probe_a_2"] = _bermuda(
+            "sensor.tag_distance_to_probe_a_2", "tagdev_aa:bb:cc:00:00:09_range", "Distance to probe a")
+        reg["sensor.phone_distance_to_probe_a"] = _bermuda(
+            "sensor.phone_distance_to_probe_a", "phonedev_aa:bb:cc:00:00:09_range",
+            "Distance to probe a")
+        [w] = await _warnings(env)
+        assert w.startswith("probe_a: BPS reads sensor.tag_distance_to_probe_a, but that sensor is "
+                            "another scanner's") and "rename sensor.tag_distance_to_probe_a_2" in w, w
+        assert "aa:bb" not in w.lower()
+    asyncio.run(main())
+
+
+def test_a_swapped_board_or_an_offline_probe_behind_a_dead_sensor(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.registry.entities
+        # probe_a got a new board (k9) after every tracker was made: the old
+        # board's sensors are restored placeholders, the new one's is
+        # probe_a_2 and disabled, as Bermuda makes them.
+        reg["sensor.tag_distance_to_probe_a"] = _bermuda(
+            "sensor.tag_distance_to_probe_a", "tagdev_k1_range", "Distance to probe a")
+        reg["sensor.tag_distance_to_probe_a_2"] = _bermuda(
+            "sensor.tag_distance_to_probe_a_2", "tagdev_k9_range", "Distance to probe a",
+            disabled_by=types.SimpleNamespace(value="integration"))
+        reg["sensor.phone_distance_to_probe_a"] = _bermuda(
+            "sensor.phone_distance_to_probe_a", "phonedev_k1_range", "Distance to probe a")
+        reg["sensor.tag_distance_to_probe_b"] = _bermuda(
+            "sensor.tag_distance_to_probe_b", "tagdev_k2_range", "Distance to probe b")
+        env.hass.states.set("sensor.tag_distance_to_probe_a", "unavailable", restored=True)
+        env.hass.states.set("sensor.phone_distance_to_probe_a", "unavailable", restored=True)
+        env.hass.states.set("sensor.tag_distance_to_probe_b", "2.0")      # the tag is around
+        [w] = await _warnings(env)
+        assert "Is the probe online?" in w and "If this probe's board was replaced" in w \
+            and "rename sensor.tag_distance_to_probe_a_2" in w and "disabled too" in w \
+            and "delete" not in w, w
+        # No new board: the probe is offline, every probe_a sensor a placeholder.
+        del reg["sensor.tag_distance_to_probe_a_2"]
+        [w] = await _warnings(env)
+        assert "none of the Bermuda sensors for this receiver is working" in w \
+            and "Is the probe online?" in w, w
+        # The phone still hears it: only the tag's is gone.
+        env.hass.states.set("sensor.phone_distance_to_probe_a", "3.0")
+        [w] = await _warnings(env)
+        assert "which no integration provides right now" in w and "Reloading" in w, w
+    asyncio.run(main())
+
+
+def test_a_dead_sensor_whose_new_board_the_data_rules_out_gets_no_rename(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.registry.entities
+        # probe_a (k1) offline since the restart; a board tried once as
+        # probe_a (k9) left probe_a_2 entries, and the phone (around) has
+        # only a placeholder for k9: Bermuda doesn't know that board today.
+        reg["sensor.tag_distance_to_probe_a"] = _bermuda(
+            "sensor.tag_distance_to_probe_a", "tagdev_k1_range", "Distance to probe a")
+        reg["sensor.tag_distance_to_probe_a_2"] = _bermuda(
+            "sensor.tag_distance_to_probe_a_2", "tagdev_k9_range", "Distance to probe a",
+            disabled_by=types.SimpleNamespace(value="integration"))
+        reg["sensor.phone_distance_to_probe_a"] = _bermuda(
+            "sensor.phone_distance_to_probe_a", "phonedev_k1_range", "Distance to probe a")
+        reg["sensor.phone_distance_to_probe_a_2"] = _bermuda(
+            "sensor.phone_distance_to_probe_a_2", "phonedev_k9_range", "Distance to probe a")
+        reg["sensor.phone_distance_to_probe_b"] = _bermuda(
+            "sensor.phone_distance_to_probe_b", "phonedev_k2_range", "Distance to probe b")
+        env.hass.states.set("sensor.tag_distance_to_probe_a", "unavailable", restored=True)
+        env.hass.states.set("sensor.phone_distance_to_probe_a", "unavailable", restored=True)
+        env.hass.states.set("sensor.phone_distance_to_probe_a_2", "unavailable", restored=True)
+        env.hass.states.set("sensor.phone_distance_to_probe_b", "3.0")   # the phone is around
+        env.hass.states.set("sensor.tag_distance_to_probe_b", "2.0")     # the tag is around
+        [w] = await _warnings(env)
+        assert "Is the probe online?" in w and "probe_a_2" not in w and "delete" not in w, w
+    asyncio.run(main())
+
+
+def test_the_record_of_left_out_receivers_is_the_starts(tmp_path, monkeypatch):
+    """A probe offline when the run starts may come back during it (Bermuda
+    brings its sensors back by itself): Results says when the record holds."""
+    js = (Path(bps.__file__).parent / "frontend" / "script.js").read_text(encoding="utf-8")
+    for start in ("BPS couldn't hear the tag through", "BPS read another probe's distances"):
+        line = js[js.index(start):][:300]
+        assert "during this run" not in line and "when this run started" in line, line
+
+
+def test_another_probes_live_sensor_is_called_misread_not_left_out(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.registry.entities
+        # probe_a (k1) was renamed probe c; a new probe (k9) took the name probe_a.
+        reg["sensor.tag_distance_to_probe_a"] = _bermuda(
+            "sensor.tag_distance_to_probe_a", "tagdev_k1_range", "Distance to probe c")
+        reg["sensor.tag_distance_to_probe_a_2"] = _bermuda(
+            "sensor.tag_distance_to_probe_a_2", "tagdev_k9_range", "Distance to probe a")
+        reg["sensor.phone_distance_to_probe_a"] = _bermuda(
+            "sensor.phone_distance_to_probe_a", "phonedev_k9_range", "Distance to probe a")
+        env.hass.states.set("sensor.tag_distance_to_probe_a", "2.5")    # k1's distance, live
+        [w] = await _warnings(env)
+        assert "its distances to the tag are placed at probe_a" in w and "never counts" not in w \
+            and "rename sensor.tag_distance_to_probe_a_2" in w and "delete" not in w, w
+        env.world.advance(5)
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200, body
+        said = [line["msg"] for line in body["run"]["log"]]
+        assert any(m.startswith("heads-up: BPS reads another probe's distances in place of 1 "
+                                "receiver(s)") and "probe_a" in m for m in said), said
+        assert not any("measures it without them" in m for m in said), said
+        await env.mgr.task
+        summary = env.stored()["runs"][0]
+        assert summary["unlinked"] == [] and summary["misread"] == ["probe_a"]
+    asyncio.run(main())
+
+
+def test_receivers_on_a_floor_without_a_scale_arent_checked(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        layout = make_layout()
+        layout["floor"].append({"name": "Attic", "scale": None, "zones": [],
+                                "receivers": [{"entity_id": "attic_probe",
+                                               "cords": {"x": 5, "y": 5}}]})
+        await bps.save_bps_data(env.hass, layout)
+        status, res = await env.post("settings", floor="F")
+        assert status == 200, res
+        await env.ready()
+        assert await _warnings(env) == []
+        # The same receiver on a floor with a scale is checked.
+        layout["floor"][1]["scale"] = SCALE
+        await bps.save_bps_data(env.hass, layout)
+        [w] = await _warnings(env)
+        assert w.startswith("attic_probe:"), w
+    asyncio.run(main())
+
+
+def test_a_check_that_cant_read_the_registry_refuses_nothing(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+
+        def broken(_hass):
+            raise RuntimeError("registry gone")
+        monkeypatch.setattr(survey, "bermuda_distance_entries", broken)
+        status, res = await env.post("preflight", tracker=TRACKER)
+        assert status == 200 and res["ok"] is True and res["warnings"] == []
+    asyncio.run(main())
+
+
+def _flaky_position(env, fails):
+    """The next `fails` position reads fail, as Roborock's map fetch does."""
+    services = env.hass.services
+    real = services.async_call
+    left = {"n": fails}
+
+    async def call(domain, service, service_data=None, **kw):
+        if service == "get_vacuum_current_position" and left["n"]:
+            left["n"] -= 1
+            env.world.commands.append((env.world.t, "position-failed", None))
+            raise RuntimeError("Something went wrong creating the map")
+        return await real(domain, service, service_data, **kw)
+    services.async_call = call
+
+
+def test_start_tries_the_dock_read_twice(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)
+        _flaky_position(env, 1)
+        t0 = env.world.t
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200, body
+        assert env.world.t - t0 >= core.SURVEY_READ_GAP_S     # waited before the second try
+        await env.mgr.task
+        assert env.stored()["runs"][0]["counts"]["kept"] == 1
+
+        # Both tries fail: refused, and the robot was sent nowhere.
+        env.world.advance(30)
+        _flaky_position(env, 2)
+        gotos = env.world.names().count("goto")
+        status, res = await env.post("start", max_spots=1, dwell=60)
+        assert status == 400
+        assert res["error"].startswith("Couldn't read where the docked robot is: couldn't read the "
+                                       "robot's position when starting (2 tries)")
+        assert res["warnings"] == [] and isinstance(res["notes"], list)
+        assert env.world.names().count("goto") == gotos and env.mgr.task.done()
+        assert cal_mod.calibration_hold(env.hass) is None
+    asyncio.run(main())
+
+
+def test_a_run_rides_out_a_map_fetch_outage(tmp_path, monkeypatch):
+    # The end read of the first stop fails for over 6 minutes: that stop is
+    # kept on its arrival read, the run goes on, and the panel says what it is doing.
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)
+        before = env.world.names().count("position")      # the plan's dock read
+        status, body = await env.post("start", max_spots=2, dwell=60)
+        assert status == 200, body
+        # The start's dock read and the first arrival read are in: fail the next 8.
+        await run_until(lambda: env.world.names().count("position") >= before + 2)
+        _flaky_position(env, 8)
+        await run_until(lambda: env.mgr.run["phase"] == "reading its position again")
+        await env.mgr.task
+        summary = env.stored()["runs"][0]
+        assert summary["ended"] == "all spots done", summary["ended"]
+        assert summary["counts"] == {"kept": 2, "invalid": 0, "rejected": 0}
+        first, second = summary["stops"]
+        assert first["single_read"] is True and first["valid"] is True
+        assert first["robot_mm_b"] is None and first["moved_m"] is None
+        assert second["single_read"] is False
+        json.dumps(summary, allow_nan=False)
+    asyncio.run(main())
+
+
 def test_two_spot_run_end_to_end(tmp_path, monkeypatch):
     saves = []
     real_save = survey.save_survey
@@ -2012,7 +2387,8 @@ def conforms(value, spec, path="$"):
 COUNTS = {"kept": "int", "invalid": "int", "rejected": "int"}
 PANEL_STOP = {"label": "str", "truth_px": "pt", "fix_px": "pt?", "error_m": "num?",
               "floor_ok": "bool?", "zone_ok": "bool?", "zone_truth": "str?",
-              "zone_reported": "str?", "valid": "bool", "reason": "str?", "outcome": "str"}
+              "zone_reported": "str?", "valid": "bool", "reason": "str?", "outcome": "str",
+              "single_read": "bool"}
 PANEL_STATUS = {
     "state": "str", "is_admin": "bool",
     "settings": {"vacuum": "str?", "map_entity": "str?", "tracker": "str?", "floor": "str?"},
@@ -2055,7 +2431,7 @@ PANEL_STATUS = {
 # own (score_stops' per-tracker summary), not keyed by tracker.
 PANEL_RUN_DETAIL = {
     "id": "str", "tracker": "str", "ended": "str", "changed_mid_run": "bool", "counts": COUNTS,
-    "stops": [PANEL_STOP],
+    "stops": [PANEL_STOP], "unlinked": ["str"], "misread": ["str"],
     "summary": {"error_median": "num?", "error_p90": "num?", "zone_accuracy": "num?",
                 "wrong_floor_stops": "int",
                 "ratios": Each({"ratio": "num", "db": "num", "applied_db": "num", "stops": "int",
@@ -2118,7 +2494,8 @@ def test_every_field_the_panel_reads_through_a_whole_survey(tmp_path, monkeypatc
                  "allow_night": False}
         status, res = await env.post("preflight", tracker=TRACKER, **drive)
         assert status == 200
-        conforms(wire(res), {"ok": "bool", "problems": ["str"], "notes": ["str"]})
+        conforms(wire(res), {"ok": "bool", "problems": ["str"], "warnings": ["str"],
+                             "notes": ["str"]})
         assert res["ok"] is True and "state" not in res     # the panel tells it from a status
         assert any("2 spot(s), about 5 minutes" in n for n in res["notes"])
         # A refused start: the panel lists the problems and notes.
@@ -2126,7 +2503,8 @@ def test_every_field_the_panel_reads_through_a_whole_survey(tmp_path, monkeypatc
         env.world.publish_states()
         status, res = await env.post("start", **drive)
         assert status == 400
-        conforms(wire(res), {"error": "str", "problems": ["str"], "notes": ["str"]})
+        conforms(wire(res), {"error": "str", "problems": ["str"], "warnings": ["str"],
+                             "notes": ["str"]})
         env.world.status = "charging"
         env.world.publish_states()
         # A non-admin's refusal is a 400 with the code (never 401/403).
@@ -2238,6 +2616,11 @@ def test_the_panel_speaks_the_backends_actions_and_limits():
         step = re.search(r'step="([\d.]+)"', re.search(rf'<input[^>]*id="{field}"[^>]*>', html).group(0))
         digits = re.search(rf'key: "{key}", digits: (\d+)', block)
         assert float(step.group(1)) == 10 ** -int(digits.group(1)), field
+    # The fields the receiver check and the single-read stops add, as the panel reads them.
+    for pattern in (r"\bchk\.warnings\b", r"\bdetail\.unlinked\b", r"\bdetail\.misread\b",
+                    r"\bs\.single_read\b",
+                    r"warnings:\s*Array\.isArray\(d\.warnings\)"):
+        assert re.search(pattern, js), pattern
     # The preflight's waivers are named after the panel's own tick boxes.
     for _cli, panel in survey._PANEL_WORDING:
         for label in re.findall(r'"([^"]+)"', panel):

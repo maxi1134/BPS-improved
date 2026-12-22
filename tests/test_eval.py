@@ -1462,13 +1462,819 @@ def test_a_mop_wash_before_leaving_is_not_a_refusal():
     assert counts == {"kept": 1, "invalid": 0, "rejected": 0}, ended
 
 
-def test_one_failed_position_read_is_retried_two_end_it():
-    robot = FakeRobot(fail_reads=1)
-    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
-    assert counts["kept"] == 1
+class _FlakyReads(FakeRobot):
+    """Position reads fail ("Something went wrong creating the map") while
+    failing(n, t) says so; n counts the reads from 1."""
+
+    def __init__(self, failing, **kw):
+        super().__init__(**kw)
+        self.failing, self.reads, self.read_times = failing, 0, []
+
+    async def position(self):
+        self.reads += 1
+        self.read_times.append(self.t)
+        if self.failing(self.reads, self.t):
+            self.commands.append("position")
+            raise RuntimeError("Something went wrong creating the map")
+        return await super().position()
+
+
+# Without failures a two-spot run reads: arrival 1, end 1, arrival 2, end 2.
+# A read that never comes back is tried 8 times: at 0, 20, 50, 95, 155, 215,
+# 275 and 335 s after the first failure (the next would be past 360 s).
+READ_TRIES = 8
+
+
+def test_failed_position_reads_are_retried_further_apart_until_one_works():
+    robot = _FlakyReads(lambda n, t: n <= 3)
+    ended, counts, stops, said = _drive(robot, targets=TARGETS[:1])
+    assert ended == "all spots done" and counts["kept"] == 1, ended
+    gaps = [b - a for a, b in zip(robot.read_times, robot.read_times[1:4])]
+    assert gaps == [20.0, 30.0, 45.0]
+    assert sum("trying again for up to 6 min" in s for s in said) == 1
+    assert stops[0]["valid"] and "single_read" not in stops[0]
+
+
+def test_two_failed_reads_no_longer_end_the_survey():
     robot = FakeRobot(fail_reads=2)
     ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
-    assert "couldn't read the robot's position" in ended and robot.commands[-1] == "go_home"
+    assert ended == "all spots done" and counts["kept"] == 1
+
+
+def test_a_read_that_never_comes_back_costs_the_spot_not_the_survey():
+    robot = _FlakyReads(lambda n, t: n <= READ_TRIES)
+    ended, counts, stops, said = _drive(robot)
+    assert ended == "all spots done", ended
+    assert counts == {"kept": 1, "invalid": 1, "rejected": 0}
+    assert [s["label"] for s in stops] == ["salon-1"] and stops[0]["valid"]
+    assert any(s.startswith("  kitchen-1: couldn't read the robot's position when it arrived "
+                            f"({READ_TRIES} tries over 6 min)") and s.endswith("skipped")
+               for s in said), said
+    tries = robot.read_times[:READ_TRIES]
+    assert tries[-1] - tries[0] == 335.0
+    assert robot.commands[-1] == "go_home"
+
+
+def test_two_spots_in_a_row_with_no_position_end_it_and_send_it_home():
+    robot = _FlakyReads(lambda n, t: True)
+    ended, counts, stops, _ = _drive(robot)
+    assert ended == "couldn't read the robot's position at two spots in a row"
+    assert counts == {"kept": 0, "invalid": 2, "rejected": 0} and stops == []
+    assert robot.commands[-1] == "go_home"
+
+
+def test_one_unread_spot_between_good_ones_doesnt_add_up():
+    # kitchen-1 is lost, salon-1 kept, then kitchen-1-again lost: never two in a row.
+    targets = TARGETS + [{**TARGETS[0], "label": "kitchen-1-again"}]
+    robot = _FlakyReads(lambda n, t: n <= READ_TRIES or READ_TRIES + 2 < n <= 2 * READ_TRIES + 2)
+    ended, counts, stops, _ = _drive(robot, targets=targets)
+    assert ended == "all spots done" and counts == {"kept": 1, "invalid": 2, "rejected": 0}
+
+
+def test_a_failed_end_read_keeps_a_still_stop_on_its_arrival_read():
+    robot = _FlakyReads(lambda n, t: 2 <= n <= READ_TRIES + 1)
+    ended, counts, stops, said = _drive(robot)
+    assert ended == "all spots done" and counts["kept"] == 2
+    first = stops[0]
+    assert first["valid"] and first["single_read"] is True and first["reason"] is None
+    assert first["robot_mm_b"] is None and first["moved_m"] is None
+    reg = _opts().reg
+    assert first["truth_px"] == pytest.approx(list(ev.apply_registration(reg, first["robot_mm_a"])))
+    assert any("kept on its arrival read" in s for s in said)
+    assert "single_read" not in stops[1]
+
+
+def test_a_failed_end_read_after_a_status_gap_is_not_kept():
+    # The status went unread for 6 s mid-stop: with no end read to back it,
+    # the arrival read can't stand for the stop.
+    robot = _FlakyReads(lambda n, t: 2 <= n <= READ_TRIES + 1,
+                        script={60.0: ("status", "unavailable", 66.0)})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert counts == {"kept": 0, "invalid": 1, "rejected": 0}
+    assert not stops[0]["valid"] and "status went unread" in stops[0]["reason"]
+    assert "single_read" not in stops[0]
+
+
+def test_a_status_blip_with_both_reads_still_keeps_the_stop():
+    robot = _FlakyReads(lambda n, t: False, script={60.0: ("status", "unavailable", 66.0)})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert stops[0]["valid"] and "single_read" not in stops[0]
+
+
+def test_a_fault_while_a_read_is_retried_ends_it_sending_nothing():
+    robot = _FlakyReads(lambda n, t: True, script={100.0: ("status", "error")})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert "reports error" in ended and "reading its position" in ended
+    assert "go_home" not in robot.commands
+
+
+def test_someone_taking_the_robot_while_a_read_is_retried_ends_it_quietly():
+    robot = _FlakyReads(lambda n, t: True, script={100.0: ("status", "paused")})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert "'paused'" in ended and "go_home" not in robot.commands
+
+
+def test_no_status_while_a_read_is_retried_is_waited_out():
+    # An outage: no status for 4 minutes, longer than the 2 minutes a drive
+    # tolerates, but a read being retried waits it out.
+    robot = _FlakyReads(lambda n, t: n <= 5, script={45.0: ("status", "unavailable", 285.0)})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert ended == "all spots done" and counts["kept"] == 1, ended
+
+
+def test_a_stop_pressed_while_a_read_is_retried_ends_it_once_and_sends_it_home():
+    robot = _FlakyReads(lambda n, t: True, stop_at=70.0)
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert ended == "stopped from the panel" and robot.stops_raised == 1
+    assert robot.commands[-1] == "go_home"
+
+
+def test_a_spot_not_set_off_for_whose_read_fails_is_skipped():
+    # The robot ignores the go-to and no read works: nothing to tell where it
+    # is, so the spot is skipped; it never left its dock, so nothing goes home.
+    robot = _FlakyReads(lambda n, t: True, refuse=True)
+    ended, counts, stops, said = _drive(robot)
+    assert ended == "couldn't read the robot's position at two spots in a row"
+    assert counts == {"kept": 0, "invalid": 2, "rejected": 0}
+    assert any("checking whether it moved" in s and s.endswith("skipped") for s in said)
+    assert "go_home" not in robot.commands
+
+
+def test_an_unknown_start_gets_the_longest_time_limit():
+    robot = FakeRobot(never_arrive=True)
+    said = []
+    outcome, end_mm, _reason = asyncio.run(ev.drive_target(
+        robot, TARGETS[0], None, _opts(), lambda row: None, said.append, None))
+    assert any("still going after 600 s" in s for s in said), said
+    assert outcome.startswith("timed_out+")
+
+
+def test_read_position_gives_up_after_its_budget():
+    robot = _FlakyReads(lambda n, t: True, script={0.0: ("status", "idle")})
+    with pytest.raises(ev.PositionUnread, match=r"when starting \(2 tries\)"):
+        asyncio.run(ev._read_position(robot, "starting", budget_s=30.0))
+    assert robot.read_times == [0.0, 20.0]
+
+
+class _SlowReads(_FlakyReads):
+    """Each read takes `read_s` (a cloud map fetch: ~10 s when it fails)."""
+
+    def __init__(self, *a, read_s=5.0, **kw):
+        super().__init__(*a, **kw)
+        self.read_s = read_s
+
+    async def position(self):
+        self._advance(self.read_s)
+        return await super().position()
+
+
+def test_an_outage_ridden_out_by_a_read_isnt_held_against_the_stop():
+    # The status goes missing right after the go-to, so the robot is never
+    # seen leaving; the "did it move" read needs 4 tries, and the status is
+    # back long before it works. One blip at the first poll of the stop must
+    # not read as "2 minutes without a status".
+    robot = _SlowReads(lambda n, t: n <= 3, script={1.0: ("status", "unavailable", 100.0),
+                                                    186.0: ("status", "unavailable", 194.0)})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert ended == "all spots done" and counts["kept"] == 1, ended
+
+
+def test_after_a_timed_out_leg_the_same_outage_is_ridden_out():
+    robot = _SlowReads(lambda n, t: n <= 3, never_arrive=True,
+                       script={139.0: ("status", "unavailable", 160.0),
+                               278.0: ("status", "unavailable", 292.0)})
+    outcome, end_mm, reason = asyncio.run(ev.drive_target(
+        robot, TARGETS[0], robot.dock, _opts(), lambda row: None, lambda s: None, None))
+    assert outcome.startswith("timed_out+"), (outcome, reason)
+
+
+def _first_end_read_t():
+    dry = _FlakyReads(lambda n, t: False)
+    _drive(dry)
+    return dry.read_times[1]        # [arrival 1, end 1, arrival 2, end 2]
+
+
+def test_a_robot_docked_by_someone_during_a_read_retry_is_a_takeover():
+    # Someone sends it home just as the stop ends; the trip is shorter than
+    # the retry's waits, so the polls only ever see it on its dock. Out at a
+    # spot that is a takeover: nothing more is sent, least of all a go-to.
+    t_end = _first_end_read_t()
+    robot = _FlakyReads(lambda n, t: 2 <= n <= READ_TRIES + 1,
+                        script={t_end + 1: ("status", "returning_home", t_end + 16),
+                                t_end + 16: ("status", "charging")})
+    ended, counts, stops, _ = _drive(robot)
+    assert "'charging'" in ended and "reading its position when the stop ended" in ended
+    gotos = [c for c in robot.commands if isinstance(c, tuple)]
+    assert len(gotos) == 1 and "go_home" not in robot.commands
+
+
+def test_a_late_go_to_seen_during_a_read_retry_is_not_a_takeover():
+    # An outage hides the departure: the go-to was delivered and the robot
+    # crawls there while the "did it move" read is retried. Travelling is
+    # what it should be doing: the run goes on and the robot goes home.
+    robot = _FlakyReads(lambda n, t: t < 130.0, speed=20.0,
+                        script={1.0: ("status", "unavailable", 100.0)})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert "going_to_target" not in ended and robot.commands[-1] == "go_home", ended
+
+
+def test_a_dock_still_busy_during_a_read_retry_is_not_a_takeover():
+    robot = _FlakyReads(lambda n, t: t < 330.0, refuse=True,
+                        script={1.0: ("status", "washing_the_mop", 340.0)})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert "washing_the_mop" not in ended and robot.commands[-1] == "go_home", ended
+
+
+def test_a_lost_end_read_doesnt_save_a_stop_spoilt_otherwise():
+    t_end = _first_end_read_t()
+    # It moved during the stop:
+    robot = _FlakyReads(lambda n, t: 2 <= n <= READ_TRIES + 1,
+                        script={t_end - 30: ("status", "going_to_target", t_end - 25)})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert not stops[0]["valid"] and stops[0]["reason"] == "the robot moved during the stop"
+    assert "single_read" not in stops[0]
+    # BPS didn't hear the tag:
+    robot = _FlakyReads(lambda n, t: 2 <= n <= READ_TRIES + 1)
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1], heard=lambda t0, t1: 0)
+    assert not stops[0]["valid"] and stops[0]["reason"].startswith("tag not heard")
+
+
+class _ParksShort(_FlakyReads):
+    """Stops 0.4 m short of every spot, as a real robot does."""
+
+    async def goto(self, mm):
+        await super().goto((mm[0] - 400.0, mm[1]))
+
+
+def test_a_single_read_stop_is_where_the_robot_was_not_where_it_was_sent():
+    robot = _ParksShort(lambda n, t: 2 <= n <= READ_TRIES + 1)
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    first = stops[0]
+    assert first["single_read"] and first["robot_mm_a"] != first["target_mm"]
+    reg = _opts().reg
+    assert first["truth_px"] == pytest.approx(list(ev.apply_registration(reg, first["robot_mm_a"])))
+
+
+THREE = TARGETS + [{"label": "hall-1", "zone": "Hall", "mm": [5000, 6000]}]
+
+
+class _DropsSecondGoto(_FlakyReads):
+    """Drives to the first spot; the second go-to is swallowed (it stays put,
+    as when the cloud drops it). On read `docked_at`, someone sends the robot
+    home from the app: FakeRobot docks it 20 s later."""
+
+    def __init__(self, *a, docked_at=None, **kw):
+        super().__init__(*a, **kw)
+        self.gotos, self.docked_at = 0, docked_at
+
+    async def goto(self, mm):
+        self.gotos += 1
+        if self.gotos == 2:
+            self.commands.append(("goto", tuple(mm)))
+            return
+        await super().goto(mm)
+
+    async def position(self):
+        if self.reads + 1 == self.docked_at:
+            self.target, self.sent_at, self.status_now = None, self.t, "returning_home"
+        return await super().position()
+
+
+def test_a_robot_docked_mid_retry_after_setting_off_from_a_spot_is_a_takeover():
+    # Reads 1-2 are spot 1's; 3.. are the "did it move" read for spot 2,
+    # set off from spot 1 (mid-house). The send-home lands between retries
+    # (20 s and then 60 s apart), so the polls only see it on its dock.
+    for fails, docked_at in (((3, 4), 3), ((3, 7), 7)):
+        robot = _DropsSecondGoto(lambda n, t, f=fails: f[0] <= n <= f[1], docked_at=docked_at)
+        ended, counts, stops, _ = _drive(robot, targets=THREE)
+        gotos = [c for c in robot.commands if isinstance(c, tuple)]
+        assert "checking whether it moved" in ended and "'charging'" in ended, ended
+        assert len(gotos) == 2 and "go_home" not in robot.commands, robot.commands
+
+
+def test_the_same_send_home_while_its_departure_is_watched_is_a_takeover():
+    class Watched(_DropsSecondGoto):
+        async def goto(self, mm):
+            await super().goto(mm)
+            if self.gotos == 2:
+                self.target, self.sent_at, self.status_now = None, self.t, "returning_home"
+    robot = Watched(lambda n, t: False)
+    ended, counts, stops, _ = _drive(robot, targets=THREE)
+    assert "returning_home" in ended
+    assert len([c for c in robot.commands if isinstance(c, tuple)]) == 2
+
+
+class _SentHomeUnseen(_DropsSecondGoto):
+    """Spot 2's go-to (from spot 1, mid-house) is dropped and someone sends
+    the robot home from the app; its status is unavailable for the 40 s it
+    takes to dock, so "returning_home" is never seen."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.blind = None
+
+    async def goto(self, mm):
+        await super().goto(mm)
+        if self.gotos == 2:
+            self.target, self.sent_at, self.status_now = None, self.t, "returning_home"
+            self.blind = (self.t, self.t + 40)
+
+    async def state(self, key):
+        if key == "status" and self.blind and self.blind[0] <= self.t < self.blind[1]:
+            return "unavailable"
+        return await super().state(key)
+
+
+def test_docked_by_someone_else_is_a_takeover_however_it_is_first_seen():
+    # Seen by the departure loop (the first read works) or by a read's
+    # retries (it fails once): either way spot 3's go-to never goes out.
+    for failing in (lambda n, t: False, lambda n, t: n == 3):
+        robot = _SentHomeUnseen(failing)
+        ended, counts, stops, _ = _drive(robot, targets=THREE)
+        gotos = [c for c in robot.commands if isinstance(c, tuple)]
+        assert "'charging'" in ended and len(gotos) == 2, (ended, gotos)
+        assert "go_home" not in robot.commands
+
+
+def test_a_dock_reseat_while_sat_on_the_dock_is_not_a_takeover():
+    # The Qrevo re-seats on its contacts: charging -> docking -> charging.
+    robot = _FlakyReads(lambda n, t: n <= 3, refuse=True,
+                        script={90.0: ("status", "docking", 130.0)})
+    ended, counts, stops, _ = _drive(robot, targets=TARGETS[:1])
+    assert "docking" not in ended, ended
+    assert ev._classify("docking") == "dock_busy"
+
+
+def test_where_drive_target_says_the_robot_is():
+    def run(robot):
+        return asyncio.run(ev.drive_target(robot, TARGETS[0], robot.dock, _opts(),
+                                           lambda row: None, lambda s: None, lambda a, b: 50))
+    # Kept on its arrival read alone: still there.
+    outcome, end_mm, _ = run(_FlakyReads(lambda n, t: 2 <= n <= READ_TRIES + 1))
+    assert outcome == "kept" and end_mm == (3000, 2000)
+    # No end read and a status gap: not known.
+    outcome, end_mm, _ = run(_FlakyReads(lambda n, t: 2 <= n <= READ_TRIES + 1,
+                                         script={60.0: ("status", "unavailable", 66.0)}))
+    assert outcome == "invalid" and end_mm is None
+    # No arrival read: the spot is lost, and where it is isn't known.
+    outcome, end_mm, _ = run(_FlakyReads(lambda n, t: True))
+    assert outcome == "unread" and end_mm is None
+
+
+def test_a_timed_out_leg_whose_read_never_comes_back():
+    robot = _FlakyReads(lambda n, t: True, never_arrive=True)
+    outcome, end_mm, reason = asyncio.run(ev.drive_target(
+        robot, TARGETS[0], robot.dock, _opts(), lambda row: None, lambda s: None, None))
+    assert outcome == "timed_out+unread" and end_mm is None
+    assert reason == "couldn't read where it stopped"
+
+
+def _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=1):
+    import argparse
+    layout = {"floor": [
+        {"name": "F", "scale": 0.04, "zones": [],
+         "receivers": [{"entity_id": "rx_a", "cords": {"x": 0, "y": 0}},
+                       {"entity_id": "rx_b", "cords": {"x": 10, "y": 0}}]},
+        # No scale: BPS doesn't solve with this floor's receivers.
+        {"name": "Attic", "scale": None, "zones": [],
+         "receivers": [{"entity_id": "rx_attic", "cords": {"x": 5, "y": 5}}]}],
+        "tracker_heights": {"tag": 0.1}}
+
+    class Link:
+        def __init__(self, *a, **k):
+            self.t, self.reads = 0.0, 0
+
+        def now(self):
+            return self.t
+
+        def ha_now(self):
+            return self.t
+
+        async def sleep(self, s):
+            self.t += s
+
+        async def state(self, key):
+            return "charging" if key == "status" else "none"
+
+        async def position(self):
+            self.reads += 1
+            if self.reads <= fail_reads:
+                raise RuntimeError("Something went wrong creating the map")
+            return (0.0, 0.0)
+
+    (tmp_path / "reg.json").write_text(json.dumps({"floor": "F"}))
+    (tmp_path / "plan.json").write_text(json.dumps({"targets": [{"label": "s1", "mm": [1, 1]}],
+                                                    "dock_mm": [0, 0]}))
+    monkeypatch.setattr(ev, "_token", lambda a: "t")
+    monkeypatch.setattr(ev, "_fetch_layout", lambda b, t: layout)
+    monkeypatch.setattr(ev, "_map_rooms", lambda *a: {})
+    monkeypatch.setattr(ev, "_ha_clock_offset", lambda b, t: 0.0)
+    monkeypatch.setattr(ev, "RobotLink", Link)
+
+    async def preflight(*a):
+        return [], []
+    monkeypatch.setattr(ev, "survey_preflight", preflight)
+    monkeypatch.setattr(ev, "_get", lambda url, tok: [{"ent": "tag"}] if url.endswith("/cords")
+                        else states)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "no")
+    args = argparse.Namespace(url="http://ha", reg=str(tmp_path / "reg.json"),
+                              plan=str(tmp_path / "plan.json"), max_targets=None, map_entity=None,
+                              revisit=False, robot="vacuum.q", position_service=None, tracker="tag",
+                              height=0.1, dwell=60.0, yes=False)
+    rc = ev.cmd_survey_drive(args)
+    return rc, capsys.readouterr()
+
+
+def test_cli_drive_warns_about_unheard_receivers_and_retries_the_dock_read(tmp_path, monkeypatch,
+                                                                           capsys):
+    states = [{"entity_id": "sensor.tag_distance_to_old_a",
+               "attributes": {"friendly_name": "Tag Distance to Rx A"}},
+              {"entity_id": "sensor.tag_distance_to_rx_b", "attributes": {}},
+              {"entity_id": "sensor.phone_distance_to_rx_a", "attributes": {}}]
+    rc, out = _cli_drive(tmp_path, monkeypatch, capsys, states)
+    warn = [line for line in out.out.splitlines() if line.startswith("warning:")]
+    assert len(warn) == 1 and warn[0].startswith("warning: rx_a:") and "old_a" in warn[0], out
+    assert "couldn't read the robot's position" not in out.err, out.err
+    assert "About to drive" in out.out and rc == 1        # declined at the prompt
+    # Two failed dock reads: refused before anything is asked.
+    rc, out = _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=2)
+    assert rc == 1 and "couldn't read the robot's position when starting (2 tries)" in out.err
+    assert "About to drive" not in out.out
+
+
+def test_read_position_watches_the_status_its_caller_allows():
+    robot = _FlakyReads(lambda n, t: True, script={0.0: ("status", "charging")})
+    with pytest.raises(ev.SurveyAbort, match="'charging'"):
+        asyncio.run(ev._read_position(robot, "the stop ended", allowed=("stopped", "travel")))
+    robot = _FlakyReads(lambda n, t: n == 1, script={0.0: ("status", "charging")})
+    assert asyncio.run(ev._read_position(robot, "starting")) == (0.0, 0.0)
+
+
+# --------------------------------------------------------------------------- #
+# Receiver links: which placed receivers BPS hears a tracker through
+# --------------------------------------------------------------------------- #
+def _sensor(eid, name=None, scanner=None, disabled_by=None):
+    return {"entity_id": eid, "name": name, "scanner": scanner, "disabled_by": disabled_by}
+
+
+def test_bermuda_scanner_key():
+    assert ev.bermuda_scanner_key("dev1_AA:BB:CC:01:02:03_range") == "aa:bb:cc:01:02:03"
+    assert ev.bermuda_scanner_key("dev1_aa:bb:cc:01:02:03_range_raw") == "aa:bb:cc:01:02:03"
+    assert ev.bermuda_scanner_key("uuid_1_2_aa:bb_range") == "aa:bb"
+    assert ev.bermuda_scanner_key("dev1_range") is None          # no scanner part
+    assert ev.bermuda_scanner_key("dev1_area_last_seen") is None
+    assert ev.bermuda_scanner_key(None) is None
+
+
+def test_a_linked_receiver_is_not_reported():
+    sensors = [_sensor("sensor.tag_distance_to_rx_a", "Distance to Rx A")]
+    assert ev.receiver_links("tag", ["rx_a"], sensors) == []
+
+
+def test_an_old_name_sensor_is_found_by_its_scanner():
+    sensors = [
+        _sensor("sensor.phone_distance_to_bermuda_a", "Distance to Bermuda A", "k1"),
+        # The tag's sensor kept the scanner's old name; its name moved on.
+        _sensor("sensor.tag_distance_to_esphome_a", "Distance to Bermuda A", "k1"),
+        _sensor("sensor.tag_distance_to_esphome_b", "Distance to Esphome B", "k2"),
+    ]
+    links = ev.receiver_links("tag", ["bermuda_a"], sensors)
+    assert links == [{"receiver": "bermuda_a", "expected": "sensor.tag_distance_to_bermuda_a",
+                      "kind": "renamed", "sensor": "sensor.tag_distance_to_esphome_a",
+                      "disabled_by": None, "unmatched": False, "offline": False, "live": False}]
+
+
+def test_the_scanner_key_beats_a_look_alike_name():
+    sensors = [
+        _sensor("sensor.phone_distance_to_bermuda_a", "Distance to Bermuda A", "k1"),
+        _sensor("sensor.tag_distance_to_esphome_a", "Distance to Bermuda A", "k9"),
+    ]
+    links = ev.receiver_links("tag", ["bermuda_a"], sensors)
+    assert links[0]["kind"] == "missing" and links[0]["unmatched"] is False
+
+
+def test_with_no_scanner_keys_the_name_finds_it():
+    # The command line: friendly names, no unique ids.
+    sensors = [
+        _sensor("sensor.phone_distance_to_bermuda_a", "Maxi phone Distance to Bermuda A"),
+        _sensor("sensor.tag_distance_to_esphome_a", "Calibration tag Distance to Bermuda A"),
+    ]
+    links = ev.receiver_links("tag", ["bermuda_a"], sensors)
+    assert links[0]["kind"] == "renamed" and links[0]["sensor"] == "sensor.tag_distance_to_esphome_a"
+    # No other tracker has one either: the receiver's own name still matches.
+    links = ev.receiver_links("tag", ["bermuda_a"], sensors[1:])
+    assert links[0]["kind"] == "renamed"
+
+
+def test_a_disabled_sensor_is_reported():
+    sensors = [_sensor("sensor.tag_distance_to_rx_a", "Distance to Rx A", "k1", "integration")]
+    links = ev.receiver_links("tag", ["rx_a"], sensors)
+    assert links[0]["kind"] == "disabled" and links[0]["disabled_by"] == "integration"
+    assert links[0]["sensor"] == "sensor.tag_distance_to_rx_a"
+
+
+def test_an_old_name_sensor_that_is_disabled_says_so_and_an_enabled_one_wins():
+    sensors = [
+        _sensor("sensor.phone_distance_to_rx_a", "Distance to Rx A", "k1"),
+        _sensor("sensor.tag_distance_to_old_a", "Distance to Rx A", "k1", "integration"),
+    ]
+    links = ev.receiver_links("tag", ["rx_a"], sensors)
+    assert links[0]["kind"] == "renamed" and links[0]["disabled_by"] == "integration"
+    sensors.append(_sensor("sensor.tag_distance_to_older_a", "Distance to Rx A", "k1"))
+    links = ev.receiver_links("tag", ["rx_a"], sensors)
+    assert links[0]["sensor"] == "sensor.tag_distance_to_older_a" and links[0]["disabled_by"] is None
+
+
+def test_a_sensor_named_after_another_placed_receiver_is_not_offered():
+    sensors = [
+        _sensor("sensor.phone_distance_to_rx_a", "Distance to Rx A", "k1"),
+        _sensor("sensor.tag_distance_to_rx_b", "Distance to Rx A", "k1"),
+    ]
+    links = ev.receiver_links("tag", ["rx_a", "rx_b"], sensors)
+    assert [(f["receiver"], f["kind"]) for f in links] == [("rx_a", "missing")]
+
+
+def test_missing_and_unmatched():
+    sensors = [_sensor("sensor.phone_distance_to_rx_a", "Distance to Rx A", "k1")]
+    links = ev.receiver_links("tag", ["rx_a", "rx_ghost"], sensors)
+    assert [(f["receiver"], f["kind"], f["unmatched"]) for f in links] == [
+        ("rx_a", "missing", False), ("rx_ghost", "missing", True)]
+
+
+def test_the_unfiltered_twin_is_its_own_tracker():
+    sensors = [
+        _sensor("sensor.tag_distance_to_rx_a", "Distance to Rx A", "k1"),
+        _sensor("sensor.tag_unfiltered_distance_to_old_a", "Unfiltered Distance to Rx A", "k1"),
+    ]
+    assert ev.receiver_links("tag", ["rx_a"], sensors) == []
+    links = ev.receiver_links("tag_unfiltered", ["rx_a"], sensors)
+    assert links[0]["kind"] == "renamed"
+    assert links[0]["sensor"] == "sensor.tag_unfiltered_distance_to_old_a"
+
+
+def test_with_a_scanner_key_but_nothing_to_match_it_the_name_still_finds_it():
+    # The tag is the only tracker with a sensor for this scanner: no key to
+    # compare with, so the scanner's name in the sensor's name decides.
+    sensors = [_sensor("sensor.tag_distance_to_esphome_a", "Distance to Bermuda A", "k1")]
+    links = ev.receiver_links("tag", ["bermuda_a"], sensors)
+    assert links[0]["kind"] == "renamed" and links[0]["sensor"] == "sensor.tag_distance_to_esphome_a"
+
+
+def _dev(eid, name, scanner, device, live=True, disabled_by=None):
+    return {"entity_id": eid, "name": name, "scanner": scanner, "device": device, "live": live,
+            "disabled_by": disabled_by}
+
+
+def test_a_sensor_left_over_from_a_replaced_probe_is_the_wrong_scanner():
+    # The salon probe got a new board (scanner k2). The tag's salon sensor is
+    # the old board's, dead; Bermuda named the new one salon_2.
+    sensors = [_dev("sensor.tag_distance_to_salon", "Distance to Salon", "k1", "tag", live=False),
+               _dev("sensor.tag_unfiltered_distance_to_salon", "Unfiltered Distance to Salon",
+                    "k1", "tag", live=False),
+               _dev("sensor.tag_distance_to_salon_2", "Distance to Salon", "k2", "tag"),
+               _dev("sensor.phone_distance_to_salon", "Distance to Salon", "k2", "phone")]
+    links = ev.receiver_links("tag", ["salon"], sensors)
+    assert [(f["kind"], f["sensor"]) for f in links] == [("wrong_scanner",
+                                                          "sensor.tag_distance_to_salon_2")]
+
+
+def test_a_name_given_to_another_probe_is_the_wrong_scanner_not_linked():
+    # Probe k1 was 'salon' and is now 'kitchen'; new probe k2 took 'salon'.
+    # The tag's sensors predate both: salon is k1's, kitchen has none.
+    sensors = [_dev("sensor.tag_distance_to_salon", "Distance to Kitchen", "k1", "tag"),
+               _dev("sensor.tag_unfiltered_distance_to_salon", "Unfiltered Distance to Kitchen",
+                    "k1", "tag"),
+               _dev("sensor.tag_distance_to_salon_2", "Distance to Salon", "k2", "tag"),
+               _dev("sensor.phone_distance_to_salon", "Distance to Salon", "k2", "phone"),
+               _dev("sensor.phone_distance_to_kitchen", "Distance to Kitchen", "k1", "phone")]
+    kinds = {f["receiver"]: (f["kind"], f["sensor"])
+             for f in ev.receiver_links("tag", ["salon", "kitchen"], sensors)}
+    assert kinds["salon"] == ("wrong_scanner", "sensor.tag_distance_to_salon_2")
+    assert kinds["kitchen"][0] == "missing"
+
+
+def test_a_linked_receiver_with_matching_keys_stays_quiet():
+    sensors = [_dev("sensor.tag_distance_to_salon", "Distance to Salon", "k1", "tag"),
+               _dev("sensor.tag_unfiltered_distance_to_salon", "Unfiltered Distance to Salon",
+                    "k1", "tag"),
+               _dev("sensor.phone_distance_to_salon", "Distance to Salon", "k1", "phone"),
+               # A dead leftover of an old board on the phone proves nothing.
+               _dev("sensor.phone_distance_to_salon_old", "Distance to Salon", "k0", "phone",
+                    live=False)]
+    assert ev.receiver_links("tag", ["salon"], sensors) == []
+    assert ev.receiver_links("tag_unfiltered", ["salon"], sensors) == []
+
+
+def test_a_receiver_whose_sensors_are_all_dead_is_offline_not_a_tag_gap():
+    sensors = [_dev("sensor.phone_distance_to_closet", "Distance to Closet", "k5", "phone",
+                    live=False),
+               _dev("sensor.tag_distance_to_salon", "Distance to Salon", "k1", "tag")]
+    links = ev.receiver_links("tag", ["closet", "salon"], sensors)
+    assert [(f["receiver"], f["kind"], f["offline"], f["unmatched"]) for f in links] == [
+        ("closet", "missing", True, False)]
+    # One working sensor elsewhere: Bermuda just hasn't made the tag's.
+    sensors.append(_dev("sensor.watch_distance_to_closet", "Distance to Closet", "k5", "watch"))
+    links = ev.receiver_links("tag", ["closet", "salon"], sensors)
+    assert links[0]["offline"] is False
+    # Only a disabled one elsewhere (no state, so no say): not offline either.
+    sensors[-1] = _dev("sensor.watch_distance_to_closet", "Distance to Closet", "k5", "watch",
+                       live=None, disabled_by="user")
+    sensors[0] = _dev("sensor.phone_distance_to_closet", "Distance to Closet", "k5", "phone",
+                      live=None, disabled_by="user")
+    links = ev.receiver_links("tag", ["closet", "salon"], sensors)
+    assert links[0]["kind"] == "missing" and links[0]["offline"] is False
+
+
+def test_a_disabled_sensor_elsewhere_doesnt_make_a_linked_one_wrong():
+    sensors = [_dev("sensor.tag_distance_to_salon", "Distance to Salon", "k1", "tag"),
+               _dev("sensor.phone_distance_to_salon", "Distance to Salon", "k9", "phone",
+                    live=None, disabled_by="user")]
+    assert ev.receiver_links("tag", ["salon"], sensors) == []
+
+
+def test_a_dead_leftover_key_doesnt_pick_the_old_boards_sensor():
+    # Renamed AND replaced: the old board's key lives on only in dead sensors,
+    # the tag's old-name sensor for the NEW board is what to rename.
+    sensors = [_dev("sensor.phone_distance_to_salon", "Distance to Salon", "k2", "phone"),
+               _dev("sensor.watch_distance_to_salon", "Distance to Salon", "k1", "watch",
+                    live=False),
+               _dev("sensor.tag_distance_to_a_salon_board", "Distance to Salon", "k1", "tag",
+                    live=False),
+               _dev("sensor.tag_distance_to_esp_salon", "Distance to Salon", "k2", "tag")]
+    links = ev.receiver_links("tag", ["salon"], sensors)
+    assert links[0]["kind"] == "renamed" and links[0]["sensor"] == "sensor.tag_distance_to_esp_salon"
+
+
+def test_a_dead_sensor_with_a_new_boards_sibling_offers_it_without_asserting_a_swap():
+    # Every tracker predates the swap: after a restart the old board's
+    # sensors are restored placeholders, and the new board's are salon_2,
+    # disabled as Bermuda makes every distance sensor.
+    sensors = [_dev("sensor.tag_distance_to_salon", "Distance to Salon", "k1", "tag", live=False),
+               _dev("sensor.tag_distance_to_salon_2", "Distance to Salon", "k2", "tag",
+                    live=None, disabled_by="integration"),
+               _dev("sensor.phone_distance_to_salon", "Distance to Salon", "k1", "phone",
+                    live=False),
+               _dev("sensor.phone_distance_to_salon_2", "Distance to Salon", "k2", "phone",
+                    live=None, disabled_by="integration"),
+               _dev("sensor.tag_distance_to_hall", "Distance to Hall", "k3", "tag")]
+    [f] = ev.receiver_links("tag", ["salon", "hall"], sensors)
+    # Dead either way: an offline probe looks just the same. The new
+    # board's sensor is offered for "if it was replaced".
+    assert (f["kind"], f["sensor"], f["disabled_by"], f["live"]) == (
+        "dead", "sensor.tag_distance_to_salon_2", "integration", False)
+    said = ev._link_warning(f)
+    assert said.startswith("salon: sensor.tag_distance_to_salon is unavailable") \
+        and "if this probe's board was replaced" in said and "salon_2" in said, said
+    # Enabled by hand: same finding, nothing to enable.
+    for s in sensors:
+        if s["entity_id"].endswith("_salon_2"):
+            s.update(live=True, disabled_by=None)
+    [f] = ev.receiver_links("tag", ["salon", "hall"], sensors)
+    assert (f["kind"], f["sensor"], f["disabled_by"]) == (
+        "dead", "sensor.tag_distance_to_salon_2", None)
+
+
+def test_a_probe_offline_since_the_restart_is_dead_and_offline():
+    sensors = [_dev("sensor.tag_distance_to_closet", "Distance to Closet", "k5", "tag", live=False),
+               _dev("sensor.phone_distance_to_closet", "Distance to Closet", "k5", "phone",
+                    live=False),
+               _dev("sensor.tag_distance_to_salon", "Distance to Salon", "k1", "tag")]
+    links = ev.receiver_links("tag", ["closet", "salon"], sensors)
+    assert [(f["receiver"], f["kind"], f["offline"]) for f in links] == [("closet", "dead", True)]
+    # Another tracker still hears it: only the tag's is gone.
+    sensors[1]["live"] = True
+    [f] = ev.receiver_links("tag", ["closet", "salon"], sensors)
+    assert (f["kind"], f["offline"]) == ("dead", False)
+    # A dead sensor of the SAME scanner under another name is no way out.
+    sensors.append(_dev("sensor.tag_distance_to_old_closet", "Distance to Closet", "k5", "tag",
+                        live=True))
+    [f] = ev.receiver_links("tag", ["closet", "salon"], sensors)
+    assert f["kind"] == "dead"
+
+
+def test_a_tag_not_seen_since_the_restart_gets_no_dead_findings():
+    sensors = [_dev("sensor.tag_distance_to_closet", "Distance to Closet", "k5", "tag", live=False),
+               _dev("sensor.tag_distance_to_salon", "Distance to Salon", "k1", "tag", live=False),
+               _dev("sensor.phone_distance_to_closet", "Distance to Closet", "k5", "phone")]
+    assert ev.receiver_links("tag", ["closet", "salon"], sensors) == []
+
+
+def test_a_live_wrong_scanner_is_marked_live():
+    sensors = [_dev("sensor.tag_distance_to_salon", "Distance to Kitchen", "k1", "tag"),
+               _dev("sensor.tag_distance_to_salon_2", "Distance to Salon", "k2", "tag"),
+               _dev("sensor.phone_distance_to_salon", "Distance to Salon", "k2", "phone")]
+    [f] = ev.receiver_links("tag", ["salon"], sensors)
+    assert (f["kind"], f["live"]) == ("wrong_scanner", True)
+    said = ev._link_warning(f)
+    assert "its distances are placed at salon" in said and "salon_2" in said, said
+
+
+def test_cli_wording_doesnt_blame_the_probe_for_what_the_tag_lacks():
+    leftover = {"entity_id": "sensor.oldphone_distance_to_closet", "state": "unavailable",
+                "attributes": {"restored": True, "friendly_name": "Old phone Distance to Closet"}}
+    # The tag's own closet sensor is disabled (so absent over REST).
+    states = [leftover, {"entity_id": "sensor.tag_distance_to_salon", "state": "2.4",
+                         "attributes": {"friendly_name": "Tag Distance to Salon"}}]
+    [f] = ev.receiver_links("tag", ["closet", "salon"], ev._states_distance_entries(states))
+    said = ev._link_warning(f)
+    assert "no such sensor, or it is disabled" in said and "is the probe online?" in said, said
+    # The probe now reports as Hall closet: the tag hears it under that name.
+    states = [leftover, {"entity_id": "sensor.tag_distance_to_hall_closet", "state": "2.4",
+                         "attributes": {"friendly_name": "Tag Distance to Hall closet"}}]
+    [f] = ev.receiver_links("tag", ["closet"], ev._states_distance_entries(states))
+    assert "no such sensor, or it is disabled" in ev._link_warning(f)
+    # The tag's own is the placeholder: say so.
+    states = [{"entity_id": "sensor.tag_distance_to_closet", "state": "unavailable",
+               "attributes": {"restored": True}},
+              {"entity_id": "sensor.tag_distance_to_salon", "state": "2.4", "attributes": {}}]
+    [f] = ev.receiver_links("tag", ["closet", "salon"], ev._states_distance_entries(states))
+    said = ev._link_warning(f)
+    assert said.startswith("closet: sensor.tag_distance_to_closet is unavailable") \
+        and "is the probe online?" in said, said
+
+
+def test_a_dead_sensor_never_gets_a_board_swap_asserted():
+    # A board tried once under the same name (k2, since removed) left
+    # salon_2 entries; the phone (around) has only a placeholder for k2, so
+    # Bermuda doesn't know k2 today: it's no candidate.
+    sensors = [_dev("sensor.tag_distance_to_salon", "Distance to Salon", "k1", "tag", live=False),
+               _dev("sensor.tag_distance_to_salon_2", "Distance to Salon", "k2", "tag",
+                    live=None, disabled_by="integration"),
+               _dev("sensor.phone_distance_to_salon", "Distance to Salon", "k1", "phone",
+                    live=False),
+               _dev("sensor.phone_distance_to_salon_2", "Distance to Salon", "k2", "phone",
+                    live=False),
+               _dev("sensor.phone_distance_to_hall", "Distance to Hall", "k3", "phone"),
+               _dev("sensor.tag_distance_to_hall", "Distance to Hall", "k3", "tag")]
+    [f] = ev.receiver_links("tag", ["salon", "hall"], sensors)
+    assert (f["kind"], f["sensor"], f["offline"]) == ("dead", "sensor.tag_distance_to_salon", True)
+    # Replaced twice (k1 -> k2 -> k3): the current board's is offered, not the gone one's.
+    sensors.append(_dev("sensor.tag_distance_to_salon_3", "Distance to Salon", "k3b", "tag",
+                        live=None, disabled_by="integration"))
+    [f] = ev.receiver_links("tag", ["salon", "hall"], sensors)
+    assert (f["kind"], f["sensor"]) == ("dead", "sensor.tag_distance_to_salon_3")
+
+
+def test_a_sensor_the_user_disabled_is_no_new_board():
+    # The swap was fixed by hand long ago: the old board's sensor renamed
+    # out of the way and disabled. Today the probe is just offline.
+    sensors = [_dev("sensor.tag_distance_to_salon", "Distance to Salon", "k2", "tag", live=False),
+               _dev("sensor.tag_distance_to_salon_old", "Distance to Salon", "k1", "tag",
+                    live=None, disabled_by="user"),
+               _dev("sensor.tag_distance_to_hall", "Distance to Hall", "k3", "tag")]
+    [f] = ev.receiver_links("tag", ["salon", "hall"], sensors)
+    assert (f["kind"], f["sensor"]) == ("dead", "sensor.tag_distance_to_salon")
+
+
+def test_a_dead_sensor_borrows_no_name_from_another_scanners_sensor():
+    # k7 was 'Salon' when the phone joined, now 'Kitchen' (unplaced); the
+    # phone's sensor kept the salon id. Today's salon (k1) is offline.
+    sensors = [_dev("sensor.tag_distance_to_salon", "Distance to Salon", "k1", "tag", live=False),
+               _dev("sensor.tag_distance_to_kitchen", "Distance to Kitchen", "k7", "tag"),
+               _dev("sensor.phone_distance_to_salon", "Distance to Kitchen", "k7", "phone",
+                    live=None, disabled_by="integration"),
+               _dev("sensor.tag_distance_to_hall", "Distance to Hall", "k3", "tag")]
+    [f] = ev.receiver_links("tag", ["salon", "hall"], sensors)
+    assert (f["kind"], f["sensor"]) == ("dead", "sensor.tag_distance_to_salon"), f
+    # The same over REST (no scanner keys): only names to go by.
+    states = [{"entity_id": "sensor.tag_distance_to_salon", "state": "unavailable",
+               "attributes": {"restored": True, "friendly_name": "Tag Distance to Salon"}},
+              {"entity_id": "sensor.tag_distance_to_kitchen", "state": "3.1",
+               "attributes": {"friendly_name": "Tag Distance to Kitchen"}},
+              {"entity_id": "sensor.phone_distance_to_salon", "state": "4.0",
+               "attributes": {"friendly_name": "Phone Distance to Kitchen"}},
+              {"entity_id": "sensor.tag_distance_to_hall", "state": "2.4",
+               "attributes": {"friendly_name": "Tag Distance to Hall"}}]
+    [f] = ev.receiver_links("tag", ["salon", "hall"], ev._states_distance_entries(states))
+    said = ev._link_warning(f)
+    assert f["kind"] == "dead" and "kitchen" not in said, (f, said)
+
+
+def test_bermuda_device_key():
+    assert ev.bermuda_device_key("Dev1_AA:BB:CC:01:02:03_range") == "dev1"
+    assert ev.bermuda_device_key("uuid_1_2_aa:bb_range_raw") == "uuid_1_2"
+    assert ev.bermuda_device_key("dev1_area_last_seen") is None
+
+
+def test_cli_link_entries_and_wording():
+    states = [{"entity_id": "sensor.tag_distance_to_old_a",
+               "attributes": {"friendly_name": "Tag Distance to Rx A"}, "state": "2.1"},
+              {"entity_id": "sensor.robo_battery", "attributes": {}, "state": "90"},
+              {"entity_id": "sensor.phone_distance_to_rx_a", "attributes": None, "state": "3"}]
+    entries = ev._states_distance_entries(states)
+    assert [e["entity_id"] for e in entries] == ["sensor.tag_distance_to_old_a",
+                                                 "sensor.phone_distance_to_rx_a"]
+    links = ev.receiver_links("tag", ["rx_a", "rx_b"], entries)
+    said = [ev._link_warning(f) for f in links]
+    assert "rename its entity ID to sensor.tag_distance_to_rx_a" in said[0]
+    assert "no tracker has a distance sensor named after this receiver" in said[1]
+    # A restored placeholder (no integration provides it) is no working sensor.
+    states = [{"entity_id": "sensor.phone_distance_to_rx_c",
+               "attributes": {"restored": True, "friendly_name": "Phone Distance to Rx C"}}]
+    entries = ev._states_distance_entries(states)
+    assert entries[0]["live"] is False
+    links = ev.receiver_links("tag", ["rx_c"], entries)
+    assert links[0]["offline"] and "is the probe online?" in ev._link_warning(links[0])
 
 
 def test_a_status_blip_mid_stop_doesnt_spoil_it():

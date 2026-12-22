@@ -7406,12 +7406,20 @@ document.addEventListener('DOMContentLoaded', async () => {
                 html = '<div class="bps-calib-status">Checking…</div>';
             } else if (chk) {
                 const problems = Array.isArray(chk.problems) ? chk.problems : [];
+                const warnings = Array.isArray(chk.warnings) ? chk.warnings : [];
                 const notes = Array.isArray(chk.notes) ? chk.notes : [];
                 if (problems.length) {
                     html += '<div class="bps-calib-missing"><div class="bps-calib-missing-title">Not ready</div>'
                         + `<ul class="bps-survey-list">${problems.map(p => `<li>${escHtml(p)}</li>`).join("")}</ul></div>`;
                 } else if (chk.ok) {
                     html += '<div class="bps-calib-status bps-survey-ok">Ready to go.</div>';
+                }
+                // Receivers BPS can't hear the tag through: no refusal (that is
+                // how BPS tracks the tag today), but the run measures without them.
+                if (warnings.length) {
+                    html += '<div class="bps-scanner-issues"><div class="bps-issues-title">'
+                        + `BPS can't hear this tag through ${warnings.length} receiver${warnings.length === 1 ? "" : "s"}</div>`
+                        + `<ul class="bps-survey-list">${warnings.map(w => `<li>${escHtml(w)}</li>`).join("")}</ul></div>`;
                 }
                 if (notes.length) {
                     html += `<ul class="bps-survey-list bps-survey-muted">${notes.map(n => `<li>${escHtml(n)}</li>`).join("")}</ul>`;
@@ -7585,6 +7593,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         if ((detail && detail.changed_mid_run) || entry.changed_mid_run) {
             line += " Calibration changed during this run: not every stop was scored under the same corrections.";
         }
+        const unlinked = (detail && Array.isArray(detail.unlinked)) ? detail.unlinked : [];
+        if (unlinked.length) {
+            line += ` BPS couldn't hear the tag through ${unlinked.length} receiver${unlinked.length === 1 ? "" : "s"}`
+                + ` when this run started (${unlinked.join(", ")}): it was measured without them for as long as that lasted.`;
+        }
+        const misread = (detail && Array.isArray(detail.misread)) ? detail.misread : [];
+        if (misread.length) {
+            line += ` BPS read another probe's distances in place of ${misread.length} receiver${misread.length === 1 ? "" : "s"}`
+                + ` when this run started (${misread.join(", ")}), for as long as that lasted.`;
+        }
         surveyResultSummary.textContent = detail ? line : line + " Loading the stops…";
 
         const stops = (detail && Array.isArray(detail.stops)) ? detail.stops : [];
@@ -7597,14 +7615,18 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const floor = s.floor_ok === true ? '<span class="bps-survey-ok">✓</span>'
                     : s.floor_ok === false ? '<span class="bps-survey-bad">wrong</span>' : "–";
                 const timedOut = String(s.outcome || "").startsWith("timed_out");
-                const keptCell = s.valid === false ? '<span class="bps-survey-bad">no</span>' : (timedOut ? "yes*" : "yes");
+                const single = s.single_read === true && s.valid !== false;
+                const keptCell = s.valid === false ? '<span class="bps-survey-bad">no</span>'
+                    : "yes" + (timedOut ? "*" : "") + (single ? "¹" : "");
                 html += `<tr><td>${escHtml(s.label || "")}</td>`
                     + `<td class="${zoneCls}">${escHtml(s.zone_truth || "–")} → ${escHtml(s.zone_reported || "–")}</td>`
                     + `<td class="bps-num">${surveyMetres(err, 2)}</td><td>${floor}</td><td>${keptCell}</td></tr>`;
                 // Why a stop wasn't kept (or that it timed out) is a sentence:
                 // its own row, so the narrow panel's columns stay readable.
                 const why = s.valid === false ? (s.reason || "not kept")
-                    : timedOut ? "* the robot was still going at the time limit and was stopped there" : "";
+                    : [timedOut ? "* the robot was still going at the time limit and was stopped there" : "",
+                       single ? "¹ its position couldn't be read at the end: kept on the arrival read, as the robot reported stopped throughout" : ""]
+                        .filter(Boolean).join(" ");
                 if (why) html += `<tr class="bps-survey-why"><td colspan="5">${escHtml(why)}</td></tr>`;
             });
             surveyResultStops.innerHTML = html + "</tbody></table></div>";
@@ -7954,6 +7976,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 surveyCheckState = {
                     ok: false,
                     problems: Array.isArray(d.problems) && d.problems.length ? d.problems : [e.message],
+                    warnings: Array.isArray(d.warnings) ? d.warnings : [],
                     notes: Array.isArray(d.notes) ? d.notes : [],
                 };
             },

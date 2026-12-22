@@ -166,10 +166,12 @@ from bps_survey_core import (  # noqa: E402 - loaded by path just above
     SCALE_RATIO_MAX, SCALE_RATIO_MIN, SIGN_TEST_MIN_PAIRS, STOP_MAX_MOVE_M, STOP_SETTLE_S,
     SURVEY_ARRIVE_HOLD_S, SURVEY_BOX_MARGIN_MM, SURVEY_DEPART_S, SURVEY_DWELL_S,
     SURVEY_EDGE_MARGIN_M, SURVEY_FRAME_TOL_M, SURVEY_HOME_BATTERY, SURVEY_MAX_MINUTES,
-    SURVEY_MIN_BATTERY, SURVEY_MIN_FIXES, SURVEY_PER_ROOM, SURVEY_POLL_S, SURVEY_READ_GAP_S,
+    SURVEY_MIN_BATTERY, SURVEY_MIN_FIXES, SURVEY_PER_ROOM, SURVEY_POLL_S, SURVEY_READ_BUDGET_S,
+    SURVEY_READ_GAP_S, SURVEY_READ_RETRY_S,
     SURVEY_SPACING_M, ZONE_EDGE_MARGIN_M, _LENGTH_TO_M, HeldRotationError, RegistrationError,
-    SurveyAbort, _bbox_centre, _check_robot, _classify, _mode, _norm_name, _pin_pairs,
+    PositionUnread, SurveyAbort, _bbox_centre, _check_robot, _classify, _mode, _norm_name, _pin_pairs,
     _point_in_polygon, _point_seg_dist, _poly_edge_distance, _read_position, _real, _robot_complex,
+    _scanner_label, bermuda_device_key, bermuda_scanner_key, receiver_links,
     _room_field, _send_home, _send_home_on_cancel, _slug, _state_number, _ts, _xml, _xy_list,
     _zone_edge_distance, apply_registration, build_plan, calibration_differences, corrections_hash,
     dedupe_stops, drive_survey, drive_target, fit_similarity, frame_drift_m, held_rotation_deg,
@@ -302,6 +304,52 @@ def _distance_sensor_ids(states, prefixes):
         if tracker in prefixes and receiver:
             out[eid] = (tracker, receiver)
     return out
+
+
+def _states_distance_entries(states):
+    """Distance sensors from a /api/states listing, as receiver_links takes
+    them. Enabled ones only (a disabled sensor has no state) and with no
+    scanner key (the REST API has no unique_id): a missing one may be
+    disabled, and a renamed one is found by its friendly name."""
+    out = []
+    for st in states or []:
+        eid = st.get("entity_id") if isinstance(st, dict) else None
+        if not isinstance(eid, str) or not eid.startswith("sensor.") or "_distance_to_" not in eid:
+            continue
+        attrs = st.get("attributes") if isinstance(st.get("attributes"), dict) else {}
+        name = attrs.get("friendly_name")
+        out.append({"entity_id": eid, "name": name if isinstance(name, str) else None,
+                    "scanner": None, "device": None, "disabled_by": None,
+                    "live": not attrs.get("restored")})
+    return out
+
+
+def _link_warning(link):
+    """One receiver_links finding, as the command line says it."""
+    rx, expected = link["receiver"], link["expected"]
+    if link["kind"] == "renamed":
+        return (f"{rx}: BPS reads {expected}, but the tag's sensor for that receiver is "
+                f"{link['sensor']} (the receiver's old name): rename its entity ID to {expected}")
+    if link["kind"] == "wrong_scanner":
+        fix = (f" (the tag's sensor for that probe is {link['sensor']}: rename it to {expected} "
+               "once that one is out of the way)" if link.get("sensor") else "")
+        if link.get("live"):
+            return (f"{rx}: {expected} is another probe's sensor{fix}: its distances are placed "
+                    f"at {rx}")
+        return f"{rx}: {expected} is another probe's leftover{fix}: this receiver never counts"
+    if link["kind"] == "dead":
+        swap = (f" (if this probe's board was replaced, the tag's sensor for the new one is "
+                f"likely {link['sensor']}: rename it to {expected} once that one is out of the way)"
+                if link.get("sensor") and link["sensor"] != expected else "")
+        return (f"{rx}: {expected} is unavailable (no integration provides it)"
+                + (", and no other tracker's sensor for this receiver works: is the probe online?"
+                   if link.get("offline") else ": this receiver never counts for the tag") + swap)
+    if link.get("unmatched"):
+        return f"{rx}: no tracker has a distance sensor named after this receiver: check its name"
+    return (f"{rx}: Home Assistant has no state for {expected} (no such sensor, or it is "
+            "disabled): this receiver never counts for the tag"
+            + ("; no other tracker's sensor for it works either: is the probe online?"
+               if link.get("offline") else ""))
 
 
 class Recorder:
@@ -1304,6 +1352,17 @@ def cmd_survey_drive(args):
         problems.append(f"BPS has no position for '{args.tracker}' (it has: "
                         f"{', '.join(sorted(t for t in live if t)) or 'none'}); the tracker id is "
                         "the part before _distance_to_ in its Bermuda sensors")
+    # Receivers BPS can't hear the tag through: the run measures BPS without
+    # them. Not a refusal (that is how BPS tracks the tag today).
+    try:
+        receivers = [rx for floor in snap["floors"].values() if floor.get("scale")
+                     for rx in floor["receivers"]]
+        links = receiver_links(args.tracker, receivers,
+                               _states_distance_entries(_get(base + "/api/states", token)))
+    except Exception:  # noqa: BLE001 - a check that can't run refuses nothing
+        links = []
+    for link_finding in links:
+        print(f"warning: {_link_warning(link_finding)}")
     for n in notes:
         print(f"note: {n}")
     if problems:
@@ -1312,7 +1371,8 @@ def cmd_survey_drive(args):
             print(f"  - {p}")
         return 1
     try:
-        dock_mm = asyncio.run(link.position())
+        # Tried twice: Roborock's map fetch fails now and then.
+        dock_mm = asyncio.run(_read_position(link, "starting", budget_s=30.0))
     except Exception as e:  # noqa: BLE001
         print(f"error: couldn't read the robot's position: {e}", file=sys.stderr)
         return 1
