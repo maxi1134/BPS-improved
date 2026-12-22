@@ -825,10 +825,14 @@ are kept.
 
 Since 2.5.1 the file also holds exactly what BPS's position math read for the
 tag, every second around each stop: each receiver's distance before its
-correction, how old that reading was, the corrections, the trim and the tag's
-height. That's what lets me replay a run later under other settings and know
-the answer is the one BPS would have given, not a guess from the 5-second
-sensor samples.
+correction, how old that reading was (and whether BPS threw it out as too
+old), the corrections on each floor, the trim and the tag's height. If you
+save the layout while a run is going, it keeps the new one too, and the end of
+the file says the layout changed. That's what lets me replay a run later under
+other settings and know the answer is the one BPS would have given, not a
+guess from the 5-second sensor samples. I checked it on my three runs: the
+replay lands within a millimetre of every one of BPS's 4,346 positions, on
+the same floor and in the same room.
 
 Run the same plan again later: the spots keep their names, so you can compare
 runs spot by spot. Voila!

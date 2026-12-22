@@ -98,9 +98,11 @@ class _FakeStore:
 
 
 class _Response:
-    def __init__(self, status=200, text="", headers=None, **k):
+    def __init__(self, status=200, text="", headers=None, body=None, content_type=None, **k):
         self.status = status
         self.body_text = text
+        self.body = body
+        self.content_type = content_type
         self.headers = dict(headers or {})
 
 
