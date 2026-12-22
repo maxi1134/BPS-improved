@@ -194,6 +194,35 @@ def test_a_receiver_on_two_floors_keeps_each_floors_correction():
     assert [c for c in enc["cycles"][0]["corrections"] if c[0] == a] == [[a, 0, 1.2], [a, 1, 2.0]]
 
 
+def test_a_receiver_on_two_floors_is_kept_or_dropped_on_both(monkeypatch):
+    """The age is read once a cycle per reading, so the clock moving on
+    between two floors can't keep a reading on one and drop it on the other,
+    and the flag in the file is the decision on both (re-review F2)."""
+    clock = [1797809680.0]
+
+    def tick():
+        clock[0] += 0.001                     # every read of the clock moves it on
+        return clock[0]
+    monkeypatch.setattr(bps, "time", types.SimpleNamespace(time=tick))
+    calls = []
+    real = bps._reading_age_secs
+    monkeypatch.setattr(bps, "_reading_age_secs", lambda st: calls.append(st) or real(st))
+    data = _layout()
+    second = copy.deepcopy(data["floor"][0])
+    second["name"] = "G"
+    data["floor"].append(second)
+    st = _state("2.5")
+    born = clock[0] + 0.0015 - 45.0           # 45 s old half-way through the cycle
+    st.last_updated = types.SimpleNamespace(timestamp=lambda: born)
+    cycles = []
+    run(bps.update_receiver_radii(_hass({_sensor("probe_a"): st}, {TAG: cycles.append}),
+                                  {"entity": TAG, "data": data}))
+    assert len(calls) == 1
+    kept = [("distance" in f["receivers"][0]) for f in data["floor"]]
+    assert kept[0] == kept[1]
+    assert cycles[0]["readings"]["probe_a"][2] is (not kept[0])
+
+
 def _decode(enc, cyc):
     """{receiver: (metres, age, stale)} from an encoded cycle."""
     d, stale = cyc["d"], set(cyc.get("stale") or ())
@@ -345,6 +374,24 @@ def test_input_log_records_the_layout_when_it_changes():
     # Windowed past the change: the first kept cycle says the layout in force.
     assert log.encode(lambda t: t >= 3)["cycles"][0]["layout"]["floors"]["F"]["receivers"][
         "probe_a"]["x"] == 5.0
+
+
+def test_a_layout_that_cant_be_snapshot_is_recorded_as_unknown():
+    """Tracking copes with a junk tracker_ref_offsets; layout_snapshot
+    doesn't. The cycles under it say the layout is unknown, never the
+    previous one's (re-review F3), and none is dropped."""
+    l1, bad = _layout(), _layout()
+    bad["tracker_ref_offsets"] = "oops"
+    bad["floor"][0]["scale"] = SCALE * 1.25
+    log = survey.InputLog()
+    for t, layout in enumerate([l1, bad, bad, copy.deepcopy(l1)]):
+        log.add(_cycle(float(t), {"probe_a": (1, 1, 1.0)}, layout=layout))
+    assert len(log) == 4 and len(log.layouts) == 3
+    assert set(log.layouts[1]) == {"unreadable"}
+    cycles = log.encode()["cycles"]
+    assert [("layout" in c) for c in cycles] == [True, True, False, True]
+    from bps import survey_core as core
+    assert log.layout_changed(core.layout_snapshot(l1)) is True
 
 
 def test_input_log_is_json_safe_as_built():

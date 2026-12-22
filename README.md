@@ -836,9 +836,11 @@ old), the corrections on each floor, the trim and the tag's height. If you
 save the layout while a run is going, it keeps the new one too, and the end of
 the file says the layout changed. That's what lets me replay a run later under
 other settings and know the answer is the one BPS would have given, not a
-guess from the 5-second sensor samples. I checked it on my three runs: the
-replay lands within a millimetre of every one of BPS's 4,346 positions, on
-the same floor and in the same room.
+guess from the 5-second sensor samples. I checked it on my three runs: from
+the settle time to the end of each stop, the replay lands within a millimetre
+of every one of BPS's 970 positions, on the same floor and in the same room.
+The 30 seconds kept before each stop are there for the math to warm up, so
+the replay's first few seconds of each window can differ.
 
 Run the same plan again later: the spots keep their names, so you can compare
 runs spot by spot. Voila!

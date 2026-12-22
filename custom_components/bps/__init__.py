@@ -1182,6 +1182,9 @@ async def update_receiver_radii(hass, eids):
     # sensors is read from the sensor for that probe, whatever it is called
     # (links.py); every other one by its name. {} for nearly every tracker.
     linked = links_mod.linked_sensors(hass, eids["entity"])
+    # Each reading's age, read once a cycle: a receiver placed on two floors
+    # is kept or dropped on both, and the capture's flag is that decision.
+    ages = {}
     for floor in (f for f in eids["data"]["floor"] if f["scale"] is not None):
         for receiver in floor["receivers"]:
             entity_id = linked.get(receiver["entity_id"]) or \
@@ -1194,8 +1197,10 @@ async def update_receiver_radii(hass, eids):
                 # fix to a receiver that can no longer see the device. Removing
                 # "distance" takes this receiver out of the cycle's candidate
                 # solve (see extract_candidate_floors).
-                age = _reading_age_secs(rec_value)
-                stale = bool(max_age) and age is not None and age > max_age
+                if entity_id not in ages:
+                    age = _reading_age_secs(rec_value)
+                    ages[entity_id] = (age, bool(max_age) and age is not None and age > max_age)
+                age, stale = ages[entity_id]
                 if captured is not None:
                     _capture_reading(captured, floor, receiver, rec_value, age, stale)
                 if stale:

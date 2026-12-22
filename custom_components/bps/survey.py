@@ -710,8 +710,14 @@ class InputLog:
         if src is None:
             return len(self.layouts) - 1
         if src is not self._layout_src:
+            # One the tracking loop copes with but layout_snapshot doesn't
+            # (a junk field it reads strictly): the cycles say it's unknown,
+            # never the previous layout's.
+            try:
+                snap = _json_safe(core.layout_snapshot(src)) if isinstance(src, dict) else None
+            except Exception as e:  # noqa: BLE001 - the caller is the tracking loop
+                snap = {"unreadable": str(e)[:200]}
             self._layout_src = src
-            snap = _json_safe(core.layout_snapshot(src)) if isinstance(src, dict) else None
             if snap is not None and (not self.layouts or snap != self.layouts[-1]):
                 self.layouts.append(snap)
         return len(self.layouts) - 1
@@ -762,10 +768,14 @@ class InputLog:
         limit), "settings"?: {"trim", "tracker_height", "max_age", "via"?:
         {receiver: sensor} (read through their probe's identity, links.py)},
         "corrections"?: [[receiver index, floor index, factor], ...], "layout"?:
-        layout_snapshot}]}. Settings, corrections and the layout appear on the
-        first cycle kept and again only when they change. t is unrounded: the
-        Kalman step is time-based, and a replay at millisecond times already
-        drifts the published fix."""
+        layout_snapshot, or {"unreadable": why} for one that couldn't be
+        taken}]}. Settings, corrections and the layout appear on the first
+        cycle kept and again only when they change. t is unrounded: the Kalman
+        step is time-based, and a replay at millisecond times already drifts
+        the published fix. What the solver carries from cycle to cycle (the
+        Kalman, the floor it's on) isn't recorded: a replay starts it cold at
+        a window's first cycle and matches BPS once it has settled, well
+        before the stop's scored part."""
         out, last_sid, last_lid, last_corr = [], None, None, {}
         for t, sid, lid, idx, metres, ages, stale, cidx, cfloor, cval in self.cycles:
             if not keep(t):
@@ -2114,7 +2124,10 @@ class SurveyManager:
         finally:
             # Written (or not to be): nothing reads it after this, and the
             # finished run stays on as the panel's last run until the next.
+            # The hook went with stop() above; its bound method still held
+            # the old log.
             recorder.inputs = InputLog()
+            recorder._capture = recorder.inputs.add
         self._unregister_shutdown()
         _LOGGER.info("Robot survey %s ended: %s (%s)", run["id"], run["ended"], run["counts"])
         if recancel:
