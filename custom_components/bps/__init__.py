@@ -54,6 +54,7 @@ from .access import admin_only, is_admin
 from . import history as history_mod
 from . import links as links_mod
 from .survey import BPSSurveyAPI, async_setup_survey, async_shutdown_survey
+from .survey_core import identity_link_kind
 from .zone_adjust import adjust_zones, adjust_subzones
 
 _LOGGER = logging.getLogger(__name__)
@@ -888,9 +889,11 @@ def _scanner_linking(hass, coordinates_json):
             named = f"sensor.{device}_distance_to_{slug}"
             relinked.setdefault(slug, {})[device] = {
                 "device": device, "entity_id": eid, "via": "identity",
-                # The sensor named after the receiver exists, another board's
-                # (a replaced one): not an old name, a new board's sensor.
-                "replaced": named in states or _registry_has(registry, named),
+                # survey_core.identity_link_kind: a new board's _2 sensor?
+                "kind": identity_link_kind(slug, eid),
+                # The sensor named after the receiver exists (enabled or
+                # not, so the registry, not the states): another board's.
+                "replaced": _registry_has(registry, named),
                 "state": st["state"] if st else None}
 
     placed = _placed_receivers(coordinates_json)

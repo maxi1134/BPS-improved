@@ -21,6 +21,7 @@ import logging
 import time
 
 from homeassistant.core import callback
+from homeassistant.util import slugify
 
 from . import survey_core as core
 from .const import DOMAIN, IDENTITY_LINKS_KEY
@@ -61,6 +62,17 @@ def loop_receivers(layout):
             if isinstance(rid, str) and rid:
                 out.append(rid)
     return list(dict.fromkeys(out))
+
+
+def label_slug(name):
+    """Home Assistant's slug of the scanner name in a Bermuda distance
+    sensor's name ("Distance to Køkken" -> kokken), for the names
+    survey_core compares; None if it has none."""
+    text = core._scanner_text(name)
+    try:
+        return (slugify(text) or None) if text else None
+    except Exception:  # noqa: BLE001 - the raw name is the fallback
+        return None
 
 
 def placed_anywhere(layout):

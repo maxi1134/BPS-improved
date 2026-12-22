@@ -396,7 +396,11 @@ def bermuda_distance_entries(hass):
             name = st.attributes.get("friendly_name") if st is not None else None
         disabled = getattr(entry, "disabled_by", None)
         uid = getattr(entry, "unique_id", None)
-        out.append({"entity_id": eid, "name": name if isinstance(name, str) else None,
+        name = name if isinstance(name, str) else None
+        out.append({"entity_id": eid, "name": name,
+                    # As Home Assistant slugs it, so "Køkken" or "Салон" can
+                    # be told from a receiver's name.
+                    "label_slug": links_mod.label_slug(name),
                     "scanner": core.bermuda_scanner_key(uid), "device": core.bermuda_device_key(uid),
                     "disabled_by": str(getattr(disabled, "value", disabled)) if disabled else None,
                     # False: enabled, but no integration provides it right now
@@ -462,18 +466,28 @@ def link_warning(link):
             "trackers have one). Reloading Bermuda may add it.")
 
 
-def relinked_note(tracker, receiver, sensor, taken=False):
+def relinked_note(tracker, receiver, sensor, taken=False, kind="other_name"):
     """The panel's note for a receiver read through its probe's identity.
     taken: sensor.<tracker>_distance_to_<receiver> exists (another board's,
-    an old or replaced one): it has to go before the names can agree."""
+    an old or replaced one): it has to go before the names can agree.
+    kind: survey_core.identity_link_kind's."""
     expected = f"sensor.{tracker}_distance_to_{receiver}"
+    if kind == "new_board":
+        fix = (f"To make the names agree, delete or rename {expected} in Settings > Entities "
+               f"first, then rename {sensor} to {expected}." if taken else
+               f"Renaming it to {expected} in Settings > Entities makes the names agree.")
+        return (f"{receiver}: the probe at {receiver} is a newer board under the same name, so "
+                f"Bermuda named the tag's sensor for it {sensor}. BPS reads that one, matched "
+                f"by the probe's identity, and the receiver counts. {fix}")
     if taken:
         return (f"{receiver}: the tag's {expected} is another board's (an old or replaced one), "
                 f"so BPS reads {sensor}, the sensor for the probe the other trackers hear at "
                 f"{receiver}, matched by its identity, and the receiver counts. To make the "
                 f"names agree, delete or rename {expected} in Settings > Entities first, then "
                 f"rename {sensor} to {expected}.")
-    return (f"{receiver}: Bermuda kept this probe's old name in the tag's sensor ({sensor}), "
+    # Which name is the old one, the sensor's or the receiver's, the entity
+    # ids can't say: only that they differ.
+    return (f"{receiver}: the tag's sensor for this probe goes by another name ({sensor}), "
             "so BPS reads that one, matched by the probe's identity, and the receiver counts. "
             f"Renaming it to {expected} in Settings > Entities makes the names agree.")
 
@@ -1657,9 +1671,10 @@ class SurveyManager:
         relinked = dict(links_mod.linked_sensors(self.hass, tracker))
         links = [f for f in links if f.get("receiver") not in relinked]
         warnings = [link_warning(finding) for finding in links]
-        notes += [relinked_note(tracker, rx, eid,
-                                taken=f"sensor.{tracker}_distance_to_{rx}" in registered)
-                  for rx, eid in sorted(relinked.items())]
+        for rx, eid in sorted(relinked.items()):
+            notes.append(relinked_note(
+                tracker, rx, eid, taken=f"sensor.{tracker}_distance_to_{rx}" in registered,
+                kind=core.identity_link_kind(rx, eid)))
         if targets:
             minutes = len(targets) * (dwell + 90) / 60.0
             notes.append(f"{len(targets)} spot(s), about {minutes:.0f} minutes, then back to the dock.")

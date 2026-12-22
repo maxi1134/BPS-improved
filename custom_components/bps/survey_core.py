@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import math
+import re
 import time
 import unicodedata
 
@@ -958,15 +959,20 @@ def bermuda_device_key(unique_id):
     return _bermuda_range_uid(unique_id)[0]
 
 
-def _scanner_label(name):
+_DISTANCE_TO = re.compile(r"distance to\s+", re.IGNORECASE)
+
+
+def _scanner_text(name):
     """The scanner's name inside a Bermuda distance sensor's name ("Distance
     to Salon TV probe", "Unfiltered Distance to ...", or a friendly name that
-    ends that way), as _norm_name compares names; None if it has none."""
-    text = str(name or "")
-    i = text.casefold().rfind("distance to ")
-    if i < 0:
-        return None
-    return _norm_name(text[i + len("distance to "):]) or None
+    ends that way), as written; None if it has none."""
+    found = list(_DISTANCE_TO.finditer(str(name or "")))
+    return (str(name)[found[-1].end():].strip() or None) if found else None
+
+
+def _scanner_label(name):
+    """_scanner_text as _norm_name compares names; None if it has none."""
+    return _norm_name(_scanner_text(name)) or None
 
 
 def receiver_links(tracker, receivers, sensors):
@@ -1041,6 +1047,7 @@ def receiver_links(tracker, receivers, sensors):
     # What identifies each placed receiver's scanner, from every tracker's
     # sensor named after it (and the receiver's own name, for the label).
     keys_live, keys_all, others_live, labels, named, heard = {}, {}, {}, {}, set(), set()
+    current = _current_labels(by_id.values())
     for eid, s in by_id.items():
         rx = eid.split("_distance_to_", 1)[1]
         if rx not in placed_set:
@@ -1051,7 +1058,10 @@ def receiver_links(tracker, receivers, sensors):
             keys_all.setdefault(rx, set()).add(key)
         if working(s):
             heard.add(rx)
-            if key and not eid.startswith(prefix) and s.get("device") not in own_devices:
+            # As identity_links_all weighs it: a sensor whose own name says
+            # it's another scanner's now says nothing about this receiver.
+            if key and not eid.startswith(prefix) and s.get("device") not in own_devices \
+                    and _counts_as_vote(_sensor_label(s), rx, current, placed_set):
                 others_live.setdefault(rx, set()).add(key)
         if key and not dead(s):
             keys_live.setdefault(rx, set()).add(key)
@@ -1148,23 +1158,86 @@ def _fold_label(name):
     """A scanner name (or a receiver slug) folded for comparing the two: as
     _norm_name, with accents dropped the way Home Assistant's slugify drops
     them ("Entrée" and entree match). None when something non-ASCII is left
-    (slugify transliterates those its own way): such a name settles nothing."""
+    (slugify transliterates those its own way, so pass its slug when there is
+    one, as bermuda_distance_entries does): such a name settles nothing."""
     text = unicodedata.normalize("NFKD", str(name or ""))
     out = _norm_name("".join(ch for ch in text if not unicodedata.combining(ch)))
     return out if out and out.isascii() else None
 
 
-def _label_names(label, rx):
+def _sensor_label(s):
+    """A distance sensor's scanner name, folded: from Home Assistant's slug of
+    it when the caller has one ("label_slug"), else from its name."""
+    return _fold_label(s.get("label_slug") or _scanner_text(s.get("name")))
+
+
+def _label_names(label, rx, placed=()):
     """Whether a sensor's scanner name `label` (_fold_label'd) is receiver
-    slug `rx`'s, or that name's second scanner (salon_2 for a second "Salon"):
-    True, False, or None when either can't be compared."""
+    slug `rx`'s: True, False, or None when either can't be compared. A second
+    scanner given a name already taken gets _2 in its entity ids, so "Salon"
+    names salon_2 too, unless salon is itself placed (`placed`): the name is
+    that receiver's then."""
     if label is None:
         return None
     full = _fold_label(rx)
     if full is None:
         return None
-    base = rx.rsplit("_", 1)[0] if rx.rsplit("_", 1)[-1].isdigit() and "_" in rx else rx
-    return label in (full, _fold_label(base))
+    if label == full:
+        return True
+    head, _sep, tail = rx.rpartition("_")
+    if head and tail.isdigit() and label == _fold_label(head):
+        return head not in placed
+    return False
+
+
+def _current_labels(sensors):
+    """The names scanners go by now, folded: each scanner's from the sensors
+    Bermuda provides (a reload gives those its current name), or, for one it
+    provides none of (offline), from its leftovers. A leftover of a tracker
+    Bermuda no longer tracks keeps the name the scanner had back then."""
+    provided, leftover = {}, {}
+    for s in sensors:
+        label = _sensor_label(s)
+        if label is None:
+            continue
+        working = s.get("live", True) is not False and not s.get("disabled_by")
+        key = s.get("scanner") or ("", s.get("entity_id"))
+        (provided if working else leftover).setdefault(key, set()).add(label)
+    out = set()
+    for key, labels in leftover.items():
+        if key not in provided:
+            out |= labels
+    for labels in provided.values():
+        out |= labels
+    return out
+
+
+def _counts_as_vote(label, rx, current, placed):
+    """A sensor named after receiver rx says which scanner rx is, unless its
+    own name says it is another scanner's now while some scanner is called rx
+    (that sensor kept rx's name from a probe since renamed), or it names rx
+    only through the base name ("Salon" for salon_2) while a scanner goes by
+    rx's own."""
+    full = _fold_label(rx)
+    names = _label_names(label, rx, placed)
+    if names and label != full and full in current:
+        return False   # "Salon" for salon_2, while a scanner is called "Salon 2"
+    called = any(_label_names(lab, rx, placed) for lab in current)
+    return not (called and names is False)
+
+
+def identity_link_kind(rx, sensor):
+    """How receiver rx's link to the sensor with entity id `sensor` came
+    about, for what BPS says about it: "new_board" when Bermuda named that
+    sensor rx_2 (and on), the name it gives a board that took over a name
+    the tracker already had a sensor for; "other_name" otherwise (the
+    tracker's sensor kept the probe's old name, or the receiver is placed
+    under one). Only the entity ids say which: a sensor's scanner name is
+    Bermuda's, which needn't follow the names Home Assistant shows."""
+    slug = sensor.split("_distance_to_", 1)[1] \
+        if isinstance(sensor, str) and "_distance_to_" in sensor else ""
+    head, _sep, tail = slug.rpartition("_")
+    return "new_board" if head == rx and tail.isdigit() else "other_name"
 
 
 def identity_links_all(receivers, sensors, also_placed=()):
@@ -1173,7 +1246,8 @@ def identity_links_all(receivers, sensors, also_placed=()):
     sensor.<tracker>_distance_to_<receiver>, because that one is missing or
     belongs to another probe, while the tracker's sensor for the receiver's
     own probe goes by another name (the probe was renamed, or its board
-    replaced, after Bermuda made it). `sensors` as for receiver_links;
+    replaced, after Bermuda made it). `sensors` as for receiver_links, with
+    "label_slug" (Home Assistant's slug of the scanner's name) when known;
     `also_placed`: receivers placed where the loop doesn't read them (a floor
     with no scale), never taken as another receiver's sensor. Trackers with
     nothing to relink are left out.
@@ -1182,22 +1256,34 @@ def identity_links_all(receivers, sensors, also_placed=()):
     probe's distance at the receiver, worse than none:
     - the receiver's probe is the ONE scanner key that other trackers' working
       sensors named after the receiver carry (the tracker's own device, and so
-      its _unfiltered twin, doesn't vote). Bermuda names every sensor of a
-      scanner after its current name, so when some sensor says a scanner is
-      called like the receiver now, a vote from a sensor whose name says its
-      scanner is called something else doesn't count: that sensor kept the
-      receiver's name from a probe that has since been renamed;
+      its _unfiltered twin, doesn't vote). Bermuda names the sensors it
+      provides after its current name for the scanner, so when some scanner
+      is called like the receiver now (_current_labels), a vote from a sensor
+      whose name says its scanner is called something else doesn't count:
+      that sensor kept the receiver's name from a probe since renamed.
+      Bermuda's name for a scanner needn't be the one Home Assistant shows
+      (the real registry has probes whose every sensor says the ESPHome name
+      while the newer ones are named after the device), so a name that says
+      "something else" is weak evidence: on its own it only ever holds a
+      link back (below), never makes one;
     - the tracker's sensor named after the receiver is missing, or carries
       another scanner key (one with no key can't be judged: left alone), and
-      it doesn't still say its scanner is the receiver's (two scanners with
-      one name: which is placed there is anyone's guess) unless it is dead
-      (the old board of a replaced one). Where its name says nothing, it is
-      left alone too if other trackers hear its probe under a name of its own
-      (nothing then says which naming is current);
+      it doesn't still say its scanner is the receiver's while that scanner
+      is heard (two scanners with one name: which is placed there is anyone's
+      guess; a dead or disabled old board's leftover doesn't count). A
+      working one whose name says its probe is called something else now is
+      only relinked on a vote whose name is the receiver's (both renamed:
+      anyone's guess again), unless that name is another placed receiver's. Where its name can't be compared, it is left
+      alone too if other trackers know its probe, working or not, under a
+      name of their own, unless it's a dead board's leftover and the one
+      sensor for the probe carries its very name (a replaced board);
     - exactly one of the tracker's own sensors carries that key, enabled and
       provided right now, and it isn't named after another placed receiver;
     - the tracker's sensors are one Bermuda device's (two devices with one
-      name share a slug: never mix their distances);
+      name share a slug: never mix their distances), counting only devices
+      Bermuda still provides sensors for (a replaced tracker's leftovers are
+      no one's reading, and its sensor named after the receiver counts as
+      missing);
     - no other receiver claims the same sensor.
     Everything else (disabled sensors, offline probes, a receiver no other
     tracker agrees on) stays as receiver_links reports it."""
@@ -1208,38 +1294,43 @@ def identity_links_all(receivers, sensors, also_placed=()):
     if not placed:
         return {}
     placed_set = set(placed) | {r for r in also_placed or () if isinstance(r, str) and r}
-    by_tracker, votes, labels, elsewhere = {}, {}, {}, {}
+    by_tracker, votes, labels, elsewhere, heard, kept = {}, {}, {}, {}, set(), []
     for s in sensors or ():
         eid = s.get("entity_id") if isinstance(s, dict) else None
         if not (isinstance(eid, str) and eid.startswith("sensor.") and "_distance_to_" in eid):
             continue
+        kept.append(s)
         tracker, slug = eid[len("sensor."):].split("_distance_to_", 1)
         by_tracker.setdefault(tracker, {})[slug] = s
-        label = _fold_label(_scanner_label(s.get("name")))
+        label = _sensor_label(s)
         labels[eid] = label
         key = s.get("scanner")
         if not key:
             continue
+        if working(s):
+            heard.add(key)
         if slug in placed_set:
             if working(s):
                 votes.setdefault(slug, []).append((tracker, s.get("device"), key, label))
         else:
             # Which devices know this probe under a name no receiver has.
             elsewhere.setdefault(key, set()).add(s.get("device"))
-    current_names = {rx for rx in placed
-                     if any(_label_names(lab, rx) for lab in labels.values())}
-    # {receiver: {scanner key: [(tracker, device)]}}, from the votes that count.
+    current = _current_labels(kept)
+    placed_names = {_fold_label(r) for r in placed_set} - {None}
+    # {receiver: {scanner key: [(tracker, device, its name names rx)]}}, from
+    # the votes that count.
     agg = {}
     for rx, found in votes.items():
         for tracker, device, key, label in found:
-            if rx in current_names and _label_names(label, rx) is False:
-                continue
-            agg.setdefault(rx, {}).setdefault(key, []).append((tracker, device))
+            if _counts_as_vote(label, rx, current, placed_set):
+                agg.setdefault(rx, {}).setdefault(key, []).append(
+                    (tracker, device, _label_names(label, rx, placed_set)))
 
     out = {}
     for tracker, own in by_tracker.items():
         own_devices = {s.get("device") for s in own.values() if s.get("device")}
-        if len(own_devices) > 1:
+        live_devices = {s.get("device") for s in own.values() if s.get("device") and working(s)}
+        if len(live_devices) > 1:
             continue
         own_by_key = {}
         for slug, c in own.items():
@@ -1247,22 +1338,38 @@ def identity_links_all(receivers, sensors, also_placed=()):
                 own_by_key.setdefault(c["scanner"], []).append(slug)
         found = {}
         for rx in placed:
-            keys = [k for k, voters in agg.get(rx, {}).items()
-                    if any(t != tracker and d not in own_devices for t, d in voters)]
+            keys = {}
+            for k, voters in agg.get(rx, {}).items():
+                found_names = [n for t, d, n in voters if t != tracker and d not in own_devices]
+                if found_names:
+                    keys[k] = any(found_names)
             if len(keys) != 1:
                 continue
-            key = keys[0]
-            current = own.get(rx)
-            if current is not None:
-                if not current.get("scanner") or current.get("scanner") == key:
-                    continue
-                says = _label_names(labels.get(f"sensor.{tracker}_distance_to_{rx}"), rx)
-                if says and current.get("live", True) is not False:
-                    continue
-                if says is None and elsewhere.get(current["scanner"], set()) - own_devices:
-                    continue
+            key, named = next(iter(keys.items()))
             cands = [slug for slug in own_by_key.get(key, ())
                      if slug != rx and slug not in placed_set]
+            mine = own.get(rx)
+            if mine is not None and live_devices and mine.get("device") \
+                    and mine.get("device") not in live_devices:
+                mine = None   # a replaced tracker's leftover: nothing reads it
+            if mine is not None:
+                if not mine.get("scanner") or mine.get("scanner") == key:
+                    continue
+                says = _label_names(labels.get(f"sensor.{tracker}_distance_to_{rx}"), rx,
+                                    placed_set)
+                if says and mine["scanner"] in heard:
+                    continue
+                if says is False and working(mine) and not named \
+                        and labels.get(f"sensor.{tracker}_distance_to_{rx}") not in placed_names:
+                    continue   # both say their probe goes by another name now
+                if says is None and elsewhere.get(mine["scanner"], set()) - own_devices:
+                    # Unless it's a dead board's and the one sensor for the
+                    # probe carries its very name: a board replaced under a
+                    # name that can't be compared (no slug for it).
+                    lab = _scanner_label(mine.get("name"))
+                    if not (len(cands) == 1 and mine["scanner"] not in heard and lab
+                            and lab == _scanner_label(own[cands[0]].get("name"))):
+                        continue
             if len(cands) == 1:
                 found[rx] = f"sensor.{tracker}_distance_to_{cands[0]}"
         claimed = {}
