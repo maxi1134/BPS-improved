@@ -39,6 +39,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from . import survey_core as core
+from .access import is_admin
 from .calibration import (
     async_hold_auto_calibration,
     calibration_hold,
@@ -79,8 +80,9 @@ ACTIONS = ("settings", "register", "pin", "unpin", "plan", "spot", "preflight", 
 # Stopping a run and sending the robot home are safety actions: any logged-in
 # user may. Everything else drives or reconfigures the robot.
 ANYONE_ACTIONS = ("stop", "home")
-# HTTP 400, not 401/403: the panel's bpsFetch treats 401/403 as a failed token
-# and backs off EVERY call, which would freeze the whole panel for a non-admin.
+# HTTP 400 with a code the Robot survey tab reads, not access.denied()'s marked
+# 403: this route decides per action, and the tab keys its notes off `code`.
+# The admin test itself is access.is_admin, the same one every other route uses.
 ADMIN_REQUIRED = {"error": "Only an administrator can drive the robot.", "code": "admin_required"}
 
 # role -> (domain, Roborock entity key). Every Roborock entity's unique_id is
@@ -1965,7 +1967,7 @@ class BPSSurveyAPI(HomeAssistantView):
                     return web.json_response({"error": "This run's raw data isn't on disk"}, status=404)
                 return web.json_response(raw)
             return web.json_response(_json_safe(summary))
-        return web.json_response(_json_safe(manager.status(_is_admin(request))))
+        return web.json_response(_json_safe(manager.status(is_admin(request))))
 
     async def post(self, request):
         hass = request.app["hass"]
@@ -1982,8 +1984,8 @@ class BPSSurveyAPI(HomeAssistantView):
         if action not in ACTIONS:
             return web.json_response({"error": f"Unknown action {action!r}"}, status=400)
         user = request.get("hass_user")
-        is_admin = bool(getattr(user, "is_admin", False))
-        if action not in ANYONE_ACTIONS and not is_admin:
+        admin = is_admin(request)
+        if action not in ANYONE_ACTIONS and not admin:
             return web.json_response(dict(ADMIN_REQUIRED), status=400)
         manager = get_survey_manager(hass)
         await manager.async_ensure_loaded()
@@ -1995,9 +1997,6 @@ class BPSSurveyAPI(HomeAssistantView):
         except SurveyError as e:
             return web.json_response(_json_safe(e.payload()), status=e.status)
         if result is None:
-            result = manager.status(is_admin)
+            result = manager.status(admin)
         return web.json_response(_json_safe(result))
 
-
-def _is_admin(request):
-    return bool(getattr(request.get("hass_user"), "is_admin", False))

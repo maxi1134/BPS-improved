@@ -2632,6 +2632,19 @@ body {
     border-bottom: 1px solid hsl(var(--border));
     margin-bottom: 14px;
 }
+/* Shown to users who are not Home Assistant administrators (access.py):
+   they can look at everything, but BPS refuses their changes. */
+.bps-viewonly {
+    margin: -6px 0 14px;
+    padding: 8px 12px;
+    border: 1px solid hsl(var(--border));
+    border-left: 3px solid hsl(38 92% 50%);
+    border-radius: var(--radius);
+    background: hsl(var(--muted));
+    color: hsl(var(--foreground));
+    font-size: 13px;
+    line-height: 1.4;
+}
 .bps-theme-toggle {
     margin-left: auto;
     align-self: center;

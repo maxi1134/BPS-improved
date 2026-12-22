@@ -40,6 +40,7 @@ The setup panel
 - [Pre-populated receiver picker](#pre-populated-receiver-picker) — pick receivers from a searchable list instead of typing names.
 - [Offline receivers](#offline-receivers) — dead proxies are flagged red in the panel, updating live.
 - [Debugging tab](#debugging-tab) — a live view of how every receiver and beacon links to Bermuda, to untangle naming mismatches and quiet nodes.
+- [Only admins can change BPS](#only-admins-can-change-bps) — everyone can look at the map; only Home Assistant administrators can change it.
 
 Accuracy
 - [Receiver auto-calibration](#receiver-auto-calibration) — the probes calibrate each other, continuously.
@@ -232,6 +233,14 @@ enlarged in the center, and the Zones & Receivers list on the right — so nothi
 is cramped and the map gets the space it deserves.
 
 ![The panel on a 32:9 ultrawide display: setup stacked on the left, an enlarged map in the center, and the zones sidebar on the right](img/screenshots/ultrawide-demo.png)
+
+### Only admins can change BPS
+
+Everyone in my house can open the BPS panel and the map card, and that's the point: they're there to see where things are. Changing BPS is another story. Up to 2.2.2, any Home Assistant account could save the floor plan, upload maps and tracker icons, tune a tracker, run calibration or clear the position history, not just the administrators.
+
+Now all of that is for Home Assistant administrators only. Anyone else still sees everything (the map, the history, the Debugging tab), with a **View only** note under the tabs, and if they try to change something the panel tells them why it didn't stick. The one exception is the robot survey: anyone can **Stop** a run or send the robot home, because stopping a robot shouldn't need an admin.
+
+Tracker icon uploads also take images only now (PNG, JPEG, WebP or SVG, up to 5 MB). Home Assistant serves them to anyone from `/local/bps_icons/`, so a web page had no business landing there. If you ran 2.2.2 or earlier with non-admin accounts in your Home Assistant, have a quick look in `config/www/bps_icons` for files you didn't put there: the old upload took anything.
 
 ## Polygon zones
 

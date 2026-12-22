@@ -98,13 +98,14 @@ class _FakeStore:
 
 
 class _Response:
-    def __init__(self, status=200, text="", **k):
+    def __init__(self, status=200, text="", headers=None, **k):
         self.status = status
         self.body_text = text
+        self.headers = dict(headers or {})
 
 
-def _json_response(data=None, status=200):
-    r = _Response(status=status)
+def _json_response(data=None, status=200, headers=None):
+    r = _Response(status=status, headers=headers)
     r.json_body = data
     return r
 
@@ -221,6 +222,11 @@ def make_hass(config_dir=None):
 
     hass.async_add_executor_job = _executor
     return hass
+
+
+# Stand-ins for request["hass_user"] (access.py checks only .is_admin).
+ADMIN = types.SimpleNamespace(is_admin=True)
+NON_ADMIN = types.SimpleNamespace(is_admin=False)
 
 
 @pytest.fixture

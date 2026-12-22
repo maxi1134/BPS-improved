@@ -35,6 +35,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     setTimeout(_settleToken, 5000);
 
+    // Only Home Assistant administrators may change BPS (access.py). The
+    // server marks that refusal with this header so it is not mistaken for a
+    // dead login: a plain 401/403 below backs off and, after 5, stops sending
+    // anything at all, which would freeze the map for a non-admin user.
+    const BPS_DENIED_HEADER = "X-BPS-Access";
+    const BPS_DENIED_TEXT = "Only Home Assistant administrators can change BPS.";
+    function bpsDenied(res) {
+        return !!res && res.status === 403 && !!res.headers
+            && res.headers.get(BPS_DENIED_HEADER) === "denied";
+    }
+
     async function bpsFetch(url, opts = {}) {
         if (bpsAuthToken === null) await _tokenReady;
         // Dead token: after 5 failures on this exact token, send nothing more
@@ -50,7 +61,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const headers = Object.assign({}, opts.headers || {});
         if (bpsAuthToken) headers["Authorization"] = "Bearer " + bpsAuthToken;
         const res = await fetch(url, Object.assign({}, opts, { headers }));
-        if (res.status === 401 || res.status === 403) {
+        if (res.status === 401 || (res.status === 403 && !bpsDenied(res))) {
             _authFails += 1;
             _authDeadToken = bpsAuthToken;
             _authBackoff = _authBackoff ? Math.min(_authBackoff * 2, 300000) : 5000;
@@ -61,8 +72,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 window.parent.postMessage("bps-ready", window.location.origin);
             }
         } else {
-            // Any non-401/403 response (incl. cords' normal 404) proves the
-            // Bearer was accepted: clear all auth-failure state.
+            // Any other response (incl. cords' normal 404, and a 403 that only
+            // says "not an administrator") proves the Bearer was accepted:
+            // clear all auth-failure state.
             _authFails = 0;
             _authBackoff = 0;
             _authFailUntil = 0;
@@ -273,6 +285,26 @@ document.addEventListener('DOMContentLoaded', async () => {
         setTimeout(() => { el.remove(); }, 3600);
     }
 
+    // A non-admin can look at everything but change nothing (access.py), so
+    // say so up front instead of letting them edit and then lose it on Save.
+    function bpsShowViewOnly(on) {
+        let el = document.getElementById("bpsViewOnly");
+        if (!on) {
+            if (el) el.remove();
+            return;
+        }
+        if (el) return;
+        el = document.createElement("div");
+        el.id = "bpsViewOnly";
+        el.className = "bps-viewonly";
+        el.setAttribute("role", "status");
+        el.textContent = "View only. " + BPS_DENIED_TEXT
+            + " You can still look at the map, the history and the diagnostics.";
+        const tabs = document.querySelector(".bps-tabs");
+        if (tabs && tabs.parentNode) tabs.parentNode.insertBefore(el, tabs.nextSibling);
+        else document.body.prepend(el);
+    }
+
     // A modal that resolves to true (confirm) or false (cancel). Replaces the
     // native confirm() so prompting stays inside the panel window.
     function bpsConfirm(message, opts = {}) {
@@ -481,6 +513,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     // order and leave the stored trim different from the one on screen).
     const refTrimSeq = new Map();
     const refTrimChain = new Map();
+    // What the backend is known to hold for each device, and how many of its
+    // writes are still on their way. A refused write rolls back to the held
+    // value, not to the previous on-screen step: when two quick steps are both
+    // refused (every step a non-admin makes is), the first was never stored
+    // either.
+    const refTrimHeld = new Map();
+    const refTrimInflight = new Map();
 
     function setRefTrimLocal(entKey, db) {
         ensureTrackerRefOffsetsStore();
@@ -492,7 +531,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function applyRefTrim(entKey, db) {
-        const previous = trackerRefTrimFor(entKey);   // to roll back to if the write fails
+        if (!(refTrimInflight.get(entKey) > 0)) refTrimHeld.set(entKey, trackerRefTrimFor(entKey));
+        refTrimInflight.set(entKey, (refTrimInflight.get(entKey) || 0) + 1);
         setRefTrimLocal(entKey, db);
         syncRefTrimUI(entKey);
         const seq = (refTrimSeq.get(entKey) || 0) + 1;
@@ -500,6 +540,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         const send = async () => {
             let ok = false;
+            let denied = false;
             try {
                 const res = await bpsFetch("/api/bps/tracker_tune", {
                     method: "POST",
@@ -507,15 +548,18 @@ document.addEventListener('DOMContentLoaded', async () => {
                     body: JSON.stringify({ entity: entKey, ref_offset_db: db }),
                 });
                 ok = res.ok;
+                denied = bpsDenied(res);
             } catch (e) {
                 ok = false;
             }
+            refTrimInflight.set(entKey, refTrimInflight.get(entKey) - 1);
+            if (ok) refTrimHeld.set(entKey, db);
             if (seq !== refTrimSeq.get(entKey)) return;   // a newer step for this device won
             if (!ok) {
                 // Never leave the UI claiming a trim the backend rejected.
-                setRefTrimLocal(entKey, previous);
+                setRefTrimLocal(entKey, refTrimHeld.get(entKey));
                 if (entKey === activeDevice) syncRefTrimUI(entKey);
-                bpsToast("Could not apply the ref power trim.");
+                bpsToast(denied ? BPS_DENIED_TEXT : "Could not apply the ref power trim.");
             }
         };
         const chained = (refTrimChain.get(entKey) || Promise.resolve()).then(send, send);
@@ -2558,7 +2602,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ action: "clear" }),
                 });
-                if (!res.ok) { bpsToast("Could not clear the history."); return; }
+                if (!res.ok) { bpsToast(bpsDenied(res) ? BPS_DENIED_TEXT : "Could not clear the history."); return; }
             } catch (e) {
                 bpsToast("Could not clear the history.");
                 return;
@@ -2643,6 +2687,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         
             const data = await response.json();
+            bpsShowViewOnly(data.is_admin === false);
 
             // Read the receiver list before parsing the coordinates: on a
             // fresh install bpsdata.txt is empty and JSON.parse would throw,
@@ -2935,7 +2980,14 @@ document.addEventListener('DOMContentLoaded', async () => {
                         body: uploadData,
                     });
                     if (!response.ok) {
-                        bpsToast("Could not upload icon.");
+                        let msg = "Could not upload icon.";
+                        if (bpsDenied(response)) {
+                            msg = BPS_DENIED_TEXT;
+                        } else if (response.status === 400 || response.status === 413) {
+                            // Wrong file type / too large: the server says which.
+                            msg = (await response.text().catch(() => "")) || msg;
+                        }
+                        bpsToast(msg);
                         return;
                     }
                     const payload = await response.json();
@@ -5736,7 +5788,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 || !sameFloorName(SelMapName, myFloor)) {
                 return; // superseded / cancelled / floor changed
             }
-            if (!data) { summary.textContent = 'Adjust failed.'; return; }
+            if (!data) { summary.textContent = bpsDenied(res) ? BPS_DENIED_TEXT : 'Adjust failed.'; return; }
             adjustPreview = {
                 target: myTarget,
                 zones: data.zones || [],
@@ -5945,7 +5997,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 new_floor = false;
                 return true;
             } else {
-                bpsToast('Error saving data!');
+                bpsToast(bpsDenied(response) ? BPS_DENIED_TEXT : 'Error saving data!');
             }
         } catch (error) {
             console.error('Error saving data:', error);
@@ -6220,13 +6272,16 @@ document.addEventListener('DOMContentLoaded', async () => {
             bpsToast('Select a floor first.');
             return;
         }
-        calibResults.innerHTML = '';
         try {
-            renderCalibration(await calibRequest({
+            const started = await calibRequest({
                 action: 'start',
                 floor: mapname.value,
                 duration: Number(calibDuration.value),
-            }));
+            });
+            // Cleared only once the start is accepted: a refused start (not an
+            // administrator) must leave the last report on screen.
+            calibResults.innerHTML = '';
+            renderCalibration(started);
             if (!calibTimer) calibTimer = setInterval(pollCalibration, 3000);
         } catch (e) {
             bpsToast(e.message);

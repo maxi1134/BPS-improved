@@ -47,6 +47,7 @@ _LOGGER = logging.getLogger(__name__)
 # Layout + calibration state now live in HA's Store (see storage.py). The
 # shared write lock lives there too so both modules serialize on one lock
 # without an import cycle.
+from .access import admin_only
 from .storage import (
     BPS_FILE_LOCK,
     get_bps_data_for_edit,
@@ -1062,6 +1063,7 @@ class BPSCalibrationAPI(HomeAssistantView):
         hass = request.app["hass"]
         return web.json_response(_status_payload(get_calibration_state(hass)))
 
+    @admin_only
     async def post(self, request):
         hass = request.app["hass"]
         cal = get_calibration_state(hass)

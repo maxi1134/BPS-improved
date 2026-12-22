@@ -519,8 +519,10 @@ def test_admin_gating(tmp_path, monkeypatch):
     async def main():
         env = Env(tmp_path, monkeypatch)
         await env.setup()
-        for action in ("settings", "register", "pin", "unpin", "plan", "spot", "preflight",
-                       "start", "dismiss", "delete_run"):
+        admin_actions = [a for a in survey.ACTIONS if a not in survey.ANYONE_ACTIONS]
+        assert set(admin_actions) == {"settings", "register", "pin", "unpin", "plan", "spot",
+                                      "preflight", "start", "dismiss", "delete_run"}
+        for action in admin_actions:
             for user in (USER, None):
                 status, body = await env.post(action, user=user)
                 # 400, never 401/403: those make the panel back off every call.
@@ -2253,6 +2255,10 @@ class _CalReq:
     def __init__(self, hass, body):
         self.app = {"hass": hass}
         self._body = body
+
+    def get(self, key, default=None):
+        # Calibration writes are admin-only (access.admin_only).
+        return ADMIN if key == "hass_user" else default
 
     async def json(self):
         return self._body

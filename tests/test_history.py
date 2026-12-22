@@ -14,7 +14,7 @@ import os
 
 import bps
 from bps import history as H
-from conftest import make_hass
+from conftest import ADMIN, make_hass
 
 
 ENT = "phone"
@@ -370,9 +370,13 @@ def test_pending_queue_is_bounded():
 # The HTTP view + integration wiring
 # --------------------------------------------------------------------------- #
 class _Req:
-    def __init__(self, query=None, body=None):
+    def __init__(self, query=None, body=None, user=ADMIN):
         self.query = query or {}
         self._body = body
+        self._user = user
+
+    def get(self, key, default=None):
+        return self._user if key == "hass_user" else default
 
     async def json(self):
         if self._body is None:
