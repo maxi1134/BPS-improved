@@ -5103,8 +5103,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                         if (linkingHasReading(s.state)) { cls = "is-live"; val = st; }
                         else if (st.toLowerCase() === "unavailable") { cls = "is-unavailable"; val = st; }
                         else { cls = "is-silent"; val = st === "" ? "—" : st; }
-                        return '<span class="bps-debug-reading ' + cls + '" title="' + escHtml(s.entity_id) + '">'
+                        // Read through the probe's identity: Bermuda kept the
+                        // probe's old name in this device's sensor.
+                        const linked = s.via === "identity";
+                        const title = linked
+                            ? "Read from " + s.entity_id + ": Bermuda kept this probe's old name in that sensor, BPS matched it by the probe's identity"
+                            : s.entity_id;
+                        return '<span class="bps-debug-reading ' + cls + '" title="' + escHtml(title) + '">'
                             + '<span class="bps-debug-dev">' + escHtml(s.device) + '</span>'
+                            + (linked ? '<span class="bps-debug-via">old name</span>' : '')
                             + '<span class="bps-debug-val">' + escHtml(val) + '</span></span>';
                     }).join("") + '</div>';
                 }

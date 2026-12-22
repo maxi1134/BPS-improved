@@ -770,6 +770,21 @@ no tracker's sensor for it works and there's nothing to rename. It doesn't
 stop the run: that's how BPS tracks the tag today, and the results say which
 receivers were left out, or read with another probe's distances.
 
+Since 2.6.0, BPS fixes the renamed case by itself, for every tracker and not
+only during a survey. Bermuda's own ID for each sensor carries the probe's
+Bluetooth identity, whatever the sensor is called. So when the sensor named
+after a receiver is missing (or is another probe's), and the tracker has exactly
+one working sensor for that receiver's probe under another name, BPS reads
+that one. It only does it when there's no doubt: the other trackers have to
+agree on which probe the receiver is, and a disabled sensor or an offline
+probe stays a warning, because there's nothing to read. **Check** then lists
+the receiver as a note instead of a warning, and the Debugging tab's
+**Receiver linking** marks the sensor it reads with *old name*. Renaming the
+sensor is still the tidy fix; it just doesn't cost you the receiver in the
+meantime. I replayed my second survey run with my three renamed probes read
+this way: the tag's mean error went from 1.76 m to 1.02 m, and it landed in
+the right room at 16 of 18 spots instead of 11.
+
 You don't need to touch auto calibration. BPS pauses its own calibration for
 the length of the run and picks it back up after; the Calibration tab says
 so while it's paused.

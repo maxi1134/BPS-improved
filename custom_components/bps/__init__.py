@@ -49,9 +49,10 @@ from .storage import (
     migrate_legacy,
     save_bps_data,
 )
-from .const import ACCURACY_ENTITY_ID, SURVEY_CAPTURE_KEY
+from .const import ACCURACY_ENTITY_ID, IDENTITY_LINKS_KEY, SURVEY_CAPTURE_KEY
 from .access import admin_only, is_admin
 from . import history as history_mod
+from . import links as links_mod
 from .survey import BPSSurveyAPI, async_setup_survey, async_shutdown_survey
 from .zone_adjust import adjust_zones, adjust_subzones
 
@@ -603,6 +604,13 @@ async def update_tracked_entities(hass):
             update_tracked_entities.last_liveness = now_ts
             await update_receiver_liveness(hass)
 
+        # Which sensor each receiver's distance is read from, for probes
+        # renamed after Bermuda made a tracker's sensors (links.py). Off the
+        # per-second path: when the registry or the layout changed, else once
+        # a minute (a probe going offline changes which sensors count).
+        if links_mod.refresh_due(hass, now_ts):
+            links_mod.refresh_identity_links(hass, now_ts)
+
         # Runs on the first tick too, so a fresh deploy shows a value quickly.
         # The scipy solves run in the executor so the loop is never blocked; the
         # calibration sample deques are snapshotted here on the loop thread first
@@ -844,11 +852,25 @@ def _scanner_linking(hass, coordinates_json):
     def _reporting(sensors):
         return [s for s in sensors if s["state"] not in _NO_DISTANCE_STATES]
 
+    # A receiver read through its probe's identity (links.py): that tracker's
+    # sensor named after the receiver isn't what BPS reads, the linked one is.
+    states = {s["entity_id"]: s for rows_ in by_slug.values() for s in rows_}
+    relinked = {}
+    bucket = hass.data.get(DOMAIN) if isinstance(getattr(hass, "data", None), dict) else None
+    for device, found in ((bucket or {}).get(IDENTITY_LINKS_KEY) or {}).items():
+        for slug, eid in (found or {}).items():
+            st = states.get(eid)
+            relinked.setdefault(slug, {})[device] = {
+                "device": device, "entity_id": eid, "via": "identity",
+                "state": st["state"] if st else None}
+
     placed = _placed_receivers(coordinates_json)
     placed_slugs = {p[1] for p in placed}
     rows = []
     for fname, slug, uid in placed:
-        sensors = sorted(by_slug.get(slug, []), key=lambda s: s["device"])
+        linked = relinked.get(slug, {})
+        sensors = [s for s in by_slug.get(slug, []) if s["device"] not in linked]
+        sensors = sorted(sensors + list(linked.values()), key=lambda s: s["device"])
         reporting = _reporting(sensors)
         if not sensors:
             status = "unmatched"
@@ -1126,9 +1148,14 @@ async def update_receiver_radii(hass, eids):
     # stale readings included, so a run can be replayed exactly later.
     capture = _survey_capture(hass, eids["entity"])
     captured = {} if capture is not None else None
+    # A receiver whose probe was renamed after Bermuda made this tracker's
+    # sensors is read from the sensor for that probe, whatever it is called
+    # (links.py); every other one by its name. {} for nearly every tracker.
+    linked = links_mod.linked_sensors(hass, eids["entity"])
     for floor in (f for f in eids["data"]["floor"] if f["scale"] is not None):
         for receiver in floor["receivers"]:
-            entity_id = "sensor." + eids["entity"] + "_distance_to_" + receiver["entity_id"]
+            entity_id = linked.get(receiver["entity_id"]) or \
+                "sensor." + eids["entity"] + "_distance_to_" + receiver["entity_id"]
             rec_value = hass.states.get(entity_id)
             if captured is not None and rec_value is not None:
                 _capture_reading(captured, receiver, rec_value)
@@ -1213,7 +1240,7 @@ async def update_receiver_radii(hass, eids):
     if capture is not None:
         try:
             capture({"t": time.time(), "trim": tracker_factor, "h": tracker_h,
-                     "max_age": max_age, "readings": captured})
+                     "max_age": max_age, "readings": captured, "via": linked})
         except Exception as e:  # noqa: BLE001 - a survey recording must never break tracking
             _LOGGER.debug("Robot survey capture for %s failed: %s", eids["entity"], e)
 
@@ -2050,6 +2077,14 @@ async def async_setup(hass, config):
 
         hass.bus.async_listen_once("homeassistant_stop", handle_homeassistant_stop)
 
+        # A Bermuda distance sensor added, renamed or enabled: work out again
+        # which sensor each receiver is read from (the tracking loop does it).
+        old_unsub = hass.data.pop("bps_links_listener_unsub", None)
+        if old_unsub:
+            old_unsub()
+        hass.data["bps_links_listener_unsub"] = hass.bus.async_listen(
+            "entity_registry_updated", links_mod.on_registry_updated(hass))
+
         await async_restore_calibration_state(hass)
         await async_start_auto_if_enabled(hass)
 
@@ -2082,6 +2117,9 @@ async def async_unload_entry(hass: HomeAssistant, entry):
     state_listener_unsub = hass.data.pop("bps_state_listener_unsub", None)
     if state_listener_unsub:
         state_listener_unsub()
+    links_unsub = hass.data.pop("bps_links_listener_unsub", None)
+    if links_unsub:
+        links_unsub()
 
     # Get whatever the tracking loop buffered since the last 60 s flush onto
     # disk before the task goes away. The in-memory ring survives an unload

@@ -1124,6 +1124,47 @@ def test_a_refused_start_still_lists_the_receivers(tmp_path, monkeypatch):
     asyncio.run(main())
 
 
+def test_a_renamed_probe_counts_and_the_run_reads_its_old_name_sensor(tmp_path, monkeypatch):
+    """probe_b was renamed after the tag's sensors were made: BPS reads the
+    tag's old-name sensor for it (links.py), so Check says so as a note, not a
+    warning, and the run records it and samples that sensor as probe_b."""
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.registry.entities
+        del reg["sensor.tag_distance_to_probe_b"]
+        reg["sensor.tag_distance_to_old_b"] = _bermuda(
+            "sensor.tag_distance_to_old_b", "tagdev_aa:bb:cc:00:00:02_range", "Distance to old b")
+        reg["sensor.phone_distance_to_probe_b"] = _bermuda(
+            "sensor.phone_distance_to_probe_b", "phonedev_AA:BB:CC:00:00:02_range", "Distance to probe b")
+        env.hass.states.set("sensor.tag_distance_to_old_b", "2.0", unit_of_measurement="m")
+        env.hass.states.set("sensor.phone_distance_to_probe_b", "4.0", unit_of_measurement="m")
+        status, res = await env.post("preflight", tracker=TRACKER)
+        assert status == 200 and res["ok"] is True
+        assert res["warnings"] == [], res["warnings"]
+        [note] = [n for n in res["notes"] if n.startswith("probe_b:")]
+        assert "sensor.tag_distance_to_old_b" in note \
+            and f"sensor.{TRACKER}_distance_to_probe_b" in note, note
+        assert "aa:bb" not in json.dumps(res).lower()        # never a scanner address
+        # The tracking loop has the same link from now on.
+        assert env.hass.data["bps"]["identity_links"][TRACKER] == {
+            "probe_b": "sensor.tag_distance_to_old_b"}
+
+        env.world.advance(5)
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200, body
+        assert env.mgr.run["recorder"].sensor_ids.get("sensor.tag_distance_to_old_b") == "probe_b"
+        await env.mgr.task
+        summary = env.stored()["runs"][0]
+        assert summary["unlinked"] == [] and summary["misread"] == []
+        raw = await env.mgr.async_read_raw(summary["id"])
+        assert raw["header"]["relinked"] == {"probe_b": "sensor.tag_distance_to_old_b"}
+        assert raw["header"]["unlinked"] == []
+        assert "aa:bb" not in json.dumps(raw).lower()
+    asyncio.run(main())
+
+
 async def _warnings(env):
     status, res = await env.post("preflight", tracker=TRACKER)
     assert status == 200 and res["ok"] is True, res

@@ -39,6 +39,7 @@ from homeassistant.core import Context, HassJob
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
+from . import links as links_mod
 from . import survey_core as core
 from .access import is_admin
 from .calibration import (
@@ -461,6 +462,14 @@ def link_warning(link):
             "trackers have one). Reloading Bermuda may add it.")
 
 
+def relinked_note(tracker, receiver, sensor):
+    """The panel's note for a receiver read through its probe's identity."""
+    return (f"{receiver}: Bermuda kept this probe's old name in the tag's sensor ({sensor}), "
+            "so BPS reads that one, matched by the probe's identity, and the receiver counts. "
+            f"Renaming it to sensor.{tracker}_distance_to_{receiver} in Settings > Entities "
+            "makes the names agree.")
+
+
 def _split_links(links):
     """Receiver names from receiver_links findings (or a run header's record
     of them): (left out of the solve, read with another probe's distances).
@@ -653,15 +662,16 @@ class InputLog:
     """The tracking loop's solver inputs for one tracker, one entry per cycle,
     as update_receiver_radii read them (see its capture): per receiver the
     distance in metres before the correction and the trim, the reading's age
-    and the correction; per cycle the trim factor, the tracker height and the
-    reading age limit. Kept in arrays: a long run is thousands of cycles of
+    and the correction; per cycle the trim factor, the tracker height, the
+    reading age limit and the receivers read through another sensor than the
+    one named after them (links.py). Kept in arrays: a long run is thousands of cycles of
     twenty-odd readings, and Python floats in lists would cost ten times the
     memory."""
 
     def __init__(self):
         self.receivers = []        # index -> placed receiver entity_id
         self._index = {}
-        self.settings = []         # distinct (trim, height, max_age), by id
+        self.settings = []         # distinct (trim, height, max_age, via), by id
         self._settings_index = {}
         # (t, settings id, receiver indexes 'H', metres 'd', age 'd' (nan =
         # unknown), correction 'd')
@@ -676,7 +686,8 @@ class InputLog:
         try:
             t = float(cycle["t"])
             key = (float(cycle["trim"]), float(cycle["h"]),
-                   float(cycle["max_age"]) if cycle.get("max_age") else None)
+                   float(cycle["max_age"]) if cycle.get("max_age") else None,
+                   tuple(sorted((str(r), str(e)) for r, e in (cycle.get("via") or {}).items())))
             sid = self._settings_index.get(key)
             if sid is None:
                 sid = self._settings_index[key] = len(self.settings)
@@ -700,8 +711,9 @@ class InputLog:
     def encode(self, keep=lambda t: True):
         """The cycles `keep` accepts, ready for the run file:
         {"version", "receivers": [entity_id...], "cycles": [{"t", "d": [[receiver
-        index, metres, age s], ...], "settings"?: {...}, "corrections"?: [[receiver
-        index, factor], ...]}]}. Settings and corrections appear on the first
+        index, metres, age s], ...], "settings"?: {"trim", "tracker_height",
+        "max_age", "via"?: {receiver: sensor}}, "corrections"?: [[receiver index,
+        factor], ...]}]}. Settings and corrections appear on the first
         cycle kept and again only when they change."""
         out, last_sid, last_corr = [], None, {}
         for t, sid, idx, metres, ages, corr in self.cycles:
@@ -712,9 +724,11 @@ class InputLog:
             entry = {"t": t,
                      "d": [[i, _rounded(m, 4), _rounded(a, 3)] for i, m, a in zip(idx, metres, ages)]}
             if sid != last_sid:
-                trim, height, max_age = self.settings[sid]
+                trim, height, max_age, via = self.settings[sid]
                 entry["settings"] = {"trim": round(trim, 6), "tracker_height": round(height, 3),
                                      "max_age": max_age}
+                if via:   # receivers read through their probe's identity (links.py)
+                    entry["settings"]["via"] = dict(via)
                 last_sid = sid
             changed = []
             for i, c in zip(idx, corr):
@@ -1551,13 +1565,21 @@ class SurveyManager:
         except Exception as e:  # noqa: BLE001 - a check that can't run refuses nothing
             _LOGGER.debug("Robot survey: could not check the tag's receiver links: %s", e)
             links = []
+        # Receivers whose probe was renamed after Bermuda made the tag's
+        # sensors count all the same: the tracking loop reads the sensor for
+        # that probe whatever it is called (links.py). Worked out afresh here,
+        # so the run and the loop agree from its first second.
+        links_mod.refresh_identity_links(self.hass)
+        relinked = dict(links_mod.linked_sensors(self.hass, tracker))
+        links = [f for f in links if f.get("receiver") not in relinked]
         warnings = [link_warning(finding) for finding in links]
+        notes += [relinked_note(tracker, rx, eid) for rx, eid in sorted(relinked.items())]
         if targets:
             minutes = len(targets) * (dwell + 90) / 60.0
             notes.append(f"{len(targets)} spot(s), about {minutes:.0f} minutes, then back to the dock.")
         prepared = SimpleNamespace(link=link, opts=opts, targets=targets, snap=snap, reg=reg,
                                    plan=plan, tracker=tracker, vacuum=vacuum, entities=entities,
-                                   links=links)
+                                   links=links, relinked=relinked)
         return problems, warnings, notes, prepared
 
     async def _act_preflight(self, body, context):
@@ -1623,6 +1645,11 @@ class SurveyManager:
                 raise SurveyError(f"Not starting: {problem}", problems=[problem])
             start_hash = core.corrections_hash(snap)
             sensors = {eid: rx for eid, (_t, rx) in bermuda_distance_sensors(hass, tracker).items()}
+            # A relinked receiver's samples come from the sensor BPS reads for
+            # it; the one named after it is another probe's, if it exists.
+            for rx, eid in prep.relinked.items():
+                sensors.pop(f"sensor.{tracker}_distance_to_{rx}", None)
+                sensors[eid] = rx
             header = {
                 "type": "stops-header", "started": started, "run_id": run_id, "source": "bps-panel",
                 "floor": reg["floor"], "robot": prep.vacuum, "tracker": tracker, "registration": reg,
@@ -1636,6 +1663,9 @@ class SurveyManager:
                 "unlinked": [{"receiver": f["receiver"], "kind": f["kind"],
                               "sensor": f.get("sensor"), "live": bool(f.get("live"))}
                              for f in prep.links],
+                # Receivers read through the sensor Bermuda made for their probe
+                # under another name: {receiver: sensor} (links.py).
+                "relinked": dict(prep.relinked),
             }
             recorder = SurveyRecorder(hass, tracker, sensors, **self.recorder_options)
             run = {

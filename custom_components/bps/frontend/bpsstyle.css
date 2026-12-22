@@ -3272,6 +3272,7 @@ select.bps-input { cursor: pointer; }
 .bps-debug-reading.is-unavailable { background: hsl(12 88% 53% / 0.22); color: hsl(12 85% 55%); }
 .bps-debug-reading.is-unavailable .bps-debug-val { background: hsl(12 88% 53% / 0.18); }
 .bps-debug-dev { opacity: 0.85; }
+.bps-debug-via { font-size: 0.85em; font-style: italic; opacity: 0.75; }
 .bps-debug-val { font-weight: 700; padding: 0 5px; border-radius: 4px; background: hsl(var(--background) / 0.6); }
 .bps-debug-subtitle { margin: 18px 0 8px; font-size: 13px; }
 .bps-debug-help { margin-top: 12px; color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.5; }

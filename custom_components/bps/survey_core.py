@@ -1136,6 +1136,83 @@ def receiver_links(tracker, receivers, sensors):
     return out
 
 
+def identity_links(tracker, receivers, sensors):
+    """{placed receiver: sensor entity id} for the receivers whose distance to
+    `tracker` BPS should read from a sensor other than
+    sensor.<tracker>_distance_to_<receiver>: see identity_links_all."""
+    return identity_links_all(receivers, sensors).get(tracker, {})
+
+
+def identity_links_all(receivers, sensors):
+    """{tracker: {placed receiver: sensor entity id}}: for each tracker, the
+    receivers whose distance BPS should read from a sensor other than
+    sensor.<tracker>_distance_to_<receiver>, because that one is missing or
+    belongs to another probe, while the tracker's sensor for the receiver's
+    own probe goes by another name (the probe was renamed after Bermuda made
+    it). `sensors` as for receiver_links; trackers with nothing to relink are
+    left out.
+
+    Only where the evidence is unambiguous, so a guess never moves a distance
+    to the wrong place on the map:
+    - the receiver's probe is the ONE scanner key that other trackers' working
+      sensors named after the receiver carry (the tracker's own device, and so
+      its _unfiltered twin, doesn't vote);
+    - the tracker's sensor named after the receiver is missing, or carries
+      another scanner key (one with no key can't be judged: left alone);
+    - exactly one of the tracker's own sensors carries that key, enabled and
+      provided right now, and it isn't named after another placed receiver;
+    - no other receiver claims the same sensor.
+    Everything else (disabled sensors, offline probes, a receiver no other
+    tracker agrees on) stays as receiver_links reports it. One pass over the
+    sensors, so every tracker at once costs about what one does."""
+    def working(s):
+        return s.get("live", True) is not False and not s.get("disabled_by")
+
+    placed = list(dict.fromkeys(r for r in receivers or () if isinstance(r, str) and r))
+    placed_set = set(placed)
+    if not placed:
+        return {}
+    by_tracker, votes = {}, {}
+    for s in sensors or ():
+        eid = s.get("entity_id") if isinstance(s, dict) else None
+        if not (isinstance(eid, str) and eid.startswith("sensor.") and "_distance_to_" in eid):
+            continue
+        tracker, slug = eid[len("sensor."):].split("_distance_to_", 1)
+        by_tracker.setdefault(tracker, {})[slug] = s
+        if slug in placed_set and s.get("scanner") and working(s):
+            votes.setdefault(slug, []).append((tracker, s.get("device"), s["scanner"]))
+
+    out = {}
+    for tracker, own in by_tracker.items():
+        own_devices = {s.get("device") for s in own.values() if s.get("device")}
+        own_by_key = {}
+        for slug, c in own.items():
+            if c.get("scanner") and working(c):
+                own_by_key.setdefault(c["scanner"], []).append(slug)
+        found = {}
+        for rx in placed:
+            keys = {k for t, d, k in votes.get(rx, ())
+                    if t != tracker and d not in own_devices}
+            if len(keys) != 1:
+                continue
+            key = next(iter(keys))
+            current = own.get(rx)
+            if current is not None and (not current.get("scanner")
+                                        or current.get("scanner") == key):
+                continue
+            cands = [slug for slug in own_by_key.get(key, ())
+                     if slug != rx and slug not in placed_set]
+            if len(cands) == 1:
+                found[rx] = f"sensor.{tracker}_distance_to_{cands[0]}"
+        claimed = {}
+        for rx, eid in found.items():
+            claimed.setdefault(eid, []).append(rx)
+        found = {rx: eid for rx, eid in found.items() if len(claimed[eid]) == 1}
+        if found:
+            out[tracker] = found
+    return out
+
+
 def stop_from_reads(read_a, read_b, max_move_m=STOP_MAX_MOVE_M):
     """(truth_mm, moved_m, valid) from the robot's position at both ends of a
     stop, in its own millimetres. A robot that moved more than max_move_m in
