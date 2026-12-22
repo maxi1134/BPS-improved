@@ -5104,14 +5104,16 @@ document.addEventListener('DOMContentLoaded', async () => {
                         else if (st.toLowerCase() === "unavailable") { cls = "is-unavailable"; val = st; }
                         else { cls = "is-silent"; val = st === "" ? "—" : st; }
                         // Read through the probe's identity: Bermuda kept the
-                        // probe's old name in this device's sensor.
+                        // probe's old name in this device's sensor, or (replaced)
+                        // the one named after the receiver is an old board's.
                         const linked = s.via === "identity";
-                        const title = linked
-                            ? "Read from " + s.entity_id + ": Bermuda kept this probe's old name in that sensor, BPS matched it by the probe's identity"
-                            : s.entity_id;
+                        const title = !linked ? s.entity_id
+                            : s.replaced
+                                ? "Read from " + s.entity_id + ": the sensor named after this receiver is another board's (an old or replaced one), BPS matched this one by the probe's identity"
+                                : "Read from " + s.entity_id + ": Bermuda kept this probe's old name in that sensor, BPS matched it by the probe's identity";
                         return '<span class="bps-debug-reading ' + cls + '" title="' + escHtml(title) + '">'
                             + '<span class="bps-debug-dev">' + escHtml(s.device) + '</span>'
-                            + (linked ? '<span class="bps-debug-via">old name</span>' : '')
+                            + (linked ? '<span class="bps-debug-via">' + (s.replaced ? "new board" : "old name") + '</span>' : '')
                             + '<span class="bps-debug-val">' + escHtml(val) + '</span></span>';
                     }).join("") + '</div>';
                 }

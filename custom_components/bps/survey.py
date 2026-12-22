@@ -462,12 +462,20 @@ def link_warning(link):
             "trackers have one). Reloading Bermuda may add it.")
 
 
-def relinked_note(tracker, receiver, sensor):
-    """The panel's note for a receiver read through its probe's identity."""
+def relinked_note(tracker, receiver, sensor, taken=False):
+    """The panel's note for a receiver read through its probe's identity.
+    taken: sensor.<tracker>_distance_to_<receiver> exists (another board's,
+    an old or replaced one): it has to go before the names can agree."""
+    expected = f"sensor.{tracker}_distance_to_{receiver}"
+    if taken:
+        return (f"{receiver}: the tag's {expected} is another board's (an old or replaced one), "
+                f"so BPS reads {sensor}, the sensor for the probe the other trackers hear at "
+                f"{receiver}, matched by its identity, and the receiver counts. To make the "
+                f"names agree, delete or rename {expected} in Settings > Entities first, then "
+                f"rename {sensor} to {expected}.")
     return (f"{receiver}: Bermuda kept this probe's old name in the tag's sensor ({sensor}), "
             "so BPS reads that one, matched by the probe's identity, and the receiver counts. "
-            f"Renaming it to sensor.{tracker}_distance_to_{receiver} in Settings > Entities "
-            "makes the names agree.")
+            f"Renaming it to {expected} in Settings > Entities makes the names agree.")
 
 
 def _split_links(links):
@@ -1623,12 +1631,14 @@ class SurveyManager:
         # Receivers BPS never hears this tag through: the run measures BPS
         # without them, which no other tracker may share. Not a refusal -
         # that is how BPS tracks the tag today - but worth knowing first.
+        entries = []
         try:
-            links = core.receiver_links(tracker, placed_receivers(snap),
-                                        bermuda_distance_entries(self.hass))
+            entries = bermuda_distance_entries(self.hass)
+            links = core.receiver_links(tracker, placed_receivers(snap), entries)
         except Exception as e:  # noqa: BLE001 - a check that can't run refuses nothing
             _LOGGER.debug("Robot survey: could not check the tag's receiver links: %s", e)
             links = []
+        registered = {e.get("entity_id") for e in entries}
         # Receivers whose probe was renamed after Bermuda made the tag's
         # sensors count all the same: the tracking loop reads the sensor for
         # that probe whatever it is called (links.py). Worked out afresh here,
@@ -1637,7 +1647,9 @@ class SurveyManager:
         relinked = dict(links_mod.linked_sensors(self.hass, tracker))
         links = [f for f in links if f.get("receiver") not in relinked]
         warnings = [link_warning(finding) for finding in links]
-        notes += [relinked_note(tracker, rx, eid) for rx, eid in sorted(relinked.items())]
+        notes += [relinked_note(tracker, rx, eid,
+                                taken=f"sensor.{tracker}_distance_to_{rx}" in registered)
+                  for rx, eid in sorted(relinked.items())]
         if targets:
             minutes = len(targets) * (dwell + 90) / 60.0
             notes.append(f"{len(targets)} spot(s), about {minutes:.0f} minutes, then back to the dock.")

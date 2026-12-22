@@ -1829,7 +1829,7 @@ def test_a_timed_out_leg_whose_read_never_comes_back():
     assert reason == "couldn't read where it stopped"
 
 
-def _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=1):
+def _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=1, linking=None):
     import argparse
     layout = {"floor": [
         {"name": "F", "scale": 0.04, "zones": [],
@@ -1875,6 +1875,7 @@ def _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=1):
         return [], []
     monkeypatch.setattr(ev, "survey_preflight", preflight)
     monkeypatch.setattr(ev, "_get", lambda url, tok: [{"ent": "tag"}] if url.endswith("/cords")
+                        else (linking or {"placed": []}) if url.endswith("/scanner_linking")
                         else states)
     monkeypatch.setattr("builtins.input", lambda prompt="": "no")
     args = argparse.Namespace(url="http://ha", reg=str(tmp_path / "reg.json"),
@@ -1900,6 +1901,66 @@ def test_cli_drive_warns_about_unheard_receivers_and_retries_the_dock_read(tmp_p
     rc, out = _cli_drive(tmp_path, monkeypatch, capsys, states, fail_reads=2)
     assert rc == 1 and "couldn't read the robot's position when starting (2 tries)" in out.err
     assert "About to drive" not in out.out
+
+
+def test_cli_drive_counts_a_receiver_bps_reads_through_its_probes_identity(tmp_path, monkeypatch,
+                                                                          capsys):
+    # The tag's rx_a sensor kept the probe's old name; BPS 2.6.0 reads it.
+    states = [{"entity_id": "sensor.tag_distance_to_old_a", "attributes": {}},
+              {"entity_id": "sensor.tag_distance_to_rx_b", "attributes": {}},
+              {"entity_id": "sensor.phone_distance_to_rx_a", "attributes": {}}]
+    linking = {"placed": [{"entity_id": "rx_a", "sensors": [
+        {"device": "phone", "entity_id": "sensor.phone_distance_to_rx_a", "state": "3.0"},
+        {"device": "tag", "entity_id": "sensor.tag_distance_to_old_a", "via": "identity",
+         "replaced": False, "state": "2.0"}]}]}
+    rc, out = _cli_drive(tmp_path, monkeypatch, capsys, states, linking=linking)
+    assert not [line for line in out.out.splitlines() if line.startswith("warning:")], out.out
+    assert "note: rx_a: BPS reads sensor.tag_distance_to_old_a for it" in out.out, out.out
+
+
+def test_the_recorder_samples_what_bps_reads():
+    sensors = {"sensor.tag_distance_to_salon": ("tag", "salon"),
+               "sensor.tag_distance_to_salon_2": ("tag", "salon_2"),
+               "sensor.tag_distance_to_hall": ("tag", "hall")}
+    links_ = {"tag": {"salon": "sensor.tag_distance_to_salon_2"},
+              "phone": {"hall": "sensor.phone_distance_to_old_hall"}}   # not recorded
+    assert ev._apply_identity_links(sensors, links_) == {
+        "sensor.tag_distance_to_salon_2": ("tag", "salon"),
+        "sensor.tag_distance_to_hall": ("tag", "hall")}
+    assert ev._apply_identity_links(sensors, {}) == sensors
+
+
+def test_the_recorder_opens_on_the_sensors_bps_reads(tmp_path, monkeypatch):
+    states = [{"entity_id": "sensor.tag_distance_to_salon", "attributes": {}},
+              {"entity_id": "sensor.tag_distance_to_salon_2", "attributes": {}}]
+    view = {"placed": [{"entity_id": "salon", "sensors": [
+        {"device": "tag", "entity_id": "sensor.tag_distance_to_salon_2", "via": "identity"}]}]}
+    monkeypatch.setattr(ev, "_fetch_scales", lambda b, t: {})
+    monkeypatch.setattr(ev, "_fetch_layout", lambda b, t: {"floor": []})
+    monkeypatch.setattr(ev, "_get", lambda url, tok: view if url.endswith("/scanner_linking")
+                        else states)
+    rec = ev.Recorder("http://ha", "t", str(tmp_path / "r.jsonl"), 1.0, ["tag"], offset=0.0).open()
+    try:
+        assert rec.sensors == {"sensor.tag_distance_to_salon_2": ("tag", "salon")}
+    finally:
+        rec.fh.close()
+
+
+def test_identity_links_from_the_debug_view(monkeypatch):
+    view = {"placed": [
+        {"entity_id": "salon", "sensors": [
+            {"device": "tag", "entity_id": "sensor.tag_distance_to_salon_2", "via": "identity"},
+            {"device": "phone", "entity_id": "sensor.phone_distance_to_salon"}]},
+        {"entity_id": "hall", "sensors": "junk"}, "junk"]}
+    monkeypatch.setattr(ev, "_get", lambda url, tok: view)
+    assert ev._identity_links("http://ha", "t") == {"tag": {"salon": "sensor.tag_distance_to_salon_2"}}
+
+    def broken(url, tok):
+        raise OSError("no route")
+    monkeypatch.setattr(ev, "_get", broken)
+    assert ev._identity_links("http://ha", "t") == {}
+    monkeypatch.setattr(ev, "_get", lambda url, tok: None)       # an older BPS: 404
+    assert ev._identity_links("http://ha", "t") == {}
 
 
 def test_read_position_watches_the_status_its_caller_allows():

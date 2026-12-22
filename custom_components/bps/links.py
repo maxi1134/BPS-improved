@@ -30,6 +30,7 @@ _LOGGER = logging.getLogger(__name__)
 REFRESH_INTERVAL = 60.0      # s, a refresh with nothing changed
 REFRESH_MIN_GAP = 5.0        # s, between refreshes when something did
 _STATE_KEY = "_identity_links_state"
+_NEVER = object()            # no layout refreshed against yet
 
 
 def _bucket(hass):
@@ -62,10 +63,25 @@ def loop_receivers(layout):
     return list(dict.fromkeys(out))
 
 
+def placed_anywhere(layout):
+    """Every floor's receivers, scaled or not."""
+    out = []
+    floors = layout.get("floor") if isinstance(layout, dict) else None
+    for floor in floors or ():
+        for receiver in (floor.get("receivers") if isinstance(floor, dict) else None) or ():
+            rid = receiver.get("entity_id") if isinstance(receiver, dict) else None
+            if isinstance(rid, str) and rid:
+                out.append(rid)
+    return out
+
+
 def compute_identity_links(layout, sensors):
     """{tracker: {receiver: sensor}} for every tracker with a Bermuda distance
-    sensor (enabled or not). `sensors` as survey_core.receiver_links takes them."""
-    return core.identity_links_all(loop_receivers(layout), sensors)
+    sensor (enabled or not). `sensors` as survey_core.receiver_links takes them.
+    A receiver placed on a floor with no scale isn't read, but its sensor is
+    still never taken for another receiver."""
+    return core.identity_links_all(loop_receivers(layout), sensors,
+                                   also_placed=placed_anywhere(layout))
 
 
 def mark_dirty(hass):
@@ -84,7 +100,9 @@ def refresh_due(hass, now=None):
     st = bucket.get(_STATE_KEY) or {}
     now = time.time() if now is None else now
     since = now - st.get("at", float("-inf"))
-    if st.get("layout_id") != id(bucket.get("layout")) or st.get("dirty"):
+    # The layout object itself, not its id(): a saved layout replaces the
+    # dict, and a freed dict's address can come back for the next one.
+    if st.get("layout", _NEVER) is not bucket.get("layout") or st.get("dirty"):
         return since >= REFRESH_MIN_GAP
     return since >= REFRESH_INTERVAL
 
@@ -98,7 +116,7 @@ def refresh_identity_links(hass, now=None):
         return None
     layout = bucket.get("layout")
     bucket[_STATE_KEY] = {"at": time.time() if now is None else now,
-                          "layout_id": id(layout), "dirty": False}
+                          "layout": layout, "dirty": False}
     try:
         from .survey import bermuda_distance_entries   # survey imports this module
         links = compute_identity_links(layout, bermuda_distance_entries(hass))

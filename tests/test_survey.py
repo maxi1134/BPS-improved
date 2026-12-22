@@ -23,6 +23,7 @@ from bps import calibration as cal_mod
 from bps.const import SURVEY_CAPTURE_KEY
 from bps import survey
 from bps import survey_core as core
+from bps import links as links_mod
 from conftest import make_hass
 from homeassistant.helpers import entity_registry as er
 
@@ -1172,6 +1173,51 @@ def test_a_renamed_probe_counts_and_the_run_reads_its_old_name_sensor(tmp_path, 
     asyncio.run(main())
 
 
+def test_a_replaced_board_counts_and_the_note_says_how_to_tidy_up(tmp_path, monkeypatch):
+    """probe_b got a new board: the tag's probe_b sensor is the old board's,
+    still answering under another name now, and probe_b_2 is the new one's.
+    BPS reads probe_b_2; the run samples it as probe_b and never the old
+    board's; the note says the old sensor has to go before the rename. Only
+    the run's tracker's links count (the phone's are its own)."""
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.registry.entities
+        reg["sensor.tag_distance_to_probe_b"] = _bermuda(
+            "sensor.tag_distance_to_probe_b", "tagdev_aa:bb:cc:00:00:09_range", "Distance to spare")
+        reg["sensor.tag_distance_to_probe_b_2"] = _bermuda(
+            "sensor.tag_distance_to_probe_b_2", "tagdev_aa:bb:cc:00:00:02_range", "Distance to probe b")
+        reg["sensor.phone_distance_to_probe_b"] = _bermuda(
+            "sensor.phone_distance_to_probe_b", "phonedev_aa:bb:cc:00:00:02_range", "Distance to probe b")
+        env.hass.states.set("sensor.tag_distance_to_probe_b", "7.0", unit_of_measurement="m")
+        env.hass.states.set("sensor.tag_distance_to_probe_b_2", "2.0", unit_of_measurement="m")
+        env.hass.states.set("sensor.phone_distance_to_probe_b", "4.0", unit_of_measurement="m")
+        real = links_mod.compute_identity_links
+
+        def with_the_phones(layout, sensors):
+            return {**real(layout, sensors), "phone": {"probe_a": "sensor.phone_distance_to_x"}}
+        monkeypatch.setattr(links_mod, "compute_identity_links", with_the_phones)
+        status, res = await env.post("preflight", tracker=TRACKER)
+        assert status == 200 and res["ok"] is True and res["warnings"] == [], res
+        [note] = [n for n in res["notes"] if n.startswith("probe_b:")]
+        assert f"delete or rename sensor.{TRACKER}_distance_to_probe_b in Settings > Entities " \
+            f"first, then rename sensor.{TRACKER}_distance_to_probe_b_2" in note, note
+        assert not [n for n in res["notes"] if n.startswith("probe_a:")]
+
+        env.world.advance(5)
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200, body
+        sensor_ids = env.mgr.run["recorder"].sensor_ids
+        assert sensor_ids.get(f"sensor.{TRACKER}_distance_to_probe_b_2") == "probe_b"
+        assert f"sensor.{TRACKER}_distance_to_probe_b" not in sensor_ids
+        await env.mgr.task
+        raw = await env.mgr.async_read_raw(env.stored()["runs"][0]["id"])
+        assert raw["header"]["relinked"] == {"probe_b": f"sensor.{TRACKER}_distance_to_probe_b_2"}
+        assert "aa:bb" not in json.dumps(raw).lower()
+    asyncio.run(main())
+
+
 async def _warnings(env):
     status, res = await env.post("preflight", tracker=TRACKER)
     assert status == 200 and res["ok"] is True, res
@@ -1652,9 +1698,11 @@ def test_unload_stops_the_survey_before_anything_else(monkeypatch):
     monkeypatch.setattr(bps, "flush_position_history", flush)
     hass = make_hass()
     hass.data["bps_state_listener_unsub"] = lambda: calls.append("listener")
+    hass.data["bps_links_listener_unsub"] = lambda: calls.append("links")
     with pytest.raises(Done):
         asyncio.run(bps.async_unload_entry(hass, types.SimpleNamespace(entry_id="e1")))
-    assert calls == ["survey", "listener", "history", "cleanup"]
+    assert calls == ["survey", "listener", "links", "history", "cleanup"]
+    assert "bps_links_listener_unsub" not in hass.data
 
 
 def test_restart_recovery_marks_the_run_interrupted_and_offers_home(tmp_path, monkeypatch):

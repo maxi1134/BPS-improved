@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import time
+import unicodedata
 
 
 # --------------------------------------------------------------------------- #
@@ -1143,63 +1144,123 @@ def identity_links(tracker, receivers, sensors):
     return identity_links_all(receivers, sensors).get(tracker, {})
 
 
-def identity_links_all(receivers, sensors):
+def _fold_label(name):
+    """A scanner name (or a receiver slug) folded for comparing the two: as
+    _norm_name, with accents dropped the way Home Assistant's slugify drops
+    them ("Entrée" and entree match). None when something non-ASCII is left
+    (slugify transliterates those its own way): such a name settles nothing."""
+    text = unicodedata.normalize("NFKD", str(name or ""))
+    out = _norm_name("".join(ch for ch in text if not unicodedata.combining(ch)))
+    return out if out and out.isascii() else None
+
+
+def _label_names(label, rx):
+    """Whether a sensor's scanner name `label` (_fold_label'd) is receiver
+    slug `rx`'s, or that name's second scanner (salon_2 for a second "Salon"):
+    True, False, or None when either can't be compared."""
+    if label is None:
+        return None
+    full = _fold_label(rx)
+    if full is None:
+        return None
+    base = rx.rsplit("_", 1)[0] if rx.rsplit("_", 1)[-1].isdigit() and "_" in rx else rx
+    return label in (full, _fold_label(base))
+
+
+def identity_links_all(receivers, sensors, also_placed=()):
     """{tracker: {placed receiver: sensor entity id}}: for each tracker, the
     receivers whose distance BPS should read from a sensor other than
     sensor.<tracker>_distance_to_<receiver>, because that one is missing or
     belongs to another probe, while the tracker's sensor for the receiver's
-    own probe goes by another name (the probe was renamed after Bermuda made
-    it). `sensors` as for receiver_links; trackers with nothing to relink are
-    left out.
+    own probe goes by another name (the probe was renamed, or its board
+    replaced, after Bermuda made it). `sensors` as for receiver_links;
+    `also_placed`: receivers placed where the loop doesn't read them (a floor
+    with no scale), never taken as another receiver's sensor. Trackers with
+    nothing to relink are left out.
 
-    Only where the evidence is unambiguous, so a guess never moves a distance
-    to the wrong place on the map:
+    Only where the evidence is unambiguous, since a wrong link puts another
+    probe's distance at the receiver, worse than none:
     - the receiver's probe is the ONE scanner key that other trackers' working
       sensors named after the receiver carry (the tracker's own device, and so
-      its _unfiltered twin, doesn't vote);
+      its _unfiltered twin, doesn't vote). Bermuda names every sensor of a
+      scanner after its current name, so when some sensor says a scanner is
+      called like the receiver now, a vote from a sensor whose name says its
+      scanner is called something else doesn't count: that sensor kept the
+      receiver's name from a probe that has since been renamed;
     - the tracker's sensor named after the receiver is missing, or carries
-      another scanner key (one with no key can't be judged: left alone);
+      another scanner key (one with no key can't be judged: left alone), and
+      it doesn't still say its scanner is the receiver's (two scanners with
+      one name: which is placed there is anyone's guess) unless it is dead
+      (the old board of a replaced one). Where its name says nothing, it is
+      left alone too if other trackers hear its probe under a name of its own
+      (nothing then says which naming is current);
     - exactly one of the tracker's own sensors carries that key, enabled and
       provided right now, and it isn't named after another placed receiver;
+    - the tracker's sensors are one Bermuda device's (two devices with one
+      name share a slug: never mix their distances);
     - no other receiver claims the same sensor.
     Everything else (disabled sensors, offline probes, a receiver no other
-    tracker agrees on) stays as receiver_links reports it. One pass over the
-    sensors, so every tracker at once costs about what one does."""
+    tracker agrees on) stays as receiver_links reports it."""
     def working(s):
         return s.get("live", True) is not False and not s.get("disabled_by")
 
     placed = list(dict.fromkeys(r for r in receivers or () if isinstance(r, str) and r))
-    placed_set = set(placed)
     if not placed:
         return {}
-    by_tracker, votes = {}, {}
+    placed_set = set(placed) | {r for r in also_placed or () if isinstance(r, str) and r}
+    by_tracker, votes, labels, elsewhere = {}, {}, {}, {}
     for s in sensors or ():
         eid = s.get("entity_id") if isinstance(s, dict) else None
         if not (isinstance(eid, str) and eid.startswith("sensor.") and "_distance_to_" in eid):
             continue
         tracker, slug = eid[len("sensor."):].split("_distance_to_", 1)
         by_tracker.setdefault(tracker, {})[slug] = s
-        if slug in placed_set and s.get("scanner") and working(s):
-            votes.setdefault(slug, []).append((tracker, s.get("device"), s["scanner"]))
+        label = _fold_label(_scanner_label(s.get("name")))
+        labels[eid] = label
+        key = s.get("scanner")
+        if not key:
+            continue
+        if slug in placed_set:
+            if working(s):
+                votes.setdefault(slug, []).append((tracker, s.get("device"), key, label))
+        else:
+            # Which devices know this probe under a name no receiver has.
+            elsewhere.setdefault(key, set()).add(s.get("device"))
+    current_names = {rx for rx in placed
+                     if any(_label_names(lab, rx) for lab in labels.values())}
+    # {receiver: {scanner key: [(tracker, device)]}}, from the votes that count.
+    agg = {}
+    for rx, found in votes.items():
+        for tracker, device, key, label in found:
+            if rx in current_names and _label_names(label, rx) is False:
+                continue
+            agg.setdefault(rx, {}).setdefault(key, []).append((tracker, device))
 
     out = {}
     for tracker, own in by_tracker.items():
         own_devices = {s.get("device") for s in own.values() if s.get("device")}
+        if len(own_devices) > 1:
+            continue
         own_by_key = {}
         for slug, c in own.items():
             if c.get("scanner") and working(c):
                 own_by_key.setdefault(c["scanner"], []).append(slug)
         found = {}
         for rx in placed:
-            keys = {k for t, d, k in votes.get(rx, ())
-                    if t != tracker and d not in own_devices}
+            keys = [k for k, voters in agg.get(rx, {}).items()
+                    if any(t != tracker and d not in own_devices for t, d in voters)]
             if len(keys) != 1:
                 continue
-            key = next(iter(keys))
+            key = keys[0]
             current = own.get(rx)
-            if current is not None and (not current.get("scanner")
-                                        or current.get("scanner") == key):
-                continue
+            if current is not None:
+                if not current.get("scanner") or current.get("scanner") == key:
+                    continue
+                says = _label_names(labels.get(f"sensor.{tracker}_distance_to_{rx}"), rx)
+                if says and current.get("live", True) is not False:
+                    continue
+                if says is None and elsewhere.get(current["scanner"], set()) - own_devices:
+                    continue
             cands = [slug for slug in own_by_key.get(key, ())
                      if slug != rx and slug not in placed_set]
             if len(cands) == 1:

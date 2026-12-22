@@ -306,6 +306,40 @@ def _distance_sensor_ids(states, prefixes):
     return out
 
 
+def _identity_links(base, token):
+    """{tracker: {receiver: sensor entity id}}: the receivers BPS (2.6.0 on)
+    reads through their probe's identity instead of the sensor named after
+    them, from its Debugging tab's view. {} when it can't tell (an older BPS,
+    trouble): the names are what it reads then."""
+    try:
+        view = _get(base + "/api/bps/scanner_linking", token) or {}
+    except Exception:  # noqa: BLE001 - only ever a refinement
+        return {}
+    out = {}
+    for row in (view.get("placed") if isinstance(view, dict) else None) or ():
+        rx = row.get("entity_id") if isinstance(row, dict) else None
+        for s in (row.get("sensors") if isinstance(row, dict) else None) or ():
+            if isinstance(s, dict) and s.get("via") == "identity" and isinstance(rx, str) \
+                    and isinstance(s.get("device"), str) and isinstance(s.get("entity_id"), str):
+                out.setdefault(s["device"], {})[rx] = s["entity_id"]
+    return out
+
+
+def _apply_identity_links(sensors, links):
+    """_distance_sensor_ids' map with the receivers BPS reads through their
+    probe's identity: the linked sensor's samples are the receiver's, and the
+    one named after the receiver (another probe's, if it exists) isn't read."""
+    out = dict(sensors)
+    trackers = {t for t, _r in out.values()}
+    for tracker, found in (links or {}).items():
+        if tracker not in trackers:
+            continue
+        for rx, eid in found.items():
+            out.pop(f"sensor.{tracker}_distance_to_{rx}", None)
+            out[eid] = (tracker, rx)
+    return out
+
+
 def _states_distance_entries(states):
     """Distance sensors from a /api/states listing, as receiver_links takes
     them. Enabled ones only (a disabled sensor has no state) and with no
@@ -388,6 +422,8 @@ class Recorder:
                                                     set(self.sensor_prefixes))
             except Exception as e:  # noqa: BLE001
                 print(f"warning: could not list entity states: {e}", file=sys.stderr)
+            # The sensors BPS itself reads for renamed or replaced probes.
+            self.sensors = _apply_identity_links(self.sensors, _identity_links(base, token))
             missing = set(self.sensor_prefixes) - {t for t, _r in self.sensors.values()}
             if missing:
                 print(f"warning: no Bermuda distance sensors found for {sorted(missing)} "
@@ -1361,6 +1397,13 @@ def cmd_survey_drive(args):
                                _states_distance_entries(_get(base + "/api/states", token)))
     except Exception:  # noqa: BLE001 - a check that can't run refuses nothing
         links = []
+    # Receivers BPS reads through their probe's identity count all the same
+    # (the REST states have no unique_id, so the check above can't see it).
+    relinked = _identity_links(base, token).get(args.tracker, {})
+    links = [f for f in links if f.get("receiver") not in relinked]
+    for rx, eid in sorted(relinked.items()):
+        notes.append(f"{rx}: BPS reads {eid} for it, matched by the probe's identity (the "
+                     "sensor named after it is missing or another board's); it counts.")
     for link_finding in links:
         print(f"warning: {_link_warning(link_finding)}")
     for n in notes:

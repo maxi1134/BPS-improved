@@ -777,11 +777,17 @@ after a receiver is missing (or is another probe's), and the tracker has exactly
 one working sensor for that receiver's probe under another name, BPS reads
 that one. It only does it when there's no doubt: the other trackers have to
 agree on which probe the receiver is, and a disabled sensor or an offline
-probe stays a warning, because there's nothing to read. **Check** then lists
-the receiver as a note instead of a warning, and the Debugging tab's
-**Receiver linking** marks the sensor it reads with *old name*. Renaming the
-sensor is still the tidy fix; it just doesn't cost you the receiver in the
-meantime. I replayed my second survey run with my three renamed probes read
+probe stays a warning, because there's nothing to read. When a name moved to
+another probe (a new board took over "Salon" while the old one lives on as
+"Shed"), Bermuda's names for the sensors say which probe is called what now,
+and BPS goes by them; where they can't tell, it leaves things as they are,
+since a wrong guess puts another probe's distance at the receiver. **Check**
+then lists the receiver as a note instead of a warning, and the Debugging
+tab's **Receiver linking** marks the sensor it reads with *old name* (or *new
+board*, when the sensor named after the receiver is an old board's). Renaming
+the sensor is still the tidy fix; it just doesn't cost you the receiver in the
+meantime. The command line's `survey drive` and `record --sensors` read the
+same sensors BPS does. I replayed my second survey run with my three renamed probes read
 this way: the tag's mean error went from 1.76 m to 1.02 m, and it landed in
 the right room at 16 of 18 spots instead of 11.
 
