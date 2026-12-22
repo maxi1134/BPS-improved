@@ -19,6 +19,7 @@ For the length of a run the survey holds auto calibration (see
 calibration.async_hold_auto_calibration), so every stop is scored under one
 set of corrections. It never touches the persisted auto-calibration flag.
 """
+import array
 import asyncio
 import collections
 import copy
@@ -45,7 +46,7 @@ from .calibration import (
     calibration_hold,
     release_auto_calibration_hold,
 )
-from .const import DOMAIN
+from .const import DOMAIN, SURVEY_CAPTURE_KEY
 from .storage import get_bps_data, load_survey, save_survey
 
 _LOGGER = logging.getLogger(__name__)
@@ -641,11 +642,100 @@ class HassRobotLink:
 # --------------------------------------------------------------------------- #
 # The recorder: BPS's fixes for the tag, in memory for the length of a run
 # --------------------------------------------------------------------------- #
+def _rounded(value, digits):
+    """A finite number rounded for the run file, else None."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        return None
+    return round(float(value), digits)
+
+
+class InputLog:
+    """The tracking loop's solver inputs for one tracker, one entry per cycle,
+    as update_receiver_radii read them (see its capture): per receiver the
+    distance in metres before the correction and the trim, the reading's age
+    and the correction; per cycle the trim factor, the tracker height and the
+    reading age limit. Kept in arrays: a long run is thousands of cycles of
+    twenty-odd readings, and Python floats in lists would cost ten times the
+    memory."""
+
+    def __init__(self):
+        self.receivers = []        # index -> placed receiver entity_id
+        self._index = {}
+        self.settings = []         # distinct (trim, height, max_age), by id
+        self._settings_index = {}
+        # (t, settings id, receiver indexes 'H', metres 'd', age 'd' (nan =
+        # unknown), correction 'd')
+        self.cycles = []
+
+    def __len__(self):
+        return len(self.cycles)
+
+    def add(self, cycle):
+        """One cycle from update_receiver_radii's capture. Anything malformed
+        is dropped, never raised: the caller is the tracking loop."""
+        try:
+            t = float(cycle["t"])
+            key = (float(cycle["trim"]), float(cycle["h"]),
+                   float(cycle["max_age"]) if cycle.get("max_age") else None)
+            sid = self._settings_index.get(key)
+            if sid is None:
+                sid = self._settings_index[key] = len(self.settings)
+                self.settings.append(key)
+            idx, metres, ages, corr = array.array("H"), array.array("d"), array.array("d"), array.array("d")
+            for rid, (m, age, c) in (cycle.get("readings") or {}).items():
+                i = self._index.get(rid)
+                if i is None:
+                    if len(self.receivers) >= 65535:
+                        continue
+                    i = self._index[rid] = len(self.receivers)
+                    self.receivers.append(rid)
+                idx.append(i)
+                metres.append(float(m))
+                ages.append(float("nan") if age is None else float(age))
+                corr.append(float(c))
+            self.cycles.append((t, sid, idx, metres, ages, corr))
+        except Exception as e:  # noqa: BLE001
+            _LOGGER.debug("Robot survey: a malformed input cycle was dropped: %s", e)
+
+    def encode(self, keep=lambda t: True):
+        """The cycles `keep` accepts, ready for the run file:
+        {"version", "receivers": [entity_id...], "cycles": [{"t", "d": [[receiver
+        index, metres, age s], ...], "settings"?: {...}, "corrections"?: [[receiver
+        index, factor], ...]}]}. Settings and corrections appear on the first
+        cycle kept and again only when they change."""
+        out, last_sid, last_corr = [], None, {}
+        for t, sid, idx, metres, ages, corr in self.cycles:
+            if not keep(t):
+                continue
+            # t unrounded: the Kalman step is time-based, and a replay at
+            # millisecond times already drifts the published fix.
+            entry = {"t": t,
+                     "d": [[i, _rounded(m, 4), _rounded(a, 3)] for i, m, a in zip(idx, metres, ages)]}
+            if sid != last_sid:
+                trim, height, max_age = self.settings[sid]
+                entry["settings"] = {"trim": round(trim, 6), "tracker_height": round(height, 3),
+                                     "max_age": max_age}
+                last_sid = sid
+            changed = []
+            for i, c in zip(idx, corr):
+                c = round(c, 6)
+                if last_corr.get(i) != c:
+                    last_corr[i] = c
+                    changed.append([i, c])
+            if changed:
+                entry["corrections"] = changed
+            out.append(entry)
+        return {"version": 1, "receivers": list(self.receivers), "cycles": out}
+
+
 class SurveyRecorder:
     """Samples BPS's published row for one tracker every second (a new fix
     is one whose `updated` changed) and its Bermuda distance sensors every 5 s
     - what the CLI's Recorder writes to a file, kept in memory instead. No
     locks: the tracking loop, this and the driver all run on the event loop.
+
+    While it runs it also receives the tracking loop's solver inputs for the
+    tracker every cycle (`inputs`, see InputLog), which the CLI can't see.
 
     wall/pause are seams for the tests' simulated time."""
 
@@ -655,7 +745,9 @@ class SurveyRecorder:
         self.tracker = tracker
         self.sensor_ids = dict(sensors)     # entity_id -> receiver
         self.fixes = []                     # {updated, cords, raw, floor, zone, rms_m, conf}
-        self.sensors = []                   # {receiver, t, value}
+        self.sensors = []                   # {receiver, t, value, updated}
+        self.inputs = InputLog()
+        self._capture = self.inputs.add     # one bound method: stop() compares it
         self._wall, self._pause = wall, pause
         self.interval, self.sensor_interval = interval, sensor_interval
         self._last_updated = None
@@ -663,6 +755,8 @@ class SurveyRecorder:
         self.task = None
 
     def start(self):
+        bucket = self.hass.data.setdefault(DOMAIN, {})
+        bucket.setdefault(SURVEY_CAPTURE_KEY, {})[self.tracker] = self._capture
         self.task = self.hass.async_create_background_task(self._run(), "bps robot survey recorder")
         return self
 
@@ -671,6 +765,10 @@ class SurveyRecorder:
         return self.task is not None and not self.task.done()
 
     def stop(self):
+        captures = (self.hass.data.get(DOMAIN) or {}).get(SURVEY_CAPTURE_KEY)
+        # Only our own: a later recorder for the same tracker keeps its hook.
+        if isinstance(captures, dict) and captures.get(self.tracker) is self._capture:
+            del captures[self.tracker]
         if self.task is not None and not self.task.done():
             self.task.cancel()
 
@@ -700,7 +798,10 @@ class SurveyRecorder:
                 # last_updated says little about "now" (as in the CLI).
                 value = core.sensor_metres({"state": st.state, "attributes": dict(st.attributes)})
                 if value is not None:
-                    self.sensors.append({"receiver": receiver, "t": now, "value": value})
+                    # `updated`: when the value last changed (HA's last_updated),
+                    # the age BPS's stale-reading gate goes by.
+                    self.sensors.append({"receiver": receiver, "t": now, "value": value,
+                                         "updated": _stamp(getattr(st, "last_updated", None))})
 
     async def _run(self):
         while True:
@@ -741,17 +842,29 @@ def _stop_entry(row, score=None, note=None):
     }
 
 
-def _raw_payload(run_id, header, stop_rows, tracker, fixes, sensors, scores, end, log):
-    """The run's raw data: every fix and distance reading within a stop's
-    window, so a run can be scored again (or differently) later."""
+def _stamp(when):
+    """A datetime's epoch seconds, or None."""
+    try:
+        return when.timestamp()
+    except (AttributeError, OSError, OverflowError, TypeError, ValueError):
+        return None
+
+
+def _raw_payload(run_id, header, stop_rows, tracker, fixes, sensors, scores, end, log,
+                 inputs=None):
+    """The run's raw data: every fix, distance reading and solver input cycle
+    within a stop's window, so a run can be scored again (or differently, or
+    re-solved exactly) later. Version 2 added `inputs` (InputLog.encode) and
+    the readings' `updated`."""
     windows = [(float(r["t0"]) - RAW_BEFORE_S, float(r["t1"]) + RAW_AFTER_S) for r in stop_rows]
 
     def inside(t):
         return any(lo <= t <= hi for lo, hi in windows)
     return _json_safe({
-        "version": 1, "id": run_id, "header": header, "stops": stop_rows,
+        "version": 2, "id": run_id, "header": header, "stops": stop_rows,
         "fixes": [{"ent": tracker, **f} for f in fixes if inside(f["updated"])],
         "sensors": [{"type": "sensor", "ent": tracker, **s} for s in sensors if inside(s["t"])],
+        "inputs": dict(inputs.encode(inside), ent=tracker) if inputs is not None else None,
         "scores": scores, "end": end, "log": log,
     })
 
@@ -1871,7 +1984,8 @@ class SurveyManager:
                    "corrections_hash": self._corrections_now(),
                    "changed_mid_run": run["changed_mid_run"]}
             payload = functools.partial(_raw_payload, run["id"], run["header"], list(run["stop_rows"]),
-                                        run["tracker"], fixes, sensors, result, end, list(run["log"]))
+                                        run["tracker"], fixes, sensors, result, end, list(run["log"]),
+                                        recorder.inputs)
             await self.hass.async_add_executor_job(self._write_raw, run["id"], payload)
             for old in dropped:
                 if isinstance(old, str) and _RUN_ID_RE.match(old):

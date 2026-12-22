@@ -49,7 +49,7 @@ from .storage import (
     migrate_legacy,
     save_bps_data,
 )
-from .const import ACCURACY_ENTITY_ID
+from .const import ACCURACY_ENTITY_ID, SURVEY_CAPTURE_KEY
 from .access import admin_only, is_admin
 from . import history as history_mod
 from .survey import BPSSurveyAPI, async_setup_survey, async_shutdown_survey
@@ -1091,15 +1091,47 @@ async def update_receiver_liveness(hass):
     dom["rl_offline"] = sorted(s for s in receivers if not is_online(s))
 
 
+def _state_distance_m(state):
+    """A Bermuda distance sensor's state in metres. Raises ValueError when the
+    state isn't a number (unavailable, unknown).
+
+    Bermuda's distance_to sensors can report in feet or meters, chosen per
+    entity. The floor scale and the calibration corrections are both in meters,
+    so normalize to meters first — otherwise a feet sensor reads ~3.28x too far
+    (treated as metres), inflating its circle and pulling the trilateration
+    toward it."""
+    distance = float(state.state)
+    unit = state.attributes.get("unit_of_measurement")
+    if unit in DistanceConverter.VALID_UNITS and unit != UnitOfLength.METERS:
+        distance = DistanceConverter.convert(distance, unit, UnitOfLength.METERS)
+    return distance
+
+
+def _survey_capture(hass, entity):
+    """The robot survey's per-cycle callback for this tracker, or None (almost
+    always: only the tag a running survey measures has one)."""
+    bucket = getattr(hass, "data", None)
+    bucket = bucket.get(DOMAIN) if isinstance(bucket, dict) else None
+    captures = bucket.get(SURVEY_CAPTURE_KEY) if isinstance(bucket, dict) else None
+    return captures.get(entity) if isinstance(captures, dict) else None
+
+
 async def update_receiver_radii(hass, eids):
     """Update receiver 'r' values (pixels) and raw 'distance' (meters) for an entity"""
     tracker_h = _tracker_height(eids["data"], eids["entity"])
     tracker_factor = _tracker_distance_factor(eids["data"], eids["entity"])
     max_age = _reading_max_age(eids["data"])
+    # A robot survey measuring this tracker gets the cycle's inputs as read:
+    # {receiver: (metres before correction and trim, age s or None, correction)},
+    # stale readings included, so a run can be replayed exactly later.
+    capture = _survey_capture(hass, eids["entity"])
+    captured = {} if capture is not None else None
     for floor in (f for f in eids["data"]["floor"] if f["scale"] is not None):
         for receiver in floor["receivers"]:
             entity_id = "sensor." + eids["entity"] + "_distance_to_" + receiver["entity_id"]
             rec_value = hass.states.get(entity_id)
+            if captured is not None and rec_value is not None:
+                _capture_reading(captured, receiver, rec_value)
             if rec_value is not None:
                 # Drop a STUCK reading: when a scanner stops hearing the
                 # tracker its distance sensor keeps the last value instead of
@@ -1116,16 +1148,7 @@ async def update_receiver_radii(hass, eids):
                     )
                     continue
                 try:
-                    distance = float(rec_value.state)
-                    # Bermuda's distance_to sensors can report in feet or
-                    # meters, chosen per entity. The floor scale and the
-                    # calibration corrections are both in meters, so normalize
-                    # to meters first — otherwise a feet sensor reads ~3.28x too
-                    # far (treated as metres), inflating its circle and pulling
-                    # the trilateration toward it.
-                    unit = rec_value.attributes.get("unit_of_measurement")
-                    if unit in DistanceConverter.VALID_UNITS and unit != UnitOfLength.METERS:
-                        distance = DistanceConverter.convert(distance, unit, UnitOfLength.METERS)
+                    distance = _state_distance_m(rec_value)   # metres, see there
                     # Per-receiver correction factor learned by the
                     # calibration (calibration.py); equivalent to a
                     # per-scanner RSSI offset in Bermuda's exponential model.
@@ -1187,6 +1210,30 @@ async def update_receiver_radii(hass, eids):
             else:
                 #_LOGGER.info(f"Entity had no value: {receiver['entity_id']}")
                 pass
+    if capture is not None:
+        try:
+            capture({"t": time.time(), "trim": tracker_factor, "h": tracker_h,
+                     "max_age": max_age, "readings": captured})
+        except Exception as e:  # noqa: BLE001 - a survey recording must never break tracking
+            _LOGGER.debug("Robot survey capture for %s failed: %s", eids["entity"], e)
+
+
+def _capture_reading(captured, receiver, state):
+    """One receiver's reading for the survey capture, as update_receiver_radii
+    reads it: metres before the correction and the trim, its age (None when
+    the state carries no usable time) and the correction that applies. A
+    receiver placed on two floors keeps its first floor's entry. Never raises."""
+    rid = receiver.get("entity_id")
+    if rid in captured:
+        return
+    try:
+        metres = _state_distance_m(state)
+        correction = receiver.get("correction")
+        if not (isinstance(correction, (int, float)) and correction > 0):
+            correction = 1.0
+        captured[rid] = (metres, _reading_age_secs(state), float(correction))
+    except Exception:  # noqa: BLE001 - not a number (or worse): nothing to keep
+        return
 
 async def update_trilateration_and_zone(hass, new_global_data, entity):
     """Trilateration with floor hypothesis competition, soft radius-jump

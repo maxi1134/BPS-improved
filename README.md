@@ -808,6 +808,13 @@ the right room; per receiver, how its readings compare with the true distance.
 **Download** saves the readings around each stop as JSON. The last 10 runs
 are kept.
 
+Since 2.5.1 the file also holds exactly what BPS's position math read for the
+tag, every second around each stop: each receiver's distance before its
+correction, how old that reading was, the corrections, the trim and the tag's
+height. That's what lets me replay a run later under other settings and know
+the answer is the one BPS would have given, not a guess from the 5-second
+sensor samples.
+
 Run the same plan again later: the spots keep their names, so you can compare
 runs spot by spot. Voila!
 
