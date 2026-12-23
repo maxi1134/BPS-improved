@@ -1023,11 +1023,13 @@ Assistant starts.
 If a run has already driven the plan, BPS plans again first, with the
 [new spots](#4-plan-the-spots) planner and the last plan's settings (spacing,
 per room, edge margin; the planner's defaults until you've planned once in
-2.8.0). That way every run adds places the calibration hasn't seen. The spots
-you switched off stay off: a new spot within a metre of one starts switched
-off. It only plans with the robot on its dock, once it has read where the dock
-is, so a robot out cleaning (or a Roborock map that won't load) isn't planned
-for at every look. Then it drives every spot, and step 7 takes it from there.
+2.8.0). That way every run adds places the calibration hasn't seen. The places
+you switched off stay off in the plans it makes by itself: it plans away from
+them, and a spot it still puts nearer than a metre to one starts switched off
+(switch it back on and that place is fine again). A plan you make in the panel
+starts with every spot on, as before. It only plans with the robot on its dock,
+once it has read where the dock is, so a robot out cleaning (or a Roborock map
+that won't load) isn't planned for at every look. Then it drives every spot, and step 7 takes it from there.
 If the start is refused after all (the battery, say), the new plan stays for
 the next one.
 

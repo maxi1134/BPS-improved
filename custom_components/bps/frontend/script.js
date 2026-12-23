@@ -6483,8 +6483,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     let surveyStatus = null;       // last status from GET or any POST
     let surveySchedChain = Promise.resolve();   // the schedule card's sends, in turn
-    let surveySchedPending = null;     // what its sends still out set: shown until the last answers
-    let surveySchedSeq = 0;
+    let surveySchedOut = [];           // its sends still out, oldest first: [{fields}]
+    let surveySchedPending = null;     // what those set, shown over the server's until they answer
     let surveyError = "";          // why the last poll failed (shown in the notice)
     let surveySeq = 0;             // bumped per poll AND per applied POST: drops stale polls
     let surveyTimer = null;
@@ -7931,10 +7931,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     // click that blurs From or Until (and so sends them) isn't lost on a
     // field disabled under it. The server takes them in turn too.
     function surveyScheduleSend(body) {
-        const fields = Object.assign({}, body);
-        delete fields.action;
-        surveySchedPending = Object.assign({}, surveySchedPending || {}, fields);
-        const seq = ++surveySchedSeq;
+        const entry = { fields: Object.assign({}, body) };
+        delete entry.fields.action;
+        const recount = () => {
+            surveySchedPending = surveySchedOut.length
+                ? Object.assign({}, ...surveySchedOut.map(x => x.fields)) : null;
+        };
+        surveySchedOut.push(entry);
+        recount();
         const send = async () => {
             try {
                 const data = await surveyRequest(body);
@@ -7942,7 +7946,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             } catch (e) {
                 bpsToast(e.message);
             }
-            if (seq === surveySchedSeq) surveySchedPending = null;
+            // Answered, taken or refused: what it set shows as the server has it now.
+            surveySchedOut = surveySchedOut.filter(x => x !== entry);
+            recount();
             renderSurvey();
         };
         surveySchedChain = surveySchedChain.catch(() => {}).then(send);
@@ -7963,7 +7969,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         put(surveySchedEnd, shown ? shown.end : "", inPair);
         if (sc && surveyNum(sc.days_max)) surveySchedDays.max = String(sc.days_max);
         [surveySchedOn, surveySchedDays, surveySchedStart, surveySchedEnd].forEach(el => { el.disabled = !can; });
-        surveySchedStatus.textContent = surveyScheduleText(sc, surveyFmtTime);
+        surveySchedStatus.textContent = surveyScheduleText(shown, surveyFmtTime);
     }
 
     // ---- calibration from runs (robot_calibration.py) ---------------------------

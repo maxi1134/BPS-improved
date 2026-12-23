@@ -2072,6 +2072,7 @@ async def _check_robot(link, allowed, unknown_since, what):
 
 
 _READ_ALLOWED = frozenset({"docked", "dock_busy", "stopped", "travel"})
+DOCK_ONLY = frozenset({"docked", "dock_busy"})   # a read that must find the robot on its dock
 _MID_HOUSE = frozenset({"stopped", "travel"})   # out at a spot, as the travel and dwell loops
 
 

@@ -171,13 +171,13 @@ def test_an_automation_starts_and_stops_a_run(tmp_path, monkeypatch):
         assert str(err.value).startswith("Robot survey: Not starting:")
         await env.ready()
         env.world.advance(5)
-        created = env.mgr.data["plan"]["created"]
+        env.mgr.data["plan"]["old"] = True          # created alone can tie (a 15 ms clock)
         await _service(env, "start_survey", max_spots=2, dwell=60)
         assert env.mgr.active
         run = env.mgr.run
         assert len(run["targets"]) == 2       # the fields reach the panel's own Start
         assert any("started by an automation" in m["msg"] for m in run["log"])
-        assert env.mgr.data["plan"]["created"] == created       # nothing drove it yet
+        assert env.mgr.data["plan"].get("old") is True       # nothing drove it yet
         # A second start while it runs: refused.
         with pytest.raises(HomeAssistantError) as err:
             await _service(env, "start_survey")
@@ -201,11 +201,12 @@ def test_an_automation_plans_new_spots_once_a_run_drove_the_plan(tmp_path, monke
         assert status == 200, body
         await env.mgr.task
         first = env.mgr.data["plan"]
+        first["old"] = True
         assert env.mgr._plan_driven()
         # new_plan false: the same plan again.
         env.world.advance(600)
         await _service(env, "start_survey", max_spots=1, dwell=60, new_plan=False)
-        assert env.mgr.data["plan"]["created"] == first["created"]
+        assert env.mgr.data["plan"].get("old") is True
         await env.mgr.task
         # By default: planned again, with the last plan's settings and new spots.
         env.world.advance(600)
@@ -412,7 +413,7 @@ def test_a_stop_during_the_new_plan_calls_the_start_off(tmp_path, monkeypatch):
                 else:
                     self._epoch += 1               # what async_shutdown does
             monkeypatch.setattr(survey.SurveyManager, "_act_plan", plan_then)
-            before = copy.deepcopy(env.mgr.data["plan"])
+            env.mgr.data["plan"]["old"] = True         # created alone can tie (a 15 ms clock)
             calls = len(env.hass.services.calls)
             with pytest.raises(HomeAssistantError) as err:
                 await _service(env, "start_survey", max_spots=1, dwell=60)
@@ -420,7 +421,7 @@ def test_a_stop_during_the_new_plan_calls_the_start_off(tmp_path, monkeypatch):
             sent = [c[1] for c in env.hass.services.calls[calls:]]
             assert not env.mgr.active and "set_vacuum_goto_position" not in sent, sent
             # The plan it made stays: made from the dock, it's as good as any.
-            assert env.mgr.data["plan"]["created"] != before["created"] and env.mgr.data["plan"]["dock_mm"]
+            assert "old" not in env.mgr.data["plan"] and env.mgr.data["plan"]["dock_mm"]
     asyncio.run(main())
 
 
@@ -432,6 +433,7 @@ def test_a_refused_start_keeps_the_plan_it_made_from_the_dock(tmp_path, monkeypa
         label = env.mgr.data["plan"]["targets"][0]["label"]
         status, _ = await env.post("spot", label=label, enabled=False)
         assert status == 200
+        env.mgr.data["plan"]["old"] = True          # created alone can tie (a 15 ms clock)
         before = copy.deepcopy((env.mgr.data["plan"], env.mgr.data["disabled_spots"]))
         planned = []
         real_plan = survey.SurveyManager._act_plan
@@ -466,13 +468,14 @@ def test_a_refused_start_keeps_the_plan_it_made_from_the_dock(tmp_path, monkeypa
                 await _service(env, "start_survey", max_spots=1, dwell=60)
             assert "Not starting" in str(err.value)
         assert len(planned) == 1 and env.mgr.data["plan"]["dock_mm"] is not None
-        assert env.mgr.data["plan"]["created"] != before[0]["created"]
-        # The place switched off stays off: a new spot within a metre of it.
+        assert "old" not in env.mgr.data["plan"]
+        # The place switched off stays off: no new spot nearer than a metre is on.
         old = next(t for t in before[0]["targets"] if t["label"] == label)
+        assert env.mgr.data["off_places"] == [{"floor": env.mgr.data["plan"]["floor"], "px": old["px"]}]
         scale = bps.get_bps_data(env.hass)["floor"][0]["scale"]
         near = sorted(t["label"] for t in env.mgr.data["plan"]["targets"]
-                      if math.hypot(t["px"][0] - old["px"][0], t["px"][1] - old["px"][1]) / scale <= 1.0)
-        assert near and sorted(env.mgr.data["disabled_spots"]) == near, (near, env.mgr.data["disabled_spots"])
+                      if math.hypot(t["px"][0] - old["px"][0], t["px"][1] - old["px"][1]) / scale < 1.0)
+        assert sorted(env.mgr.data["disabled_spots"]) == near, (near, env.mgr.data["disabled_spots"])
         env.world.battery = 90.0
         env.world.publish_states()
         env.world.advance(5)
@@ -810,7 +813,7 @@ const surveySchedOn = el(), surveySchedDays = el(), surveySchedStart = el(), sur
       surveySchedStatus = el();
 const document = { activeElement: null };
 let surveyBusy = "plan";                    // another action out: no send of the card's is dropped
-let surveySchedChain = Promise.resolve(), surveySchedPending = null, surveySchedSeq = 0;
+let surveySchedChain = Promise.resolve(), surveySchedPending = null, surveySchedOut = [];
 const surveyFmtTime = () => "";
 let server = { enabled: true, every_days: 7, start: "10:00", end: "16:00", look_min: 15, days_max: 30 };
 let surveyStatus = { is_admin: true, schedule: server };
@@ -922,10 +925,10 @@ def test_an_unattended_plan_reads_the_dock_once(tmp_path, monkeypatch):
         env.mgr.link_factory = Link
         env.world.battery = 20.0                    # refused once planned: no run's reads after
         env.world.publish_states()
-        created = env.mgr.data["plan"]["created"]
+        env.mgr.data["plan"]["old"] = True          # created alone can tie (a 15 ms clock)
         with pytest.raises(HomeAssistantError):
             await _service(env, "start_survey", max_spots=1, dwell=60)
-        assert env.mgr.data["plan"]["created"] != created and env.mgr.data["plan"]["dock_mm"]
+        assert "old" not in env.mgr.data["plan"] and env.mgr.data["plan"]["dock_mm"]
         assert len(reads) == 1, reads                # the plan's own, handed to the planner
     asyncio.run(main())
 
@@ -943,3 +946,176 @@ def test_with_no_robot_chosen_nothing_is_planned(tmp_path, monkeypatch):
         assert "Pick the robot vacuum first." in str(err.value)
         assert env.mgr.data["plan"] == before
     asyncio.run(main())
+
+
+
+def _off_spot(env, label=None):
+    plan = env.mgr.data["plan"]
+    return next(t for t in plan["targets"] if label is None or t["label"] == label)
+
+
+def test_the_users_places_stay_the_only_ones_off_plan_after_plan(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env, per_room=3, spacing=1.0)
+        for target in env.mgr.data["plan"]["targets"][:3]:
+            status, _ = await env.post("spot", label=target["label"], enabled=False)
+            assert status == 200
+        users = copy.deepcopy(env.mgr.data["off_places"])
+        assert len(users) == 3
+        scale = bps.get_bps_data(env.hass)["floor"][0]["scale"]
+        for _ in range(5):
+            await _service(env, "start_survey", max_spots=2, dwell=60)
+            await env.mgr.task
+            env.world.advance(600)
+            plan, off = env.mgr.data["plan"], set(env.mgr.data["disabled_spots"])
+            assert env.mgr.data["off_places"] == users           # never grows by itself
+            for target in plan["targets"]:
+                d = min(math.hypot(target["px"][0] - p["px"][0], target["px"][1] - p["px"][1]) / scale
+                        for p in users)
+                assert (target["label"] in off) == (d < 1.0), (target["label"], d)
+            assert len(off) < len(plan["targets"])
+    asyncio.run(main())
+
+
+def test_a_spot_planned_near_a_place_switched_off_starts_off(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        place = env.mgr.data["plan"]["targets"][-1]        # never driven (the run took the first)
+        await env.post("spot", label=place["label"], enabled=False)
+        real_build = survey.core.build_plan
+        moved = {"n": 1}
+
+        def build(*a, **k):
+            plan = real_build(*a, **k)
+            for target in plan["targets"][:moved["n"]]:      # where the planner put them anyway
+                target["px"] = [place["px"][0] + 40.0, place["px"][1]]     # 0.5 m off
+            return plan
+        monkeypatch.setattr(survey.core, "build_plan", build)
+        env.world.battery = 20.0                    # refused once planned
+        env.world.publish_states()
+        with pytest.raises(HomeAssistantError):
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        plan = env.mgr.data["plan"]
+        assert env.mgr.data["disabled_spots"] == [plan["targets"][0]["label"]]
+        assert place["px"] not in plan["earlier_px"]           # drawn as earlier stops: no
+        # Every spot near one: refused, and the plan stays as it was.
+        env.mgr.data["runs"][-1]["started"] = plan["created"] + 1
+        env.mgr.data["runs"][-1].setdefault("counts", {})["kept"] = 1
+        moved["n"] = 100
+        before = copy.deepcopy(plan)
+        with pytest.raises(HomeAssistantError) as err:
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert "Every spot the planner found is near one you switched off" in str(err.value)
+        assert env.mgr.data["plan"] == before
+    asyncio.run(main())
+
+
+def test_switching_a_spot_on_and_planning_in_the_panel_let_places_go(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        a, b = env.mgr.data["plan"]["targets"][:2]
+        for target in (a, b):
+            await env.post("spot", label=target["label"], enabled=False)
+        await env.post("spot", label=a["label"], enabled=False)           # twice: once kept
+        floor = env.mgr.data["plan"]["floor"]
+        assert env.mgr.data["off_places"] == [{"floor": floor, "px": a["px"]}, {"floor": floor, "px": b["px"]}]
+        await env.post("spot", label=a["label"], enabled=True)
+        assert env.mgr.data["off_places"] == [{"floor": floor, "px": b["px"]}]
+        env.mgr.data["off_places"].append({"floor": "Elsewhere", "px": [1.0, 2.0]})
+        status, _ = await env.post("plan")                                # the panel's own plan
+        assert status == 200 and env.mgr.data["disabled_spots"] == []
+        assert env.mgr.data["off_places"] == [{"floor": "Elsewhere", "px": [1.0, 2.0]}]
+        state = survey._normalize_state({"off_places": [{"floor": "F", "px": [1, 2]}, {"floor": 3, "px": [1, 2]},
+                                                        {"floor": "F", "px": "x"}, "junk"]})
+        assert state["off_places"] == [{"floor": "F", "px": [1.0, 2.0]}]
+    asyncio.run(main())
+
+
+def test_what_needs_no_robot_is_checked_before_the_dock_is_read(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        reads = []
+        real_factory = env.mgr.link_factory
+
+        class Link(real_factory):
+            async def position(self):
+                reads.append(1)
+                return await super().position()
+        env.mgr.link_factory = Link
+        monkeypatch.setattr(survey.core, "frame_drift_m", lambda reg, rooms: 1.0)    # it re-mapped
+        with pytest.raises(HomeAssistantError) as err:
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert "rooms moved 1.00 m" in str(err.value) and reads == []
+    asyncio.run(main())
+
+
+def test_a_robot_that_leaves_its_dock_while_its_read_is_retried_plans_nothing(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        before = copy.deepcopy(env.mgr.data["plan"])
+        real_factory = env.mgr.link_factory
+        tries = []
+
+        class Link(real_factory):
+            async def position(self):
+                tries.append(1)
+                if len(tries) == 1:
+                    env.world.status = "going_to_target"        # sent off from the app
+                    env.world.publish_states()
+                    raise RuntimeError("Something went wrong creating the map")
+                return await super().position()
+        env.mgr.link_factory = Link
+        with pytest.raises(HomeAssistantError) as err:
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert "Not starting: the robot went 'going_to_target'" in str(err.value), str(err.value)
+        assert tries == [1] and env.mgr.data["plan"] == before
+    asyncio.run(main())
+
+
+def test_a_refused_schedule_send_stops_showing_at_once(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = (_fn("surveyNum") + _fn("surveyScheduleText") + _fn("surveyScheduleShown") + _fn("surveyScheduleSend")
+          + _fn("renderSurveySchedule") + r"""
+const el = () => ({ value: "", disabled: false, checked: false, textContent: "", max: "" });
+const surveySchedOn = el(), surveySchedDays = el(), surveySchedStart = el(), surveySchedEnd = el(),
+      surveySchedStatus = el();
+const document = { activeElement: null };
+let surveySchedChain = Promise.resolve(), surveySchedPending = null, surveySchedOut = [];
+const surveyFmtTime = () => "";
+let surveyStatus = { is_admin: true, schedule: { enabled: true, every_days: 7, start: "10:00", end: "16:00",
+                                                 look_min: 15, days_max: 30 } };
+const answers = [];
+const surveyRequest = (body) => new Promise((ok, no) => answers.push({ body, ok, no }));
+const surveyApply = (st) => { surveyStatus = st; };
+const bpsToast = () => {};
+const renderSurvey = () => renderSurveySchedule(surveyStatus);
+const tick = async () => { for (let k = 0; k < 5; k++) await Promise.resolve(); await new Promise(r => setTimeout(r, 0)); };
+(async () => {
+  const out = {};
+  surveyScheduleSend({ action: "schedule", every_days: 3 });
+  surveyScheduleSend({ action: "schedule", enabled: false });
+  await tick();
+  renderSurvey();
+  out.both = { days: surveySchedDays.value, on: surveySchedOn.checked, text: surveySchedStatus.textContent };
+  answers[0].no(new Error("refused"));
+  await tick();
+  out.firstRefused = { days: surveySchedDays.value, on: surveySchedOn.checked, pending: surveySchedPending };
+  console.log(JSON.stringify(out));
+})();
+""")
+    out = _node(tmp_path, js)
+    assert out["both"]["days"] == "3" and out["both"]["on"] is False
+    assert out["both"]["text"].startswith("Off.")             # the line says what the fields say
+    assert out["firstRefused"] == {"days": "7", "on": False, "pending": {"enabled": False}}
