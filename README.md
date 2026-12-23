@@ -455,6 +455,9 @@ latest solve and the rolling sample window are persisted separately in
 reappears immediately, and the window resumes warm instead of rebuilding from
 zero.
 
+Got a Roborock? Since 2.7.0 its survey runs calibrate BPS too, with auto
+calibration on or off: see [Let the runs calibrate BPS](#7-let-the-runs-calibrate-bps).
+
 ## Kalman position smoothing
 
 Published positions used to be smoothed with a fixed 3-sample moving average —
@@ -890,7 +893,85 @@ The 30 seconds kept before each stop are there for the math to warm up, so
 the replay's first few seconds of each window can differ.
 
 Run the same plan again later: the spots keep their names, so you can compare
-runs spot by spot. Voila!
+runs spot by spot.
+
+#### 7: Let the runs calibrate BPS
+
+For a while the robot only told me how wrong BPS was. I'd read the numbers,
+nod, and change nothing. That's backwards: every stop is a tracker at a spot
+I know to the centimetre, which is better evidence than the receivers
+guessing at each other. So since 2.7.0, every run calibrates BPS by itself.
+
+**Calibrate from runs** (at the bottom of the Robot survey tab) is on by
+default. After every run, BPS takes every stop the robot has kept so far, on
+that floor, and fits two things from them:
+
+| What | Where it goes | Who it affects |
+|---|---|---|
+| How long each receiver reads | Its **correction**, the same field auto calibration writes | Every tracker |
+| How long the tag reads overall | The tag's **trim** (`tracker_ref_offsets`) | The tag only |
+
+Receiver positions are never touched. The corrections only change how the
+receivers differ from each other, not the overall scale, so a phone doesn't
+suddenly read everything 30% longer because the tag on the robot does.
+
+Then comes the part that matters: it **checks before it applies**. It leaves
+a few places out of the fit, places the tag there with BPS's own position math
+from the readings the robot saw, and measures how far that lands from where the
+robot really stood. Every place gets its turn being left out. The change is
+applied only if, on those places:
+
+- the tag lands at least **0.03 m** closer on average than with what's in use
+  now, **and**
+- it lands closer at **most of the places**, not just on average.
+
+It waits for at least **20 stops at 8 different places** (spots a metre or more
+apart; the [new spots](#4-plan-the-spots) planner gets you there faster).
+Otherwise it keeps what you have and tells you why. **Check again** runs the
+same check on demand, and **Undo the last change** puts back the corrections
+and trim it replaced.
+
+**With auto calibration off**, the robot calibrates alone. The corrections
+stay as the last check left them until the next run.
+
+**With auto calibration on**, the robot joins it. The check fits auto calibration's probe pairs and the
+robot's stops together, and when that wins, auto calibration's 15-minute
+re-solves keep the robot's stops in from then on, and the tag's trim follows
+along. The robot's stops, together, count three times as much as all the probe
+pairs: they're the truth about what BPS actually places, while the probes keep
+a receiver the robot rarely hears in line and follow drift between runs.
+Turning auto calibration on checks again at its first solve, since what wins
+can change. If it can't solve a floor, it leaves that floor's corrections
+alone, and the robot sets them as if it were off.
+
+The Calibration tab's **in use now** column says when the corrections came
+from the robot's runs.
+
+Here's what it found on my own four runs (72 stops at 20 places), on places
+each fit hadn't seen:
+
+| Auto calibration | In use now | After the robot | Closer at |
+|---|---|---|---|
+| Off (no corrections since my reset) | 1.23 m | 0.82 m | 15 of 20 places |
+| On (its own solve) | 1.11 m | 0.83 m | 13 of 20 places |
+
+One thing surprised me. The tag's distances read **short**, about 6 dB at the
+median, not long. Probe-to-probe distances are almost never short (walls only
+add), so auto calibration's math treats a short reading as close to
+impossible. My first try fed the robot's stops through that same math, and it
+came out *worse* than doing nothing: 1.80 m against 1.23 m. The robot's stops
+now get their own: a short reading counts as much as a long one, and a few
+wild ones through walls can't drag the fit. I also checked that BPS's math,
+fed the stop's median readings, lands where BPS really put the tag during the
+run: within 0.06 m at the median over the 72 stops.
+
+The runs you made before 2.7.0 count too: BPS reads their files once, the first
+time it starts with this version (the last 10 runs, as kept). From then on it
+keeps every run's stops itself, up to 2,000 per floor and tag.
+
+One honest caveat: it's only checked against the robot's tag, at 0.1 m off the
+floor. The receivers' corrections apply to every tracker, a phone at pocket
+height included, and I haven't measured those. Voila!
 
 ### From the command line
 

@@ -519,6 +519,26 @@
                         <div id="surveyResultStops"></div>
                         <div id="surveyResultReceivers"></div>
                     </div>
+
+                    <div class="bps-card bps-survey-card" id="surveyCalibCard">
+                        <div class="bps-section-head">
+                            <h3>Calibrate from runs</h3>
+                            <span class="tooltip">❓
+                                <span class="tooltip-text">After every run, BPS fits the receivers' corrections and the tag's trim from every stop the robot has made so far, then tries them on places it left out of the fit. It applies them only if they put the tag closer to where the robot really stood than what's in use now, at most of those places. With auto calibration on, the robot's stops join its solve instead. Receiver positions are never moved. The corrections apply to every tracker; the trim to the tag only.</span>
+                            </span>
+                        </div>
+                        <label class="bps-switch">
+                            <input type="checkbox" id="surveyCalibOn" checked>
+                            <span class="bps-slider"></span>
+                            <span>Calibrate BPS from each run</span>
+                        </label>
+                        <div id="surveyCalibStatus" class="bps-calib-status"></div>
+                        <div id="surveyCalibDetail"></div>
+                        <div class="bps-btnrow">
+                            <button type="button" id="surveyCalibCheck" class="bps-btn bps-btn-outline">Check again</button>
+                            <button type="button" id="surveyCalibUndo" class="bps-btn bps-btn-outline">Undo the last change</button>
+                        </div>
+                    </div>
                 </aside>
             </div>
         </section>

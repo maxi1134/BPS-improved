@@ -40,6 +40,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from . import links as links_mod
+from . import robot_calibration as robot_cal
 from . import survey_core as core
 from .access import is_admin
 from .calibration import (
@@ -78,7 +79,11 @@ _RUN_ID_RE = re.compile(r"^\d{8}-\d{6}(?:-\d+)?$")
 _TARGET_LINE_RE = re.compile(r"^\[(\d+)/(\d+)\]\s+(\S+)")
 
 ACTIONS = ("settings", "register", "pin", "unpin", "plan", "spot", "preflight", "start",
-           "stop", "home", "dismiss", "delete_run")
+           "stop", "home", "dismiss", "delete_run", "calibrate_check", "calibrate_undo",
+           "calibrate_enable")
+# Robot calibration's own (robot_calibration.py): not queued behind the
+# survey's lock, which a check (seconds in the executor) has no need of.
+_CALIBRATE_ACTIONS = ("calibrate_check", "calibrate_undo", "calibrate_enable")
 # Stopping a run and sending the robot home are safety actions: any logged-in
 # user may. Everything else drives or reconfigures the robot.
 ANYONE_ACTIONS = ("stop", "home")
@@ -1277,6 +1282,8 @@ class SurveyManager:
             "interrupted": self.data["interrupted"],
             "run": self._run_view(),
             "runs": [self._run_list_item(r) for r in self.data["runs"] if r.get("id") != active_id],
+            "robot_calibration": robot_cal.get_robot_calibration(self.hass).view(
+                (reg or {}).get("floor") or settings.get("floor")),
         }
 
     def _registration_view(self, reg):
@@ -1361,7 +1368,7 @@ class SurveyManager:
     async def async_action(self, action, body, context):
         """Run one panel action. None means "answer with the status"."""
         handler = getattr(self, f"_act_{action}")
-        if action == "stop":
+        if action == "stop" or action in _CALIBRATE_ACTIONS:
             # Never queued behind a slow action: a stop has to land now.
             return await handler(body, context)
         async with self._lock:
@@ -1634,6 +1641,46 @@ class SurveyManager:
                 if xy is not None and stop.get("valid") is True:
                     out.append(xy)
         return out
+
+    def _calibrate_floor(self, body):
+        floor = body.get("floor")
+        if floor is None:
+            floor = (self.data["registration"] or {}).get("floor") or \
+                self.effective_settings()["floor"]
+        if not isinstance(floor, str) or not floor:
+            raise SurveyError("Pick the floor first.")
+        return floor
+
+    async def _act_calibrate_check(self, body, context):
+        """Check the robot's calibration again now, in the background (the
+        panel shows it running, then its outcome)."""
+        robot = robot_cal.get_robot_calibration(self.hass)
+        await robot.async_ensure_loaded()
+        if not robot.data["enabled"]:
+            raise SurveyError("Calibrate from runs is off.")
+        if self.active:
+            raise SurveyError("Not while the robot survey is running: its check comes after it.")
+        floor = self._calibrate_floor(body)
+        if robot.is_checking():
+            raise SurveyError("A check is already running.")
+        robot.spawn_check(floor, "checked again from the panel")
+
+    async def _act_calibrate_undo(self, body, context):
+        robot = robot_cal.get_robot_calibration(self.hass)
+        if self.active:
+            raise SurveyError("Not while the robot survey is running.")
+        if robot.is_checking():
+            raise SurveyError("A check is running: undo once it's over.")
+        try:
+            await robot.async_undo(self._calibrate_floor(body))
+        except ValueError as e:
+            raise SurveyError(str(e)) from e
+
+    async def _act_calibrate_enable(self, body, context):
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise SurveyError("enabled must be true or false")
+        await robot_cal.get_robot_calibration(self.hass).async_set_enabled(enabled)
 
     async def _act_spot(self, body, context):
         plan = self.data["plan"]
@@ -2223,10 +2270,27 @@ class SurveyManager:
             # the old log.
             recorder.inputs = InputLog()
             recorder._capture = recorder.inputs.add
+        if not recancel and result is not None:
+            # The run's stops calibrate BPS (robot_calibration.py): kept,
+            # then checked in the background, applied only if they help.
+            try:
+                await asyncio.shield(self._feed_calibration(run, result))
+            except asyncio.CancelledError:
+                recancel = True
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Robot survey %s: couldn't keep its stops for calibration",
+                                  run["id"])
         self._unregister_shutdown()
         _LOGGER.info("Robot survey %s ended: %s (%s)", run["id"], run["ended"], run["counts"])
         if recancel:
             raise asyncio.CancelledError()
+
+    async def _feed_calibration(self, run, result):
+        robot = robot_cal.get_robot_calibration(self.hass)
+        records = robot_cal.evidence_from_run(run["id"], run["header"], run["stop_rows"], result)
+        await robot.async_add(records, run["id"])
+        if records and robot.data["enabled"] and not self._ha_stopping:
+            robot.spawn_check(run["floor"], f"after run {run['id']}")
 
     def _write_raw(self, run_id, payload):
         _write_json(self._raw_path(run_id), payload())
@@ -2268,6 +2332,30 @@ async def async_setup_survey(hass):
     manager = get_survey_manager(hass)
     manager.watch_ha_stop()
     await manager.async_ensure_loaded()
+    robot = robot_cal.get_robot_calibration(hass)
+    await robot.async_ensure_loaded()
+    if not robot.data["backfilled"]:
+        # The runs made before calibration from runs existed count too: their
+        # raw files hold everything it keeps. Then one check, as after a run.
+        loaders = {r["id"]: functools.partial(_read_json, manager._raw_path(r["id"]))
+                   for r in manager.data["runs"]
+                   if isinstance(r.get("id"), str) and _RUN_ID_RE.match(r["id"])}
+        task = hass.async_create_background_task(_backfill(robot, loaders),
+                                                 "bps robot calibration backfill")
+        robot.tasks.add(task)   # cancelled with the rest at unload
+        task.add_done_callback(robot.tasks.discard)
+
+
+async def _backfill(robot, loaders):
+    try:
+        if await robot.async_backfill(loaders):
+            for floor in sorted({s.get("floor") for s in robot.data["evidence"]
+                                 if isinstance(s.get("floor"), str)}):
+                await robot.async_check(floor, "the runs made before this version")
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        _LOGGER.exception("Robot calibration: the backfill from earlier runs failed")
 
 
 async def async_shutdown_survey(hass, reason="BPS was unloaded"):
@@ -2277,6 +2365,9 @@ async def async_shutdown_survey(hass, reason="BPS was unloaded"):
     if manager is not None:
         manager.unwatch_ha_stop()
         await manager.async_shutdown(reason)
+    robot = hass.data.get(DOMAIN, {}).get("robot_calibration")
+    if robot is not None:
+        await robot.async_shutdown()
 
 
 # --------------------------------------------------------------------------- #

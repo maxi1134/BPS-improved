@@ -6038,6 +6038,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // {floor: {receiver: correction}} the backend tracks with right now; null
     // until it has said so.
     let calibInUse = null;
+    let calibInUseSource = null;    // {floor: "robot"} when the robot survey set them
 
     // Calibration-tab callers key off the Floor-name box (mapname.value); the
     // map overlay passes SelMapName instead, so mid-rename typing can't detach
@@ -6093,8 +6094,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function calibNotInUseNote(result) {
         const inUse = calibCorrectionsInUse(result);
-        return inUse && !Object.keys(inUse).length
-            ? "No corrections in use on this floor: the table is the last solve's report." : "";
+        if (inUse && !Object.keys(inUse).length) {
+            return "No corrections in use on this floor: the table is the last solve's report.";
+        }
+        const source = calibInUseSource ? selectedFloorResult(calibInUseSource, result.floor) : null;
+        return inUse && source === "robot"
+            ? "The corrections in use came from the robot's runs (Robot survey tab, Calibrate from runs)." : "";
     }
 
     function renderCalibrationResult(result) {
@@ -6184,6 +6189,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const manualSampling = status.mode === 'manual' && status.state === 'sampling';
         calibLastResults = status.results || {};
         calibInUse = status.in_use || null;
+        calibInUseSource = status.in_use_source || null;
         calibAuto.checked = auto;
         calibManualControls.style.display = auto ? 'none' : '';
         calibStart.style.display = manualSampling ? 'none' : '';
@@ -6446,6 +6452,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     const surveyResultSummary = document.getElementById('surveyResultSummary');
     const surveyResultStops = document.getElementById('surveyResultStops');
     const surveyResultReceivers = document.getElementById('surveyResultReceivers');
+    const surveyCalibOn = document.getElementById('surveyCalibOn');
+    const surveyCalibStatus = document.getElementById('surveyCalibStatus');
+    const surveyCalibDetail = document.getElementById('surveyCalibDetail');
+    const surveyCalibCheckBtn = document.getElementById('surveyCalibCheck');
+    const surveyCalibUndoBtn = document.getElementById('surveyCalibUndo');
 
     // Mirrors survey_core's SURVEY_DWELL_S, only for the time estimate: the
     // backend applies its own default when the field is left empty.
@@ -7024,7 +7035,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     // this tab is shown, otherwise not at all.
     function surveySchedule() {
         if (surveyTimer) { clearTimeout(surveyTimer); surveyTimer = null; }
-        const ms = surveyRunActive() ? 2000 : surveyTabShown() ? 15000 : 0;
+        // A calibration check runs for seconds: its outcome is worth a quick look.
+        const checking = !!(surveyStatus && surveyStatus.robot_calibration
+                            && surveyStatus.robot_calibration.checking);
+        const ms = surveyRunActive() || checking ? 2000 : surveyTabShown() ? 15000 : 0;
         if (ms) surveyTimer = setTimeout(pollSurvey, ms);
     }
 
@@ -7822,6 +7836,72 @@ document.addEventListener('DOMContentLoaded', async () => {
         renderSurveyPlan(st, lock);
         renderSurveyDrive(st, lock);
         renderSurveyResults(st);
+        renderSurveyCalibration(st);
+    }
+
+    // ---- calibration from runs (robot_calibration.py) ---------------------------
+    // The line under the switch: what the last check decided, and why, in
+    // the words of its numbers. `metres` formats a distance (surveyMetres).
+    function surveyCalibText(rc, metres) {
+        if (!rc) return "";
+        if (!rc.enabled) return "Off: runs only measure, and BPS's corrections stay as they are.";
+        if (rc.checking) return "Checking the robot's stops…";
+        const last = rc.last;
+        const kept = rc.stops ? `${rc.stops} stop${rc.stops === 1 ? "" : "s"} kept from `
+            + `${rc.runs} run${rc.runs === 1 ? "" : "s"}` : "";
+        const joint = rc.joint ? " Auto calibration keeps the robot's stops in its solve." : "";
+        if (!last) {
+            return kept ? `${kept}; not checked yet.` : "No stops kept yet: each run's stops will calibrate BPS.";
+        }
+        const cands = Array.isArray(last.candidates) ? last.candidates : [];
+        const chosen = cands.find(c => c && c.kind === last.chosen) || null;
+        const when = surveyFmtTime(last.checked_at, true);
+        if (last.decision === "applied" && chosen) {
+            const trims = Object.entries(last.trims_db || {})
+                .map(([t, db]) => `${t} ${db > 0 ? "+" : ""}${Number(db).toFixed(1)} dB`);
+            return `Applied ${when}: ${chosen.label}. On places it wasn't fitted on, the tag lands `
+                + `${metres(chosen.error_m, 2)} from the truth instead of ${metres(chosen.in_use_m, 2)}, `
+                + `closer at ${chosen.wins} of ${chosen.places}.`
+                + (trims.length ? ` Trim now: ${trims.join(", ")}.` : "") + joint;
+        }
+        if (last.decision === "undone") {
+            return `Undone ${surveyFmtTime(last.undone_at, true)}: the corrections and trim from before `
+                + "the last change are back." + joint;
+        }
+        if (last.decision === "kept") {
+            return `Checked ${when}: kept what's in use. ${last.why || ""}`.trim() + joint;
+        }
+        return (last.why || "") + joint;
+    }
+
+    function renderSurveyCalibration(st) {
+        const rc = st.robot_calibration || null;
+        const busy = !!surveyBusy, admin = !!st.is_admin, active = surveyRunActive(st);
+        surveyCalibOn.checked = !!(rc && rc.enabled);
+        surveyCalibOn.disabled = !admin || busy || !rc;
+        surveyCalibCheckBtn.style.display = admin ? "" : "none";
+        surveyCalibUndoBtn.style.display = admin && rc && rc.can_undo ? "" : "none";
+        surveyCalibCheckBtn.disabled = busy || active || !rc || !rc.enabled || !!rc.checking;
+        surveyCalibUndoBtn.disabled = busy || active || !!(rc && rc.checking);
+        const key = JSON.stringify([rc, gridUnit]);
+        if (surveyRendered.calib === key) return;
+        surveyRendered.calib = key;
+        surveyCalibStatus.textContent = surveyCalibText(rc, surveyMetres);
+        const cands = rc && rc.last && Array.isArray(rc.last.candidates) ? rc.last.candidates : [];
+        if (!rc || !rc.enabled || !cands.length) {
+            surveyCalibDetail.innerHTML = "";
+            return;
+        }
+        let html = '<div class="bps-debug-tablewrap"><table class="bps-debug-table"><thead><tr>'
+            + '<th>Tried</th><th>Held-out error</th><th>Closer at</th></tr></thead><tbody>';
+        cands.forEach(c => {
+            const err = surveyNum(c.error_m) ? surveyMetres(c.error_m, 2) : escHtml(c.error || "–");
+            const at = c.kind === "in_use" || !surveyNum(c.wins) ? "–" : `${c.wins} of ${c.places}`;
+            const cls = c.kind === rc.last.chosen ? ' class="bps-survey-ok"' : "";
+            html += `<tr${cls}><td>${escHtml(c.label || c.kind || "")}</td><td class="bps-num">${err}</td>`
+                + `<td class="bps-num">${at}</td></tr>`;
+        });
+        surveyCalibDetail.innerHTML = html + "</tbody></table></div>";
     }
 
     // ---- actions ---------------------------------------------------------------
@@ -8132,6 +8212,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     surveyStopBtn.addEventListener("click", () => surveyAction({ action: "stop" }));
     surveyHomeBtn.addEventListener("click", () => surveyAction({ action: "home" }));
     surveyDismissBtn.addEventListener("click", () => surveyAction({ action: "dismiss" }));
+    surveyCalibOn.addEventListener("change", () => {
+        surveyAction({ action: "calibrate_enable", enabled: surveyCalibOn.checked });
+    });
+    surveyCalibCheckBtn.addEventListener("click", () => surveyAction({ action: "calibrate_check" }));
+    surveyCalibUndoBtn.addEventListener("click", async () => {
+        const ok = await bpsConfirm("Put back the receivers' corrections and the tag's trim from "
+            + "before the last change? The next run checks again.", { confirmText: "Undo" });
+        if (ok) surveyAction({ action: "calibrate_undo" });
+    });
 
     surveyRunPicker.addEventListener("change", () => {
         surveyResultId = surveyRunPicker.value;

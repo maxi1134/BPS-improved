@@ -1,0 +1,918 @@
+"""Calibration from robot runs (robot_calibration.py): fits that recover what
+a simulated house is really like, a gate that applies them only when they
+place the tag closer on places they weren't fitted on, and the plumbing that
+keeps the stops, applies, undoes and joins auto-calibration."""
+import asyncio
+import copy
+import math
+import re
+import time
+
+import numpy as np
+import pytest
+
+import bps
+from bps import calibration as cal_mod
+from bps import robot_calibration as rc
+from bps import survey_core as core
+from conftest import make_hass
+
+SCALE = 50.0                       # px per metre
+TRACKER = "device_tracker.calibration_tag"
+TAG_H = 0.1
+RX_H = 2.0
+RX_M = {
+    "rx_nw": (0.5, 0.5), "rx_n": (6.0, 0.5), "rx_ne": (11.5, 0.5), "rx_e": (11.5, 4.5),
+    "rx_se": (11.5, 8.5), "rx_s": (6.0, 8.5), "rx_sw": (0.5, 8.5), "rx_w": (0.5, 4.5),
+}
+# How long each receiver reads, in BPS's dB (30 per decade of distance).
+GAINS_DB = {"rx_nw": 6.0, "rx_n": -4.0, "rx_ne": 2.0, "rx_e": -6.0,
+            "rx_se": 4.0, "rx_s": 0.0, "rx_sw": -3.0, "rx_w": 5.0}
+TAG_DB = -5.0                      # the tag reads short overall, as the real one does
+PLACES_M = [(x, y) for x in (1.5, 3.3, 5.1, 6.9, 8.7, 10.5) for y in (1.5, 3.5, 5.5, 7.5)]
+
+
+def make_layout(corrections=None, trims=None, auto=False):
+    return {
+        "floor": [{
+            "name": "Home", "scale": SCALE,
+            "zones": [{"entity_id": "room", "poly": True,
+                       "cords": [{"x": 0, "y": 0}, {"x": 12 * SCALE, "y": 0},
+                                 {"x": 12 * SCALE, "y": 9 * SCALE}, {"x": 0, "y": 9 * SCALE}]}],
+            "receivers": [{"entity_id": rid, "cords": {"x": x * SCALE, "y": y * SCALE},
+                           "height": RX_H,
+                           **({"correction": corrections[rid]} if corrections and rid in corrections else {})}
+                          for rid, (x, y) in RX_M.items()],
+        }],
+        "tracker_heights": {TRACKER: TAG_H},
+        "tracker_ref_offsets": dict(trims or {}),
+        "auto_calibration": auto,
+    }
+
+
+def make_evidence(gains_db=GAINS_DB, tag_db=TAG_DB, places=PLACES_M, visits=2, noise_db=1.0,
+                  seed=0, run="20261220-120000", t0=1000.0, tracker=TRACKER):
+    """Stops a robot run would leave behind in this house: each place visited
+    `visits` times, a few centimetres apart, readings off by the receivers'
+    gains, the tag's own bias and some noise."""
+    rng = np.random.default_rng(seed)
+    out = []
+    t = t0
+    for i, (px, py) in enumerate(places):
+        for v in range(visits):
+            x, y = px + rng.uniform(-0.1, 0.1), py + rng.uniform(-0.1, 0.1)
+            rx = {}
+            for rid, (rx_x, rx_y) in RX_M.items():
+                true = math.hypot(math.hypot(rx_x - x, rx_y - y), RX_H - TAG_H)
+                db = gains_db.get(rid, 0.0) + tag_db + rng.normal(0.0, noise_db)
+                rx[rid] = [round(true * 10 ** (db / 30.0), 4), rx_x * SCALE, rx_y * SCALE]
+            out.append({"run": run, "t": t, "label": f"p{i}-{v}", "floor": "Home",
+                        "tracker": tracker, "truth": [x * SCALE, y * SCALE], "h": TAG_H,
+                        "scale": SCALE, "rx": rx})
+            t += 60.0
+    return out
+
+
+def expected():
+    """What a fit should find: corrections that only say how the receivers
+    differ (geometric mean 1, as in use), the tag's trim taking the rest."""
+    mean = sum(GAINS_DB.values()) / len(GAINS_DB)
+    corrections = {rid: 10 ** ((mean - g) / 30.0) for rid, g in GAINS_DB.items()}
+    return corrections, -(mean + TAG_DB)
+
+
+def _check(stops, layout, probe=None):
+    return rc.check(stops, "Home", layout, bps.trilaterate, bps.MIN_WEIGHT_RADIUS_M,
+                    bps._tracker_height, probe)
+
+
+def probe_snap(layout, gains_db=GAINS_DB, seed=1, noise_db=0.5):
+    """Auto-calibration's probe samples for the same house: every receiver
+    also beacons, with a transmit bias of its own."""
+    rng = np.random.default_rng(seed)
+    receivers = cal_mod._build_receiver_map(layout)
+    tx_db = {rid: rng.normal(0.0, 3.0) for rid in RX_M}
+    samples = {}
+    for a, (ax, ay) in RX_M.items():
+        for b, (bx, by) in RX_M.items():
+            if a == b:
+                continue
+            true = math.hypot(ax - bx, ay - by)
+            samples[f"{a}|{b}"] = [true * 10 ** ((gains_db[b] + tx_db[a] + rng.normal(0, noise_db)) / 30.0)
+                                   for _ in range(6)]
+    return {"samples": samples, "receivers": receivers}
+
+
+# --------------------------------------------------------------------------- #
+# Constants that must match the rest of BPS
+# --------------------------------------------------------------------------- #
+def test_constants_match_bps():
+    assert rc.TRIM_MAX_DB == bps.TRACKER_REF_OFFSET_MAX_DB
+    assert rc.DB_PER_DECADE == 10.0 * bps.PATH_LOSS_EXPONENT
+    assert core.tracker_trim_factor({"tracker_ref_offsets": {"t": 6.0}}, "t") == pytest.approx(
+        10 ** (6.0 / rc.DB_PER_DECADE))
+    assert rc.PLACE_LINK_M == core.SURVEY_NEW_SPOT_M
+    assert (rc.POS_SCALE, rc.NEG_SLOPE, rc.NEG_SCALE) == (cal_mod.POS_SCALE, cal_mod.NEG_SLOPE,
+                                                         cal_mod.NEG_SCALE)
+    assert cal_mod.ROBOT_TRIM_EPSILON_DB == rc.TRIM_EPSILON_DB
+
+
+def test_the_robust_loss_and_its_derivative_agree():
+    e = np.linspace(-1.0, 1.0, 41)
+    h = 1e-6
+    numeric = (rc._sym(e + h) - rc._sym(e - h)) / (2 * h)
+    assert np.allclose(rc._dsym(e), numeric, atol=1e-5)
+    assert np.allclose(rc._sym(e) ** 2, 2 * rc.ROBOT_F_SCALE ** 2 * (np.sqrt(1 + (e / rc.ROBOT_F_SCALE) ** 2) - 1))
+    assert np.allclose(rc._sym(-e), -rc._sym(e))          # the same either side
+
+
+# --------------------------------------------------------------------------- #
+# Placing a stop as BPS does
+# --------------------------------------------------------------------------- #
+def test_true_readings_place_the_tag_where_it_stood():
+    layout = make_layout()
+    info = core.layout_snapshot(layout)["floors"]["Home"]
+    stops = rc.usable_stops(make_evidence(gains_db={}, tag_db=0.0, noise_db=0.0), "Home", info)
+    errs = [rc.place_error_m(s, info, {}, 1.0, TAG_H, bps.trilaterate, bps.MIN_WEIGHT_RADIUS_M)
+            for s in stops]
+    assert max(errs) < 0.15, errs
+    # A tag reading 6 dB short, put right by its trim, lands as well.
+    short = rc.usable_stops(make_evidence(gains_db={}, tag_db=-6.0, noise_db=0.0), "Home", info)
+    fixed = [rc.place_error_m(s, info, {}, 10 ** (6.0 / 30), TAG_H, bps.trilaterate,
+                              bps.MIN_WEIGHT_RADIUS_M) for s in short]
+    off = [rc.place_error_m(s, info, {}, 1.0, TAG_H, bps.trilaterate, bps.MIN_WEIGHT_RADIUS_M)
+           for s in short]
+    assert max(fixed) < 0.15 and sum(off) / len(off) > sum(fixed) / len(fixed) + 0.1
+    # The slant is taken off with the tag's own height: placed as if at 2 m,
+    # the same readings land elsewhere.
+    tall = [rc.place_error_m(s, info, {}, 1.0, RX_H, bps.trilaterate, bps.MIN_WEIGHT_RADIUS_M)
+            for s in stops]
+    assert sum(tall) / len(tall) > sum(errs) / len(errs) + 0.1
+
+
+# --------------------------------------------------------------------------- #
+# Evidence
+# --------------------------------------------------------------------------- #
+def _run_parts(n_receivers=3):
+    receivers = {f"rx{i}": {"x": 10.0 * i, "y": 5.0, "height": 2.0, "correction": 1.0}
+                 for i in range(n_receivers)}
+    header = {"layout": {"floors": {"Home": {"scale": SCALE, "zones": [], "receivers": receivers}}}}
+    stop_rows = [
+        {"label": "a-1", "valid": True, "truth_px": [100.0, 120.0], "floor": "Home",
+         "tracker": TRACKER, "height_m": 0.1, "t0": 5.0},
+        {"label": "b-1", "valid": False, "truth_px": [200.0, 120.0], "floor": "Home",
+         "tracker": TRACKER, "height_m": 0.1, "t0": 6.0},
+        {"label": "c-1", "valid": True, "truth_px": None, "floor": "Home", "tracker": TRACKER},
+    ]
+    scores = {"stops": [
+        {"label": "a-1", "receivers": {rid: {"reading_m": 2.0 + i, "true_m": 2.0}
+                                       for i, rid in enumerate(receivers)}},
+        {"label": "b-1", "receivers": {rid: {"reading_m": 2.0} for rid in receivers}},
+        {"label": "c-1", "receivers": {rid: {"reading_m": 2.0} for rid in receivers}},
+    ]}
+    return header, stop_rows, scores
+
+
+def test_evidence_keeps_valid_stops_with_three_receivers():
+    header, stop_rows, scores = _run_parts()
+    records = rc.evidence_from_run("r1", header, stop_rows, scores)
+    assert [r["label"] for r in records] == ["a-1"]
+    rec = records[0]
+    assert rec["run"] == "r1" and rec["floor"] == "Home" and rec["tracker"] == TRACKER
+    assert rec["truth"] == [100.0, 120.0] and rec["h"] == 0.1 and rec["scale"] == SCALE
+    assert rec["rx"] == {"rx0": [2.0, 0.0, 5.0], "rx1": [3.0, 10.0, 5.0], "rx2": [4.0, 20.0, 5.0]}
+    # Two receivers say nothing a solve can use.
+    assert rc.evidence_from_run("r1", *_run_parts(2)) == []
+    # A receiver missing from the layout, or with no reading, is left out.
+    header, stop_rows, scores = _run_parts(5)
+    scores["stops"][0]["receivers"]["rx4"] = {"reading_m": None}
+    del header["layout"]["floors"]["Home"]["receivers"]["rx2"]
+    assert set(rc.evidence_from_run("r1", header, stop_rows, scores)[0]["rx"]) == {"rx0", "rx1", "rx3"}
+    del header["layout"]["floors"]["Home"]["receivers"]["rx3"]
+    assert rc.evidence_from_run("r1", header, stop_rows, scores) == []
+    # A raw run file says the same.
+    header, stop_rows, scores = _run_parts()
+    payload = {"id": "r9", "header": header, "stops": stop_rows, "scores": scores}
+    assert rc.evidence_from_payload(payload)[0]["run"] == "r9"
+    for junk in (None, [], "x", {"header": None}):
+        assert rc.evidence_from_payload(junk) == []
+
+
+def test_merge_replaces_a_run_and_caps_per_tracker():
+    a = make_evidence(places=PLACES_M[:3], visits=1, run="a", t0=0.0)
+    b = make_evidence(places=PLACES_M[:3], visits=1, run="b", t0=1000.0)
+    merged = rc.merge_evidence(a, b)
+    assert [s["run"] for s in merged] == ["a"] * 3 + ["b"] * 3
+    # The same run again replaces itself, it doesn't add.
+    again = rc.merge_evidence(merged, make_evidence(places=PLACES_M[:2], visits=1, run="a", t0=0.0))
+    assert [s["run"] for s in again] == ["a"] * 2 + ["b"] * 3
+    # The cap keeps the newest, per floor and tracker.
+    other = make_evidence(places=PLACES_M[:2], visits=1, run="c", t0=500.0, tracker="other")
+    capped = rc.merge_evidence(merged + other, [], max_stops=2)
+    assert [(s["run"], s["tracker"]) for s in capped] == [("c", "other"), ("c", "other"),
+                                                         ("b", TRACKER), ("b", TRACKER)]
+
+
+def test_usable_stops_drop_moved_receivers_and_a_rescaled_floor():
+    layout = make_layout()
+    stops = make_evidence(places=PLACES_M[:2], visits=1)
+    info = core.layout_snapshot(layout)["floors"]["Home"]
+    assert [len(s["rx_now"]) for s in rc.usable_stops(stops, "Home", info)] == [8, 8]
+    # One receiver moved 0.5 m on the map since: its readings go.
+    moved = copy.deepcopy(layout)
+    moved["floor"][0]["receivers"][0]["cords"]["x"] += 0.5 * SCALE
+    info = core.layout_snapshot(moved)["floors"]["Home"]
+    assert all("rx_nw" not in s["rx_now"] for s in rc.usable_stops(stops, "Home", info))
+    # 0.2 m is a nudge, kept.
+    nudged = copy.deepcopy(layout)
+    nudged["floor"][0]["receivers"][0]["cords"]["x"] += 0.2 * SCALE
+    info = core.layout_snapshot(nudged)["floors"]["Home"]
+    assert all("rx_nw" in s["rx_now"] for s in rc.usable_stops(stops, "Home", info))
+    # The floor rescaled: none of it compares any more.
+    rescaled = copy.deepcopy(layout)
+    rescaled["floor"][0]["scale"] = SCALE * 1.05
+    info = core.layout_snapshot(rescaled)["floors"]["Home"]
+    assert rc.usable_stops(stops, "Home", info) == []
+    # Another floor's stops aren't this floor's.
+    assert rc.usable_stops(stops, "Upstairs", core.layout_snapshot(layout)["floors"]["Home"]) == []
+
+
+def test_places_link_stops_a_metre_apart():
+    def at(*xs):
+        return [{"truth": [x * SCALE, 0.0]} for x in xs]
+    # 0.8 m steps chain into one place (single linkage); 1.2 m is another.
+    assert rc.place_ids(at(0.0, 0.8, 1.6, 2.8), SCALE) == [0, 0, 0, 1]
+    assert rc.place_ids(at(5.0, 0.0, 5.5), SCALE) == [0, 1, 0]
+    assert rc.place_ids([], SCALE) == []
+
+
+def test_a_place_counts_once_however_often_the_robot_stopped_there():
+    layout = make_layout()
+    info = core.layout_snapshot(layout)["floors"]["Home"]
+    once = rc.usable_stops(make_evidence(places=PLACES_M[:4], visits=1), "Home", info)
+    thrice = rc.usable_stops(make_evidence(places=PLACES_M[:4], visits=3), "Home", info)
+    w1 = sum(r[3] for r in rc.fit_rows(once, info, rc.place_ids(once, SCALE)))
+    w3 = sum(r[3] for r in rc.fit_rows(thrice, info, rc.place_ids(thrice, SCALE)))
+    assert w3 == pytest.approx(w1, rel=0.02)
+    # A receiver closer than MIN_TRUE_M (in 3-D: a tag held up at its height) carries no row.
+    near = [{**once[0], "truth": [0.6 * SCALE, 0.6 * SCALE], "h": RX_H}]
+    rows = rc.fit_rows(near, info, [0])
+    assert "rx_nw" not in {r[0] for r in rows} and len(rows) == 7
+
+
+# --------------------------------------------------------------------------- #
+# Fits
+# --------------------------------------------------------------------------- #
+def test_the_robot_fit_recovers_the_gains_and_the_tags_trim():
+    layout = make_layout()
+    info = core.layout_snapshot(layout)["floors"]["Home"]
+    stops = rc.usable_stops(make_evidence(), "Home", info)
+    rows = rc.fit_rows(stops, info, rc.place_ids(stops, SCALE))
+    corrections, trims = rc.fit_robot(rows, rc._in_use_log(info), {})
+    want, want_trim = expected()
+    for rid, c in corrections.items():
+        assert 30 * math.log10(c / want[rid]) == pytest.approx(0.0, abs=0.6), rid
+    assert trims[TRACKER] == pytest.approx(want_trim, abs=0.6)
+    # Their geometric mean stays the one in use: other trackers see the same scale.
+    assert np.mean(np.log10(list(corrections.values()))) == pytest.approx(0.0, abs=1e-3)
+    # With corrections already in use, the fit keeps their mean and moves the trim.
+    in_use = {rid: 1.2 for rid in RX_M}
+    info2 = core.layout_snapshot(make_layout(corrections=in_use))["floors"]["Home"]
+    c2, t2 = rc.fit_robot(rows, rc._in_use_log(info2), {})
+    assert np.mean(np.log10(list(c2.values()))) == pytest.approx(math.log10(1.2), abs=1e-3)
+    assert t2[TRACKER] == pytest.approx(want_trim - 30 * math.log10(1.2), abs=0.6)
+    # Trim only: the corrections in use stay, the trim makes up the tag's bias.
+    c3, t3 = rc.fit_robot(rows, {rid: math.log10(want[rid]) for rid in RX_M}, {}, trim_only=True)
+    assert c3 == {} and t3[TRACKER] == pytest.approx(want_trim, abs=0.6)
+    with pytest.raises(ValueError):
+        rc.fit_robot([], {}, {})
+
+
+def test_walls_dont_drag_the_robot_fit():
+    """A few readings far too long (through walls) barely move a receiver's
+    correction: the loss is robust on both sides."""
+    layout = make_layout()
+    info = core.layout_snapshot(layout)["floors"]["Home"]
+    stops = rc.usable_stops(make_evidence(), "Home", info)
+    walls = copy.deepcopy(stops)
+    for s in walls[::4]:
+        s["rx_now"]["rx_e"] *= 10 ** (15 / 30)       # +15 dB on a quarter of its readings
+    places = rc.place_ids(stops, SCALE)
+    clean, _ = rc.fit_robot(rc.fit_rows(stops, info, places), rc._in_use_log(info), {})
+    dirty, _ = rc.fit_robot(rc.fit_rows(walls, info, places), rc._in_use_log(info), {})
+    assert abs(30 * math.log10(dirty["rx_e"] / clean["rx_e"])) < 2.0
+
+
+def test_the_joint_solve_without_robot_rows_is_auto_calibrations():
+    layout = make_layout()
+    snap = probe_snap(layout)
+    plain = cal_mod.solve(snap, "Home")
+    corrections, trims, stats = rc.solve_joint(snap, "Home", [])
+    assert trims == {} and stats["robot_rows"] == 0
+    for rid, c in plain["receivers"].items():
+        assert 30 * math.log10(corrections[rid] / c) == pytest.approx(0.0, abs=0.05), rid
+    assert stats["error_factor_after"] == pytest.approx(plain["error_factor_after"], abs=0.005)
+    assert stats["pairs_used"] == plain["pairs_used"]
+    with pytest.raises(ValueError):
+        rc.solve_joint({"samples": {}, "receivers": snap["receivers"]}, "Home", [])
+
+
+def test_the_joint_solve_recovers_the_house_with_the_tags_trim():
+    layout = make_layout()
+    info = core.layout_snapshot(layout)["floors"]["Home"]
+    stops = rc.usable_stops(make_evidence(), "Home", info)
+    rows = rc.fit_rows(stops, info, rc.place_ids(stops, SCALE))
+    corrections, trims, stats = rc.solve_joint(probe_snap(layout), "Home", rows)
+    want, want_trim = expected()
+    for rid, c in corrections.items():
+        assert 30 * math.log10(c / want[rid]) == pytest.approx(0.0, abs=0.6), rid
+    assert trims[TRACKER] == pytest.approx(want_trim, abs=0.6)
+    assert stats["robot_rows"] == len(rows)
+    # The robot's say: with probe pairs that disagree (a receiver they make
+    # 9 dB longer than it is), the robot's rows pull it most of the way back.
+    wrong = dict(GAINS_DB, rx_e=GAINS_DB["rx_e"] + 9.0)
+    off, _t, _s = rc.solve_joint(probe_snap(layout, gains_db=wrong), "Home", rows)
+    alone, _t, _s = rc.solve_joint(probe_snap(layout, gains_db=wrong), "Home", [])
+    miss = abs(30 * math.log10(off["rx_e"] / want["rx_e"]))
+    assert miss < 0.5 * abs(30 * math.log10(alone["rx_e"] / want["rx_e"]))
+
+
+# --------------------------------------------------------------------------- #
+# The gate
+# --------------------------------------------------------------------------- #
+def test_the_gate_applies_what_the_robot_found():
+    report = _check(make_evidence(), make_layout())
+    assert report["decision"] == "apply" and report["chosen"] == "robot", report
+    assert report["stops"] == 48 and report["places"] == 24
+    entry = next(c for c in report["candidates"] if c["kind"] == "robot")
+    assert entry["passes"] and entry["error_m"] < entry["in_use_m"] - 0.2
+    assert entry["wins"] * 2 > entry["places"]
+    want, want_trim = expected()
+    assert set(report["corrections"]) == set(RX_M)
+    for rid, c in report["corrections"].items():
+        assert 30 * math.log10(c / want[rid]) == pytest.approx(0.0, abs=0.6)
+    assert report["trims_db"][TRACKER] == pytest.approx(want_trim, abs=0.6)
+    assert [c["kind"] for c in report["candidates"]] == ["in_use", "robot", "trim"]
+
+
+def test_the_gate_keeps_a_house_with_nothing_to_fix():
+    report = _check(make_evidence(gains_db={}, tag_db=0.0), make_layout())
+    assert report["decision"] == "kept", report
+    assert "needs" in report["why"] and report.get("corrections") is None
+
+
+def test_the_gate_keeps_what_is_in_use_when_it_is_already_right():
+    want, want_trim = expected()
+    layout = make_layout(corrections=want, trims={TRACKER: round(want_trim, 2)})
+    assert _check(make_evidence(), layout)["decision"] == "kept"
+
+
+def test_a_tag_that_reads_short_gets_a_trim_alone():
+    want, _ = expected()
+    layout = make_layout(corrections=want)        # the receivers are right, the tag isn't
+    report = _check(make_evidence(), layout)
+    assert report["decision"] == "apply" and report["chosen"] in ("trim", "robot")
+    assert report["trims_db"][TRACKER] == pytest.approx(expected()[1], abs=0.6)
+
+
+def test_too_few_stops_or_places_change_nothing():
+    few_places = make_evidence(places=PLACES_M[:7], visits=4)
+    report = _check(few_places, make_layout())
+    assert report["decision"] == "not_enough" and report["places"] == 7
+    assert "8 places" in report["why"]
+    few_stops = make_evidence(places=PLACES_M[:19], visits=1)
+    assert _check(few_stops, make_layout())["decision"] == "not_enough"
+    assert rc.enough(few_stops, "Home", make_layout())[0] is False
+    assert rc.enough(make_evidence(), "Home", make_layout()) == (True, None)
+    assert _check(make_evidence(), {"floor": []})["decision"] == "not_enough"
+
+
+def test_folds_never_fit_on_the_place_they_score(monkeypatch):
+    events = []
+    real_rows, real_place = rc.fit_rows, rc.place_error_m
+
+    def rows_spy(stops, info, places):
+        events.append(("fit", {s["label"].split("-")[0] for s in stops}))
+        return real_rows(stops, info, places)
+
+    def place_spy(stop, *a, **k):
+        events.append(("place", stop["label"].split("-")[0]))
+        return real_place(stop, *a, **k)
+    monkeypatch.setattr(rc, "fit_rows", rows_spy)
+    monkeypatch.setattr(rc, "place_error_m", place_spy)
+    report = _check(make_evidence(visits=3), make_layout())
+    assert report["decision"] == "apply"
+    trained, scored = None, 0
+    for kind, what in events:
+        if kind == "fit":
+            trained = what
+        elif trained is not None:
+            assert what not in trained, what      # every visit of a place is held out together
+            scored += 1
+    assert scored == 2 * 72                       # robot and trim, every stop once
+    assert events[-1][0] == "fit" and len(events[-1][1]) == 24    # the final fit, on all
+    assert rc.folds_for(list(range(5))) == [[0], [1], [2], [3], [4]]
+    groups = rc.folds_for(list(range(24)))
+    assert len(groups) == rc.MAX_FOLDS and sorted(p for g in groups for p in g) == list(range(24))
+
+
+def test_with_auto_calibration_the_robot_joins_it():
+    layout = make_layout(auto=True)
+    report = _check(make_evidence(), layout, probe=probe_snap(layout))
+    assert [c["kind"] for c in report["candidates"]] == ["in_use", "joint", "trim"]
+    assert report["decision"] == "apply" and report["chosen"] == "joint", report
+    want, want_trim = expected()
+    for rid, c in report["corrections"].items():
+        assert 30 * math.log10(c / want[rid]) == pytest.approx(0.0, abs=0.7)
+    assert report["trims_db"][TRACKER] == pytest.approx(want_trim, abs=0.7)
+    # joint_auto_result: auto-calibration's report, with the joint's corrections and trims.
+    result = rc.joint_auto_result(probe_snap(layout), "Home", make_evidence(), layout)
+    assert result["robot"]["rows"] > 0 and result["robot_trims_db"][TRACKER] == pytest.approx(
+        want_trim, abs=0.7)
+    assert result["receivers"] == pytest.approx(rc.solve_joint(
+        probe_snap(layout), "Home", rc.joint_rows(make_evidence(), "Home", layout))[0])
+    assert all(row["corrected_m"] == pytest.approx(row["measured_m"] * result["receivers"][row["rx"]],
+                                                   abs=0.01) for row in result["matrix"])
+    # No stops left that compare: auto-calibration's own solve, untouched.
+    plain = rc.joint_auto_result(probe_snap(layout), "Home", [], layout)
+    assert "robot" not in plain and plain["receivers"] == cal_mod.solve(probe_snap(layout), "Home")["receivers"]
+
+
+# --------------------------------------------------------------------------- #
+# State, apply, undo
+# --------------------------------------------------------------------------- #
+def _robot(tmp_path, layout=None):
+    hass = make_hass(tmp_path)
+    tasks = []
+
+    def background(coro, name, eager_start=True):
+        task = asyncio.get_running_loop().create_task(coro, name=name)
+        tasks.append(task)
+        return task
+    hass.async_create_background_task = background
+    hass.tasks = tasks
+    robot = rc.get_robot_calibration(hass)
+    return hass, robot
+
+
+def test_state_survives_a_bad_file():
+    for raw in (None, [], "x", {"enabled": "yes", "evidence": [1, {"rx": {}}], "joint": {"Home": 1},
+                                "seen_runs": ["a", 2], "autocal_checked": None}):
+        state = rc._normalize_state(raw)
+        assert state["enabled"] is True and state["joint"] == {} and state["autocal_checked"] is True
+        assert all(isinstance(r, str) for r in state["seen_runs"])
+        assert state["evidence"] == []
+    good = rc._normalize_state({"enabled": False, "joint": {"Home": True}, "evidence": make_evidence()[:2],
+                                "backfilled": True, "autocal_checked": False})
+    assert good["enabled"] is False and good["joint"] == {"Home": True} and len(good["evidence"]) == 2
+    assert good["backfilled"] is True and good["autocal_checked"] is False
+
+
+def test_apply_writes_corrections_and_trim_and_undo_puts_them_back(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        start = make_layout(corrections={"rx_n": 1.1}, trims={"other": 2.0})
+        start["floor"][0]["calibration"] = {"applied_at": "x", "auto": False}
+        await bps.save_bps_data(hass, start)
+        await robot.async_add(make_evidence(), "20261220-120000")
+        assert robot.data["seen_runs"] == ["20261220-120000"]
+        report = await robot.async_check("Home", "test")
+        assert report["decision"] == "applied" and report["chosen"] == "robot", report
+        layout = bps.get_bps_data(hass)
+        floor = layout["floor"][0]
+        want, want_trim = expected()
+        got = {r["entity_id"]: r["correction"] for r in floor["receivers"]}
+        # The robot's corrections keep the mean in use (rx_n's 1.1 among 1.0s).
+        mean_in_use = math.log10(1.1) / 8
+        for rid, c in got.items():
+            assert 30 * (math.log10(c) - mean_in_use - math.log10(want[rid])) == pytest.approx(0, abs=0.6)
+        assert layout["tracker_ref_offsets"]["other"] == 2.0
+        assert layout["tracker_ref_offsets"][TRACKER] == pytest.approx(want_trim - 30 * mean_in_use, abs=0.6)
+        calib = floor["calibration"]
+        assert calib["source"] == "robot" and calib["robot"] == "robot" and calib["auto"] is False
+        assert calib["held_out_after_m"] < calib["held_out_before_m"]
+        assert calib["stops"] == 48 and calib["places"] == 24
+        assert cal_mod.get_calibration_state(hass)["applied"]["Home"] == got
+        view = robot.view("Home")
+        assert view["can_undo"] and view["last"]["decision"] == "applied" and view["last"]["changed"] == 8
+        assert view["stops"] == 48 and view["runs"] == 1 and view["checking"] is False
+        # Saved: a restart keeps the evidence, the outcome and the undo.
+        assert hass._store_backing["bps_robot_calibration"]["previous"]["Home"]["corrections"]["rx_n"] == 1.1
+
+        await robot.async_undo("Home")
+        layout = bps.get_bps_data(hass)
+        floor = layout["floor"][0]
+        assert {r["entity_id"]: r.get("correction") for r in floor["receivers"]} == \
+            {rid: (1.1 if rid == "rx_n" else None) for rid in RX_M}
+        assert layout["tracker_ref_offsets"] == {"other": 2.0}
+        assert floor["calibration"] == {"applied_at": "x", "auto": False}
+        assert cal_mod.get_calibration_state(hass)["applied"]["Home"] == {"rx_n": 1.1}
+        view = robot.view("Home")
+        assert not view["can_undo"] and view["last"]["decision"] == "undone"
+        with pytest.raises(ValueError):
+            await robot.async_undo("Home")
+    asyncio.run(main())
+
+
+def test_a_check_never_applies_under_a_hold_or_over_a_change(tmp_path, monkeypatch):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        cal_mod.get_calibration_state(hass)["hold"] = {"by": "robot survey", "since": 0}
+        report = await robot.async_check("Home", "test")
+        assert report["decision"] == "postponed"
+        assert all("correction" not in r for r in bps.get_bps_data(hass)["floor"][0]["receivers"])
+        assert not robot.view("Home")["can_undo"]
+        cal_mod.get_calibration_state(hass)["hold"] = None
+
+        # The layout changed while the check ran (a receiver moved, a
+        # correction saved): its answer no longer fits, nothing is written.
+        real = rc.check
+
+        def check_then_edit(*args):
+            out = real(*args)
+            edited = copy.deepcopy(bps.get_bps_data(hass))
+            edited["floor"][0]["receivers"][0]["correction"] = 0.9
+            hass.data["bps"]["layout"] = edited
+            return out
+        monkeypatch.setattr(rc, "check", check_then_edit)
+        report = await robot.async_check("Home", "test")
+        assert report["decision"] == "postponed" and "changed" in report["why"]
+        assert [r.get("correction") for r in bps.get_bps_data(hass)["floor"][0]["receivers"]][:2] == [0.9, None]
+        # A floor gone since: kept, and said.
+        monkeypatch.setattr(rc, "check", real)
+        assert (await robot.async_check("Nowhere", "test"))["decision"] == "not_enough"
+    asyncio.run(main())
+
+
+def test_off_means_no_checks(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        await robot.async_set_enabled(False)
+        assert await robot.async_check("Home", "test") is None
+        assert robot.view("Home")["enabled"] is False and robot.view("Home")["last"] is None
+        assert not robot.is_checking()
+        robot.data["joint"]["Home"] = True
+        await robot.async_set_enabled(False)
+        assert robot.data["joint"] == {} and not robot.joint_active("Home")
+    asyncio.run(main())
+
+
+def test_a_spawned_check_shows_as_checking_until_it_ends(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        task = robot.spawn_check("Home", "test")
+        assert robot.view("Home")["checking"] is True and robot.is_checking()
+        assert robot.view("Elsewhere")["checking"] is False
+        await task
+        assert robot.view("Home")["checking"] is False and not robot.is_checking()
+        assert robot.view("Home")["last"]["decision"] == "applied"
+        # One that ends early (off by then) clears all the same.
+        await robot.async_set_enabled(False)
+        await robot.spawn_check("Home", "test")
+        assert not robot.is_checking()
+        # One that fails is logged, never raised, and clears too.
+        await robot.async_set_enabled(True)
+        robot.data["evidence"] = None
+        await robot.spawn_check("Home", "test")
+        assert not robot.is_checking()
+    asyncio.run(main())
+
+
+def test_backfill_reads_each_run_once(tmp_path):
+    hass, robot = _robot(tmp_path)
+    reads = []
+    header, stop_rows, scores = _run_parts()
+
+    def loader(run_id, fail=False):
+        def load():
+            reads.append(run_id)
+            if fail:
+                raise OSError("gone")
+            return {"id": run_id, "header": header, "stops": stop_rows, "scores": scores}
+        return load
+
+    async def main():
+        await robot.async_add([], "seen")
+        added = await robot.async_backfill({"seen": loader("seen"), "new": loader("new"),
+                                            "bad": loader("bad", fail=True)})
+        assert added == 1 and reads == ["new", "bad"]
+        assert [s["run"] for s in robot.data["evidence"]] == ["new"]
+        assert robot.data["backfilled"] is True and "new" in robot.data["seen_runs"]
+        assert await robot.async_backfill({"other": loader("other")}) == 0 and reads == ["new", "bad"]
+    asyncio.run(main())
+
+
+def test_with_auto_calibration_on_a_check_waits_for_its_window(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        layout = make_layout(auto=True)
+        await bps.save_bps_data(hass, layout)
+        await robot.async_add(make_evidence(), "r1")
+        cal = cal_mod.get_calibration_state(hass)
+        cal.update(mode="auto", started_at=time.time(), receivers=cal_mod._build_receiver_map(layout))
+        report = await robot.async_check("Home", "test")
+        assert report["decision"] == "waiting" and robot.data["autocal_checked"] is False
+        # Too few stops says so, rather than waiting.
+        few = make_evidence(places=PLACES_M[:3], run="r0")
+        robot.data["evidence"] = few
+        assert (await robot.async_check("Home", "test"))["decision"] == "not_enough"
+        robot.data["evidence"] = make_evidence()
+
+        # The window is warm but the probes can't solve the floor: auto
+        # calibration leaves it alone, so the robot may set it.
+        cal["started_at"] = time.time() - cal_mod.AUTO_MIN_WINDOW - 1
+        cal["samples"] = {}
+        report = await robot.async_check("Home", "test")
+        assert report["chosen"] == "robot" and report["auto_calibration"] is False
+        await robot.async_undo("Home")
+
+        # Warm, with probe pairs: the robot joins auto calibration.
+        cal["samples"] = probe_snap(layout)["samples"]
+        report = await robot.async_check("Home", "test")
+        assert report["decision"] == "applied" and report["chosen"] == "joint", report
+        assert robot.joint_active("Home") and report["auto_calibration"] is True
+        floor = bps.get_bps_data(hass)["floor"][0]
+        assert floor["calibration"]["auto"] is True and floor["calibration"]["robot"] == "joint"
+
+        # From then on auto-calibration's own re-solves carry the robot's
+        # stops, and the tag's trim with them.
+        edited = copy.deepcopy(bps.get_bps_data(hass))
+        edited["tracker_ref_offsets"] = {}
+        await bps.save_bps_data(hass, edited)
+        await cal_mod._auto_solve_and_apply_locked(hass, cal)
+        layout_now = bps.get_bps_data(hass)
+        want, want_trim = expected()
+        assert layout_now["tracker_ref_offsets"][TRACKER] == pytest.approx(want_trim, abs=0.7)
+        assert layout_now["floor"][0]["calibration"]["source"] == "robot"
+        assert cal["results"]["Home"]["robot"]["rows"] > 0
+        # Nothing moved since: no rewrite.
+        saved = len(hass._store_saves)
+        await cal_mod._auto_solve_and_apply_locked(hass, cal)
+        assert len(hass._store_saves) == saved
+        # Undo puts auto calibration back on its own.
+        await robot.async_undo("Home")
+        assert not robot.joint_active("Home")
+        await cal_mod._auto_solve_and_apply_locked(hass, cal)
+        assert "robot" not in cal["results"]["Home"]
+        assert "source" not in bps.get_bps_data(hass)["floor"][0]["calibration"]
+    asyncio.run(main())
+
+
+def test_turning_auto_calibration_on_checks_again_at_its_first_solve(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        spawned = []
+        robot.spawn_check = lambda floor, reason: spawned.append((floor, reason))
+        robot.after_auto_solve(["Home"])
+        assert spawned == []                              # nothing turned on yet
+        robot.note_autocal_on()
+        robot.after_auto_solve(["Home", "Empty"])
+        assert spawned == [("Home", "auto-calibration was turned on")]
+        robot.after_auto_solve(["Home"])
+        assert len(spawned) == 1                          # once
+        # A resume at startup is not a turn-on.
+        hass.async_create_task = lambda coro, *a, **k: asyncio.get_running_loop().create_task(coro)
+        notes = []
+        robot.note_autocal_on = lambda: notes.append(1)
+        cal_mod.get_calibration_state(hass)
+        await cal_mod.set_auto_calibration(hass, True, resumed=True)
+        assert notes == []
+        await cal_mod.set_auto_calibration(hass, False)
+        await cal_mod.set_auto_calibration(hass, True)
+        assert notes == [1]
+        await cal_mod.set_auto_calibration(hass, True)
+        assert notes == [1]                               # already on
+        await cal_mod.set_auto_calibration(hass, False)
+    asyncio.run(main())
+
+
+def test_the_calibration_api_says_where_corrections_came_from(tmp_path):
+    hass = make_hass(tmp_path)
+
+    async def main():
+        layout = make_layout(corrections={"rx_n": 1.1})
+        layout["floor"][0]["calibration"] = {"source": "robot"}
+        layout["floor"].append({"name": "Up", "scale": 50, "receivers": [],
+                                "calibration": {"auto": True}})
+        await bps.save_bps_data(hass, layout)
+        payload = cal_mod._api_payload(hass, cal_mod.get_calibration_state(hass))
+        assert payload["in_use_source"] == {"Home": "robot"}
+        hass.data["bps"]["layout"] = {"floor": [None, {"name": 3, "calibration": {"source": "robot"}}]}
+        assert cal_mod._corrections_source(hass) == {}
+    asyncio.run(main())
+
+
+# --------------------------------------------------------------------------- #
+# The survey's side: each run feeds it, the panel drives it
+# --------------------------------------------------------------------------- #
+def _survey_env(tmp_path, monkeypatch):
+    from test_survey import Env
+    return Env(tmp_path, monkeypatch)
+
+
+def test_a_finished_run_keeps_its_stops_and_checks(tmp_path, monkeypatch):
+    from bps import survey
+    seen = []
+    real = rc.evidence_from_run
+
+    def spy(run_id, header, stop_rows, scores):
+        seen.append((run_id, header, stop_rows, scores))
+        assert real(run_id, header, stop_rows, scores) == []     # two receivers: nothing
+        return make_evidence(places=PLACES_M[:2], visits=1, run=run_id)
+    monkeypatch.setattr(rc, "evidence_from_run", spy)
+
+    async def main():
+        env = _survey_env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)
+        status, body = await env.post("start", max_spots=2, dwell=60)
+        assert status == 200, body
+        run_id = body["run"]["id"]
+        await env.mgr.task
+        (got_id, header, stop_rows, scores), = seen
+        assert got_id == run_id and header["layout"]["floors"]["F"]["receivers"]
+        assert [s["label"] for s in stop_rows] == ["hall-1", "kitchen-1"]
+        assert all(s["valid"] for s in stop_rows)
+        assert {r for s in scores["stops"] for r in s["receivers"]} == {"probe_a", "probe_b"}
+        robot = rc.get_robot_calibration(env.hass)
+        assert [s["run"] for s in robot.data["evidence"]] == [run_id, run_id]
+        assert robot.data["seen_runs"] == [run_id]
+        await asyncio.gather(*robot.tasks)
+        status, st = await env.get()
+        view = st["robot_calibration"]
+        assert view["last"]["decision"] == "not_enough" and view["last"]["reason"] == f"after run {run_id}"
+        assert view["enabled"] is True and view["checking"] is False
+
+        # Off: the stops are still kept, no check runs.
+        status, _ = await env.post("calibrate_enable", enabled=False)
+        assert status == 200
+        robot.data["last"] = {}
+        env.world.advance(600)
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200, body
+        await env.mgr.task
+        assert len(seen) == 2 and len(robot.data["evidence"]) == 4 and robot.data["last"] == {}
+    asyncio.run(main())
+
+
+def test_the_panel_actions(tmp_path, monkeypatch):
+    from bps import survey
+
+    async def main():
+        env = _survey_env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        robot = rc.get_robot_calibration(env.hass)
+        status, res = await env.post("calibrate_enable", enabled="yes")
+        assert status == 400
+        status, res = await env.post("calibrate_enable", enabled=False)
+        assert status == 200 and res["robot_calibration"]["enabled"] is False
+        status, res = await env.post("calibrate_check")
+        assert status == 400 and "off" in res["error"]
+        status, res = await env.post("calibrate_enable", enabled=True)
+        assert status == 200 and res["robot_calibration"]["enabled"] is True
+
+        # A check: the answer already says it runs, then its outcome shows.
+        # (Held on an event: the test's executor runs inline and never yields.)
+        gate = asyncio.Event()
+        real_locked = rc.RobotCalibration._check_locked
+
+        async def held(self, *args):
+            await gate.wait()
+            return await real_locked(self, *args)
+        monkeypatch.setattr(rc.RobotCalibration, "_check_locked", held)
+        status, res = await env.post("calibrate_check")
+        assert status == 200 and res["robot_calibration"]["checking"] is True
+        status, again = await env.post("calibrate_check")
+        assert status == 400 and "already" in again["error"]
+        status, undo = await env.post("calibrate_undo")
+        assert status == 400 and "running" in undo["error"]
+        gate.set()
+        await asyncio.gather(*robot.tasks)
+        status, st = await env.get()
+        assert st["robot_calibration"]["checking"] is False
+        assert st["robot_calibration"]["last"]["decision"] == "not_enough"
+        assert st["robot_calibration"]["last"]["reason"] == "checked again from the panel"
+        status, undo = await env.post("calibrate_undo")
+        assert status == 400 and "Nothing to undo" in undo["error"]
+
+        # Not while a run is on.
+        monkeypatch.setattr(survey.SurveyManager, "active", property(lambda self: True))
+        for action in ("calibrate_check", "calibrate_undo"):
+            status, res = await env.post(action)
+            assert status == 400 and "running" in res["error"], action
+    asyncio.run(main())
+
+
+def test_runs_made_before_count_from_the_first_start(tmp_path, monkeypatch):
+    from bps import survey
+
+    async def main():
+        env = _survey_env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)
+        status, body = await env.post("start", max_spots=2, dwell=60)
+        assert status == 200, body
+        run_id = body["run"]["id"]
+        await env.mgr.task
+        # As if this version had just been installed: nothing kept yet.
+        robot = rc.get_robot_calibration(env.hass)
+        await asyncio.gather(*robot.tasks)
+        robot.data = rc._empty_state()
+        loaded = []
+        real = rc.evidence_from_payload
+
+        def spy(payload):
+            loaded.append(payload["header"]["run_id"])
+            return real(payload)
+        monkeypatch.setattr(rc, "evidence_from_payload", spy)
+        await survey.async_setup_survey(env.hass)
+        await asyncio.gather(*robot.tasks)
+        assert loaded == [run_id] and robot.data["backfilled"] is True
+        assert robot.data["seen_runs"] == [run_id]
+        # Once: the next start reads nothing.
+        await survey.async_setup_survey(env.hass)
+        await asyncio.gather(*robot.tasks)
+        assert loaded == [run_id]
+        await survey.async_shutdown_survey(env.hass)
+    asyncio.run(main())
+
+
+# --------------------------------------------------------------------------- #
+# The panel
+# --------------------------------------------------------------------------- #
+def test_the_panel_says_what_the_last_check_did(tmp_path):
+    from test_panel_js import NODE, SCRIPT, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = (_fn("surveyNum") + _fn("surveyWhen") + _fn("surveyFmtTime") + _fn("surveyCalibText") + r"""
+const m = (v, d) => v.toFixed(d) + " m";
+const cands = [
+  { kind: "in_use", label: "what's in use now", error_m: 1.23, in_use_m: 1.23, places: 20, wins: 0 },
+  { kind: "robot", label: "corrections and trim from the robot's stops", error_m: 0.82, in_use_m: 1.23, places: 20, wins: 15 },
+];
+const rc = (over) => Object.assign({ enabled: true, checking: false, stops: 72, runs: 4, joint: false }, over);
+console.log(JSON.stringify({
+  none: surveyCalibText(null, m),
+  off: surveyCalibText(rc({ enabled: false }), m),
+  checking: surveyCalibText(rc({ checking: true }), m),
+  fresh: surveyCalibText(rc({ stops: 0, runs: 0, last: null }), m),
+  unchecked: surveyCalibText(rc({ stops: 1, runs: 1, last: null }), m),
+  applied: surveyCalibText(rc({ last: { decision: "applied", chosen: "robot", candidates: cands,
+    checked_at: 1766500000, trims_db: { "device_tracker.tag": 5.53 } } }), m),
+  joint: surveyCalibText(rc({ joint: true, last: { decision: "kept", why: "Best was 1.12 m." } }), m),
+  short: surveyCalibText(rc({ last: { decision: "not_enough", why: "2 stop(s) at 2 place(s) so far." } }), m),
+  undone: surveyCalibText(rc({ last: { decision: "undone", undone_at: 1766500000 } }), m),
+}).replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")));
+""")
+    out = _node(tmp_path, js)
+    assert out["none"] == ""
+    assert out["off"].startswith("Off:")
+    assert out["checking"] == "Checking the robot's stops…"
+    assert out["fresh"].startswith("No stops kept yet")
+    assert out["unchecked"] == "1 stop kept from 1 run; not checked yet."
+    assert "corrections and trim from the robot's stops" in out["applied"]
+    assert "0.82 m from the truth instead of 1.23 m, closer at 15 of 20." in out["applied"]
+    assert "device_tracker.tag +5.5 dB" in out["applied"]
+    assert out["joint"].startswith("Checked ") and "kept what's in use. Best was 1.12 m." in out["joint"]
+    assert out["joint"].endswith("Auto calibration keeps the robot's stops in its solve.")
+    assert out["short"] == "2 stop(s) at 2 place(s) so far."
+    assert out["undone"].startswith("Undone ")
+    # The panel speaks the backend's decisions, and nothing else.
+    for decision in ("applied", "kept", "undone"):
+        assert f'"{decision}"' in _fn("surveyCalibText")
+
+
+def test_the_calibration_tab_says_when_the_robot_set_the_corrections(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = (_fn("selectedFloorResult") + _fn("calibCorrectionsInUse") + _fn("calibNotInUseNote") + r"""
+const sameFloorName = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+const mapname = { value: "Home" };
+let calibInUse = { Home: { a: 1.2 }, Up: {} }, calibInUseSource = { Home: "robot" };
+const out = { robot: calibNotInUseNote({ floor: "home" }), empty: calibNotInUseNote({ floor: "Up" }) };
+calibInUseSource = null; out.older = calibNotInUseNote({ floor: "Home" });
+calibInUseSource = {}; out.auto = calibNotInUseNote({ floor: "Home" });
+console.log(JSON.stringify(out));
+""")
+    out = _node(tmp_path, js)
+    assert out["robot"].startswith("The corrections in use came from the robot's runs")
+    assert out["empty"].startswith("No corrections in use on this floor")
+    assert out["older"] == "" and out["auto"] == ""
