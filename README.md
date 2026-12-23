@@ -439,6 +439,10 @@ source. Corrections are **relative** (normalized so they never rescale all
 distances at once); the absolute scale stays with Bermuda's own
 `ref_power`/`attenuation`. **Reset corrections** removes them.
 
+The matrix is the last run's report, and it stays on screen after a reset. Its
+last two columns tell the two apart: **solved correction** is what that run came
+up with, **in use now** is what BPS multiplies by today (*none* after a reset).
+
 ### Auto calibration
 
 Toggle **Auto calibration** and it runs permanently: sampling every 30 seconds

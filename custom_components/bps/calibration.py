@@ -50,6 +50,7 @@ _LOGGER = logging.getLogger(__name__)
 from .access import admin_only
 from .storage import (
     BPS_FILE_LOCK,
+    get_bps_data,
     get_bps_data_for_edit,
     save_bps_data,
     load_calib_state,
@@ -1052,6 +1053,34 @@ def _status_payload(cal: dict) -> dict:
     return payload
 
 
+def _corrections_in_use(hass) -> dict:
+    """{floor: {receiver: correction}} the tracking loop applies right now.
+
+    Read from the saved layout, not from the last solve: a solve only proposes
+    corrections, and a reset takes them out of the layout while the solve's
+    report stays. Every floor is listed, an empty dict meaning none in use.
+    """
+    layout = get_bps_data(hass)
+    floors = layout.get("floor") if isinstance(layout, dict) else None
+    in_use = {}
+    for floor in floors if isinstance(floors, list) else []:
+        if not isinstance(floor, dict) or not isinstance(floor.get("name"), str):
+            continue
+        receivers = floor.get("receivers")
+        in_use[floor["name"]] = {
+            str(r.get("entity_id")): r["correction"]
+            for r in (receivers if isinstance(receivers, list) else [])
+            if isinstance(r, dict)
+            and isinstance(r.get("correction"), (int, float))
+            and r["correction"] > 0
+        }
+    return in_use
+
+
+def _api_payload(hass, cal: dict) -> dict:
+    return {**_status_payload(cal), "in_use": _corrections_in_use(hass)}
+
+
 class BPSCalibrationAPI(HomeAssistantView):
     """Start, watch, apply, and reset receiver calibration."""
 
@@ -1061,7 +1090,7 @@ class BPSCalibrationAPI(HomeAssistantView):
 
     async def get(self, request):
         hass = request.app["hass"]
-        return web.json_response(_status_payload(get_calibration_state(hass)))
+        return web.json_response(_api_payload(hass, get_calibration_state(hass)))
 
     @admin_only
     async def post(self, request):
@@ -1080,7 +1109,7 @@ class BPSCalibrationAPI(HomeAssistantView):
         if cal.get("hold") and (action in ("start", "apply", "reset", "auto")
                                 or (action == "cancel" and cal["mode"] == "auto")):
             # The message last: the status payload carries an "error" of its own.
-            return web.json_response({**_status_payload(cal), "error": HOLD_MESSAGE}, status=400)
+            return web.json_response({**_api_payload(hass, cal), "error": HOLD_MESSAGE}, status=400)
 
         try:
             if action == "start":
@@ -1106,15 +1135,15 @@ class BPSCalibrationAPI(HomeAssistantView):
             elif action == "apply":
                 updated = await apply_corrections(hass, cal, data.get("floor") or cal.get("floor"))
                 await save_calibration_state(hass)
-                return web.json_response({"applied": updated, **_status_payload(cal)})
+                return web.json_response({"applied": updated, **_api_payload(hass, cal)})
             elif action == "reset":
                 removed = await reset_corrections(hass, cal, data.get("floor") or cal.get("floor"))
                 await save_calibration_state(hass)
-                return web.json_response({"reset": removed, **_status_payload(cal)})
+                return web.json_response({"reset": removed, **_api_payload(hass, cal)})
             else:
                 return web.json_response({"error": f"Unknown action {action!r}"}, status=400)
         except ValueError as e:
             # The message last: the status payload carries an "error" of its own.
-            return web.json_response({**_status_payload(cal), "error": str(e)}, status=400)
+            return web.json_response({**_api_payload(hass, cal), "error": str(e)}, status=400)
 
-        return web.json_response(_status_payload(cal))
+        return web.json_response(_api_payload(hass, cal))
