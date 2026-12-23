@@ -284,9 +284,13 @@ def test_a_place_counts_once_however_often_the_robot_stopped_there():
     info = core.layout_snapshot(layout)["floors"]["Home"]
     once = rc.usable_stops(make_evidence(places=PLACES_M[:4], visits=1), "Home", info)
     thrice = rc.usable_stops(make_evidence(places=PLACES_M[:4], visits=3), "Home", info)
+    # A place's stops share one stop's weight, one visit or three.
     w1 = sum(r[3] for r in rc.fit_rows(once, info, rc.place_ids(once, SCALE)))
     w3 = sum(r[3] for r in rc.fit_rows(thrice, info, rc.place_ids(thrice, SCALE)))
     assert w3 == pytest.approx(w1, rel=0.02)
+    # Only the receivers asked for.
+    assert {r[0] for r in rc.fit_rows(once, info, rc.place_ids(once, SCALE), {"rx_n", "rx_s"})} == \
+        {"rx_n", "rx_s"}
     # A receiver closer than MIN_TRUE_M (in 3-D: a tag held up at its height) carries no row.
     near = [{**once[0], "truth": [0.6 * SCALE, 0.6 * SCALE], "h": RX_H}]
     rows = rc.fit_rows(near, info, [0])
@@ -459,9 +463,9 @@ def test_folds_never_fit_on_the_place_they_score(monkeypatch):
     events = []
     real_rows, real_place = rc.fit_rows, rc.place_error_m
 
-    def rows_spy(stops, info, places):
+    def rows_spy(stops, info, places, receivers=None):
         events.append(("fit", {s["label"].split("-")[0] for s in stops}))
-        return real_rows(stops, info, places)
+        return real_rows(stops, info, places, receivers)
 
     def place_spy(stop, *a, **k):
         events.append(("place", stop["label"].split("-")[0]))
@@ -530,10 +534,15 @@ def test_state_survives_a_bad_file():
         assert state["enabled"] is True and state["joint"] == {} and state["autocal_checked"] is True
         assert all(isinstance(r, str) for r in state["seen_runs"])
         assert state["evidence"] == []
-    good = rc._normalize_state({"enabled": False, "joint": {"Home": True}, "evidence": make_evidence()[:2],
+    good = rc._normalize_state({"enabled": False, "evidence": make_evidence()[:2],
+                                "joint": {"Home": {"runs": ["r1", 2], "trim": False}, "Attic": True},
+                                "trim_owner": {"tag": "Home", "x": 1},
                                 "backfilled": True, "autocal_checked": False})
-    assert good["enabled"] is False and good["joint"] == {"Home": True} and len(good["evidence"]) == 2
+    assert good["enabled"] is False and len(good["evidence"]) == 2
+    assert good["joint"] == {"Home": {"runs": ["r1"], "trim": False}}
+    assert good["trim_owner"] == {"tag": "Home"}
     assert good["backfilled"] is True and good["autocal_checked"] is False
+    assert rc._normalize_state({"joint": {"Home": {"runs": []}}})["joint"] == {"Home": {"runs": [], "trim": True}}
 
 
 def test_apply_writes_corrections_and_trim_and_undo_puts_them_back(tmp_path):
@@ -625,8 +634,8 @@ def test_undoing_a_second_joint_change_keeps_the_robot_in(tmp_path):
 
 def test_off_from_the_stored_state_keeps_the_robot_out_of_the_solve():
     robot = rc.RobotCalibration(make_hass())
-    robot.data = rc._normalize_state({"enabled": False, "joint": {"Home": True}})
-    assert robot.data["joint"] == {"Home": True} and not robot.joint_active("Home")
+    robot.data = rc._normalize_state({"enabled": False, "joint": {"Home": {"runs": ["r1"]}}})
+    assert robot.data["joint"] == {"Home": {"runs": ["r1"], "trim": True}} and not robot.joint_active("Home")
     robot.data["enabled"] = True
     assert robot.joint_active("Home")
 
@@ -642,7 +651,8 @@ def test_a_joint_floor_whose_stops_no_longer_compare_is_plain_auto_calibration(t
         rescaled = copy.deepcopy(layout)
         rescaled["floor"][0]["scale"] = SCALE * 1.2
         await bps.save_bps_data(hass, rescaled)
-        robot.data["joint"]["Home"] = True
+        robot.data["joint"]["Home"] = {"runs": ["r1"], "trim": True}
+        robot.data["trim_owner"][TRACKER] = "Home"
         cal = cal_mod.get_calibration_state(hass)
         cal.update(mode="auto", receivers=cal_mod._build_receiver_map(rescaled),
                    samples=probe_snap(rescaled)["samples"])
@@ -856,7 +866,8 @@ def test_turning_auto_calibration_on_checks_again_at_its_first_solve(tmp_path):
         robot.spawn_check = lambda floor, reason: spawned.append((floor, reason))
         robot.after_auto_solve(["Home"])
         assert spawned == []                              # nothing turned on yet
-        robot.note_autocal_on()
+        await robot.async_note_autocal_on()
+        assert hass._store_backing["bps_robot_calibration"]["autocal_checked"] is False   # saved
         robot.after_auto_solve(["Home", "Empty"])
         assert spawned == [("Home", "auto-calibration was turned on")]
         robot.after_auto_solve(["Home"])
@@ -864,7 +875,9 @@ def test_turning_auto_calibration_on_checks_again_at_its_first_solve(tmp_path):
         # A resume at startup is not a turn-on.
         hass.async_create_task = lambda coro, *a, **k: asyncio.get_running_loop().create_task(coro)
         notes = []
-        robot.note_autocal_on = lambda: notes.append(1)
+        async def note():
+            notes.append(1)
+        robot.async_note_autocal_on = note
         cal_mod.get_calibration_state(hass)
         await cal_mod.set_auto_calibration(hass, True, resumed=True)
         assert notes == []
@@ -908,9 +921,11 @@ def test_a_finished_run_keeps_its_stops_and_checks(tmp_path, monkeypatch):
     seen = []
     real = rc.evidence_from_run
 
-    def spy(run_id, header, stop_rows, scores):
+    def spy(run_id, header, stop_rows, scores, sensors=None, max_age=None):
         seen.append((run_id, header, stop_rows, scores))
-        assert real(run_id, header, stop_rows, scores) == []     # two receivers: nothing
+        assert real(run_id, header, stop_rows, scores, sensors, max_age) == []   # two receivers: nothing
+        # The run's own readings, and the tracking loop's age limit.
+        assert {r["receiver"] for r in sensors} == {"probe_a", "probe_b"} and max_age == 30
         return make_evidence(places=PLACES_M[:2], visits=1, run=run_id)
     monkeypatch.setattr(rc, "evidence_from_run", spy)
 
@@ -1025,9 +1040,10 @@ def test_runs_made_before_count_from_the_first_start(tmp_path, monkeypatch):
         loaded = []
         real = rc.evidence_from_payload
 
-        def spy(payload):
+        def spy(payload, max_age=None):
             loaded.append(payload["header"]["run_id"])
-            return real(payload)
+            assert max_age == 30
+            return real(payload, max_age)
         monkeypatch.setattr(rc, "evidence_from_payload", spy)
         await survey.async_setup_survey(env.hass)
         await asyncio.gather(*robot.tasks)
@@ -1066,6 +1082,17 @@ console.log(JSON.stringify({
   joint: surveyCalibText(rc({ joint: true, last: { decision: "kept", why: "Best was 1.12 m." } }), m),
   short: surveyCalibText(rc({ last: { decision: "not_enough", why: "2 stop(s) at 2 place(s) so far." } }), m),
   undone: surveyCalibText(rc({ last: { decision: "undone", undone_at: 1766500000 } }), m),
+  // A joint re-solve moved the trim since the check: the one in use now.
+  moved: surveyCalibText(rc({ trims_now: { "device_tracker.tag": 6.21 }, last: { decision: "applied",
+    chosen: "robot", candidates: cands, checked_at: 1766500000, trims_db: { "device_tracker.tag": 5.53 } } }), m),
+  // Kept: in the grid's unit, from the candidates.
+  feet: surveyCalibText(rc({ margin_m: 0.03, last: { decision: "kept", chosen: null, checked_at: 1766500000,
+    why: "Best was 0.82 m", candidates: [cands[0], Object.assign({}, cands[1], { wins: 9, passes: false })] } }),
+    (v, d) => (v * 3.28084).toFixed(d) + " ft"),
+  // Kept although one passed (turned off mid-check, the floor gone): its why.
+  offmid: surveyCalibText(rc({ last: { decision: "kept", chosen: "robot", checked_at: 1766500000,
+    why: "Calibrate from runs was turned off during the check.",
+    candidates: [cands[0], Object.assign({}, cands[1], { passes: true })] } }), m),
 }).replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")));
 """)
     out = _node(tmp_path, js)
@@ -1081,6 +1108,10 @@ console.log(JSON.stringify({
     assert out["joint"].endswith("Auto calibration keeps the robot's stops in its solve.")
     assert out["short"] == "2 stop(s) at 2 place(s) so far."
     assert out["undone"].startswith("Undone ")
+    assert "device_tracker.tag +6.2 dB" in out["moved"] and "5.5" not in out["moved"]
+    assert out["feet"].endswith("kept what's in use. Best was 2.69 ft against 4.04 ft in use, better at "
+                                "9 of 20 places; a change needs 0.10 ft better at most places.")
+    assert out["offmid"].endswith("kept what's in use. Calibrate from runs was turned off during the check.")
     # The panel speaks the backend's decisions, and nothing else.
     for decision in ("applied", "kept", "undone"):
         assert f'"{decision}"' in _fn("surveyCalibText")
@@ -1090,19 +1121,40 @@ def test_the_calibration_tab_says_when_the_robot_set_the_corrections(tmp_path):
     from test_panel_js import NODE, _fn, _node
     if NODE is None:
         pytest.skip("node not installed")
-    js = (_fn("selectedFloorResult") + _fn("calibCorrectionsInUse") + _fn("calibNotInUseNote") + r"""
+    js = (_fn("selectedFloorResult") + _fn("calibCorrectionsInUse") + _fn("calibRobotNote")
+          + _fn("calibNotInUseNote") + _fn("renderCalibration") + r"""
 const sameFloorName = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 const mapname = { value: "Home" };
 let calibInUse = { Home: { a: 1.2 }, Up: {} }, calibInUseSource = { Home: "robot" };
 const out = { robot: calibNotInUseNote({ floor: "home" }), empty: calibNotInUseNote({ floor: "Up" }) };
 calibInUseSource = null; out.older = calibNotInUseNote({ floor: "Home" });
 calibInUseSource = {}; out.auto = calibNotInUseNote({ floor: "Home" });
-console.log(JSON.stringify(out));
+// Without a probe solve to show (auto calibration off, or it can't solve
+// the floor), the robot's corrections still say where they came from.
+const el = () => ({ style: {}, disabled: false, checked: false, textContent: "", innerHTML: "" });
+const calibAuto = el(), calibManualControls = el(), calibStart = el(), calibCancel = el(), calibApply = el(),
+      calibDuration = el(), calibReset = el(), calibHold = el(), calibStatus = el(), calibResults = el();
+let calibLastResults = {}, surveyReady = false;
+const surveyRunActive = () => false, pollSurvey = () => {}, renderCalibrationResult = () => {},
+      calibMissingNow = () => ({ missUnmatched: [], missNoData: [] });
+renderCalibration({ mode: "off", state: "idle", results: {}, in_use: { Home: { a: 1.2 } },
+                    in_use_source: { Home: "robot" } });
+out.idle = calibStatus.textContent;
+renderCalibration({ mode: "auto", state: "sampling", results: {}, in_use: { Home: { a: 1.2 } },
+                    in_use_source: { Home: "robot" } });
+out.auto_none = calibStatus.textContent;
+renderCalibration({ mode: "off", state: "idle", results: {}, in_use: {}, in_use_source: {} });
+out.idle_plain = calibStatus.textContent;
+console.log(JSON.stringify(out).replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")));
 """)
     out = _node(tmp_path, js)
     assert out["robot"].startswith("The corrections in use came from the robot's runs")
     assert out["empty"].startswith("No corrections in use on this floor")
     assert out["older"] == "" and out["auto"] == ""
+    robot_note = "The corrections in use came from the robot's runs (Robot survey tab, Calibrate from runs)."
+    assert out["idle"].startswith("Idle.") and out["idle"].endswith(robot_note)
+    assert out["auto_none"].startswith("Auto calibration running") and out["auto_none"].endswith(robot_note)
+    assert robot_note not in out["idle_plain"]
 
 
 def test_the_card_escapes_and_hides_what_it_should(tmp_path):
@@ -1132,6 +1184,9 @@ renderSurveyCalibration(st({ enabled: true, checking: false, can_undo: true, sto
 out.undoable = view();
 renderSurveyCalibration(st({ enabled: true, checking: true, can_undo: true, stops: 30, runs: 2, last }));
 out.checking = view();
+renderSurveyCalibration(st({ enabled: true, checking: false, can_undo: true, stops: 30, runs: 2,
+  last: Object.assign({}, last, { decision: "applied", chosen: "in_use" }) }));
+out.applied = view();
 renderSurveyCalibration(st({ enabled: true, checking: false, can_undo: true, stops: 30, runs: 2, last }, { state: "running" }));
 out.running = view();
 renderSurveyCalibration(st({ enabled: true, checking: false, can_undo: true, stops: 30, runs: 2, last }, { is_admin: false }));
@@ -1150,6 +1205,9 @@ console.log(JSON.stringify(out));
     assert "<b>" not in kept["html"] and "&lt;b&gt;failed" in kept["html"]
     assert out["undoable"]["undo"] == "" and out["undoable"]["undoDis"] is False
     assert out["checking"]["checkDis"] is True and out["checking"]["undoDis"] is True
+    assert out["checking"]["onDis"] is True     # its outcome would land after the switch
+    # Green only for a change that was applied.
+    assert "bps-survey-ok" not in kept["html"] and "bps-survey-ok" in out["applied"]["html"]
     assert out["running"]["checkDis"] is True and out["running"]["undoDis"] is True
     viewer = out["viewer"]
     assert viewer["onDis"] is True and viewer["check"] == "none" and viewer["undo"] == "none"
@@ -1181,3 +1239,459 @@ console.log(JSON.stringify(out));
 """)
     assert _node(tmp_path, js) == {"idle": [15000], "checking": [2000], "checking_hidden": [2000],
                                    "hidden": [], "running": [2000], "old": [15000]}
+
+
+# --------------------------------------------------------------------------- #
+# What the review found
+# --------------------------------------------------------------------------- #
+def _warm_auto(hass, layout):
+    cal = cal_mod.get_calibration_state(hass)
+    cal.update(mode="auto", started_at=time.time() - cal_mod.AUTO_MIN_WINDOW - 1,
+               receivers=cal_mod._build_receiver_map(layout), samples=probe_snap(layout)["samples"])
+    return cal
+
+
+def test_a_check_ending_after_the_switch_went_off_changes_nothing(tmp_path, monkeypatch):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        layout = make_layout(auto=True)
+        await bps.save_bps_data(hass, layout)
+        _warm_auto(hass, layout)
+        await robot.async_add(make_evidence(), "r1")
+        real = rc.check
+
+        def switched_off_meanwhile(*a, **k):
+            report = real(*a, **k)
+            assert report["decision"] == "apply" and report["chosen"] == "joint"
+            robot.data["enabled"] = False      # calibrate_enable, while this ran in the executor
+            robot.data["joint"] = {}
+            return report
+        monkeypatch.setattr(rc, "check", switched_off_meanwhile)
+        report = await robot.async_check("Home", "test")
+        assert report["decision"] == "kept" and "turned off" in report["why"]
+        now = bps.get_bps_data(hass)
+        assert all("correction" not in r for r in now["floor"][0]["receivers"])
+        assert now["tracker_ref_offsets"] == {} and "calibration" not in now["floor"][0]
+        assert robot.data["joint"] == {} and robot.data["previous"] == {} and robot.data["trim_owner"] == {}
+    asyncio.run(main())
+
+
+def test_undo_never_undoes_a_newer_calibration(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        assert (await robot.async_check("Home", "test"))["decision"] == "applied"
+        assert robot.view("Home")["can_undo"]
+        # A manual calibration since: the robot's change is gone, so is its Undo.
+        manual = copy.deepcopy(bps.get_bps_data(hass))
+        for r in manual["floor"][0]["receivers"]:
+            r["correction"] = 0.777
+        manual["floor"][0]["calibration"] = {"applied_at": "y", "auto": False, "pairs_used": 30}
+        await bps.save_bps_data(hass, manual)
+        assert robot.view("Home")["can_undo"] is False
+        with pytest.raises(ValueError, match="newer calibration"):
+            await robot.async_undo("Home")
+        assert bps.get_bps_data(hass) == manual
+    asyncio.run(main())
+
+
+def test_undo_leaves_a_trim_set_by_hand_since(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout(trims={TRACKER: 1.0}))
+        await robot.async_add(make_evidence(), "r1")
+        assert (await robot.async_check("Home", "test"))["chosen"] == "robot"
+        edited = copy.deepcopy(bps.get_bps_data(hass))
+        edited["tracker_ref_offsets"][TRACKER] = 9.0
+        await bps.save_bps_data(hass, edited)
+        await robot.async_undo("Home")
+        now = bps.get_bps_data(hass)
+        assert all("correction" not in r for r in now["floor"][0]["receivers"])
+        assert now["tracker_ref_offsets"] == {TRACKER: 9.0}
+    asyncio.run(main())
+
+
+def _trim_report(db=3.0):
+    return {"floor": "Home", "decision": "apply", "chosen": "trim", "corrections": {},
+            "trims_db": {TRACKER: db}, "stops": 48, "places": 24, "why": "x", "runs": ["r1"],
+            "candidates": [{"kind": "trim", "label": "t", "error_m": 0.5, "in_use_m": 1.0}]}
+
+
+def test_a_trim_alone_on_a_joint_floor_stays_and_undoes(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        layout = make_layout(auto=True)
+        await bps.save_bps_data(hass, layout)
+        await robot.async_ensure_loaded()
+        robot.data["joint"]["Home"] = {"runs": ["r1"], "trim": True}
+        robot.data["trim_owner"][TRACKER] = "Home"
+        checked = copy.deepcopy(bps.get_bps_data(hass))
+        report = await robot._apply("Home", _trim_report(), checked)
+        assert report["decision"] == "applied"
+        assert bps.get_bps_data(hass)["tracker_ref_offsets"] == {TRACKER: 3.0}
+        # The joint re-solves keep the robot's stops in, and leave this trim be.
+        assert robot.data["joint"]["Home"] == {"runs": ["r1"], "trim": False}
+        assert robot.joint_trims("Home", {TRACKER: 5.0}) == {}
+        assert "calibration" not in bps.get_bps_data(hass)["floor"][0]
+        assert robot.view("Home")["can_undo"]
+        await robot.async_undo("Home")
+        assert bps.get_bps_data(hass)["tracker_ref_offsets"] == {}
+        assert robot.data["joint"]["Home"] == {"runs": ["r1"], "trim": True}
+        # A trim-only change whose trim was changed by hand since: nothing left to undo.
+        report = await robot._apply("Home", _trim_report(2.0), copy.deepcopy(bps.get_bps_data(hass)))
+        edited = copy.deepcopy(bps.get_bps_data(hass))
+        edited["tracker_ref_offsets"][TRACKER] = 4.0
+        await bps.save_bps_data(hass, edited)
+        assert robot.undo_state("Home") == (False, "The tag's trim was changed since: there is nothing "
+                                                   "of it left to undo.")
+    asyncio.run(main())
+
+
+def test_a_tags_trim_belongs_to_one_floor():
+    robot = rc.RobotCalibration(make_hass())
+    robot.data = rc._empty_state()
+    robot.data["joint"] = {"Home": {"runs": ["r1"], "trim": True}, "Up": {"runs": ["r2"], "trim": True}}
+    robot.data["trim_owner"] = {TRACKER: "Up"}
+    trims = {TRACKER: 4.0, "other": 1.0}
+    assert robot.joint_trims("Home", trims) == {}
+    assert robot.joint_trims("Up", trims) == {TRACKER: 4.0}
+    assert robot.joint_trims("Attic", trims) == {}
+
+
+def test_auto_calibration_solves_only_with_the_runs_a_check_saw(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        layout = make_layout(auto=True)
+        await bps.save_bps_data(hass, layout)
+        cal = _warm_auto(hass, layout)
+        first = make_evidence(run="r1")
+        await robot.async_add(first, "r1")
+        report = await robot.async_check("Home", "test")
+        assert report["chosen"] == "joint" and robot.data["joint"]["Home"] == {"runs": ["r1"], "trim": True}
+        assert robot.data["trim_owner"] == {TRACKER: "Home"}
+        # A later run no check has looked at yet: not in the re-solve.
+        await robot.async_add(make_evidence(run="r2", t0=1e6, tag_db=+5.0, seed=3), "r2")
+        result = await robot.async_auto_result(cal, "Home")
+        layout_now = bps.get_bps_data(hass)
+        assert result["robot"]["rows"] == len(rc.joint_rows(first, "Home", layout_now))
+        # Deleted: out of the re-solve too.
+        await robot.async_forget_run("r1")
+        assert robot.data["joint"]["Home"]["runs"] == []
+        assert "robot" not in await robot.async_auto_result(cal, "Home")
+    asyncio.run(main())
+
+
+def test_undoing_a_joint_change_brings_back_the_runs_before_it(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        layout = make_layout(auto=True)
+        await bps.save_bps_data(hass, layout)
+        _warm_auto(hass, layout)
+        await robot.async_add(make_evidence(run="r1"), "r1")
+        assert (await robot.async_check("Home", "test"))["chosen"] == "joint"
+        await robot.async_add(make_evidence(run="r2", t0=1e6, seed=4), "r2")
+        edited = copy.deepcopy(bps.get_bps_data(hass))
+        for r in edited["floor"][0]["receivers"]:
+            r["correction"] = 1.0
+        await bps.save_bps_data(hass, edited)
+        assert (await robot.async_check("Home", "test"))["chosen"] == "joint"
+        assert robot.data["joint"]["Home"]["runs"] == ["r1", "r2"]
+        await robot.async_undo("Home")
+        assert robot.data["joint"]["Home"]["runs"] == ["r1"]
+    asyncio.run(main())
+
+
+def test_deleting_a_run_takes_its_stops_out(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await robot.async_add(make_evidence(run="r1"), "r1")
+        await robot.async_add(make_evidence(run="r2", t0=1e6), "r2")
+        assert await robot.async_forget_run("r1") == ["Home"]
+        assert {s["run"] for s in robot.data["evidence"]} == {"r2"}
+        assert "r1" in robot.data["seen_runs"]
+        assert hass._store_backing["bps_robot_calibration"]["evidence"] == robot.data["evidence"]
+        assert await robot.async_forget_run("r1") == []
+        # The backfill never brings it back.
+        robot.data["backfilled"] = False
+        assert await robot.async_backfill({"r1": lambda: {"id": "r1"}}) == 0
+    asyncio.run(main())
+
+
+def test_deleting_a_run_from_the_panel_checks_again_without_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(rc, "evidence_from_run",
+                        lambda run_id, *a, **k: make_evidence(places=PLACES_M[:2], visits=1, run=run_id))
+
+    async def main():
+        env = _survey_env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200, body
+        run_id = body["run"]["id"]
+        await env.mgr.task
+        robot = rc.get_robot_calibration(env.hass)
+        await asyncio.gather(*robot.tasks)
+        assert len(robot.data["evidence"]) == 2
+        spawned = []
+        monkeypatch.setattr(robot, "spawn_check", lambda *a: spawned.append(a))
+        status, _ = await env.post("delete_run", id=run_id)
+        assert status == 200
+        assert robot.data["evidence"] == [] and spawned == [("Home", f"run {run_id} was deleted")]
+    asyncio.run(main())
+
+
+def test_a_floor_waiting_for_auto_calibration_is_checked_after_its_first_solve():
+    hass = make_hass()
+    robot = rc.RobotCalibration(hass)
+    robot.data = rc._empty_state()
+    robot.data["evidence"] = make_evidence(places=PLACES_M[:2], visits=1)
+    robot.data["last"] = {"Home": {"decision": "waiting"}, "Up": {"decision": "kept"}}
+    robot.data["autocal_checked"] = False
+    spawned = []
+    robot.spawn_check = lambda floor, why: spawned.append(floor)
+    robot.after_auto_solve([])          # it couldn't solve Home: no result for it
+    assert spawned == ["Home"]
+
+
+def test_apply_and_undo_save_what_is_applied(tmp_path, monkeypatch):
+    hass, robot = _robot(tmp_path)
+    saves = []
+    real = rc.save_calibration_state
+
+    async def spy(h):
+        saves.append(dict(cal_mod.get_calibration_state(h)["applied"]))
+        await real(h)
+    monkeypatch.setattr(rc, "save_calibration_state", spy)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        await robot.async_check("Home", "test")
+        assert len(saves) == 1 and saves[0]["Home"]
+        await robot.async_undo("Home")
+        assert len(saves) == 2 and saves[1]["Home"] == {}
+    asyncio.run(main())
+
+
+def test_an_unload_mid_save_keeps_the_books_straight(tmp_path, monkeypatch):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        gate, saving = asyncio.Event(), asyncio.Event()
+        real = robot._persist
+
+        async def slow(*a):
+            saving.set()
+            await gate.wait()
+            await real(*a)
+        robot._persist = slow
+        task = asyncio.ensure_future(robot.async_check("Home", "test"))
+        await saving.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # The undo and the outcome are there for the corrections being written...
+        assert robot.data["previous"]["Home"]["kind"] == "robot"
+        assert robot.data["last"]["Home"]["decision"] == "applied"
+        # ...and the write itself goes through.
+        gate.set()
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert bps.get_bps_data(hass)["floor"][0]["calibration"]["source"] == "robot"
+        assert hass._store_backing["bps_robot_calibration"]["previous"]["Home"]["kind"] == "robot"
+    asyncio.run(main())
+
+
+def test_stale_and_misread_readings_carry_nothing():
+    row = {"label": "p0-0", "t0": 100.0, "t1": 200.0, "tracker": TRACKER}
+    sensors = (
+        [{"receiver": "rx_a", "t": t, "value": 2.0, "updated": t - 1} for t in (140, 150, 160, 170)]
+        # stuck on a tag it lost: last changed long before the stop
+        + [{"receiver": "rx_b", "t": t, "value": 3.0, "updated": 10.0} for t in (140, 150, 160, 170)]
+        # before the settle time, or another tracker's
+        + [{"receiver": "rx_c", "t": t, "value": 4.0, "updated": t} for t in (101, 110, 120)]
+        + [{"receiver": "rx_d", "ent": "other", "t": t, "value": 4.0} for t in (140, 150, 160)]
+        # a version-1 file: nothing known stale
+        + [{"receiver": "rx_e", "t": t, "value": 5.0} for t in (140, 150, 160)])
+    assert rc.fresh_readings(row, sensors, 30) == {"rx_a": 2.0, "rx_e": 5.0}
+    assert rc.fresh_readings(row, sensors, 0) == {"rx_a": 2.0, "rx_b": 3.0, "rx_e": 5.0}
+    # A receiver the run's link check named carries nothing, from the scores or the readings.
+    header = {"layout": {"floors": {"Home": {"scale": SCALE, "receivers": {
+        rid: {"x": x * SCALE, "y": y * SCALE} for rid, (x, y) in RX_M.items()}}}},
+        "unlinked": [{"receiver": "rx_n", "kind": "wrong_scanner", "live": True},
+                     {"receiver": "rx_s", "kind": "missing"}]}
+    stop = {"label": "s1", "valid": True, "truth_px": [100, 100], "floor": "Home", "t0": 100.0,
+            "t1": 200.0, "tracker": TRACKER}
+    scores = {"stops": [{"label": "s1", "receivers": {rid: {"reading_m": 3.0} for rid in RX_M}}]}
+    rec, = rc.evidence_from_run("r1", header, [stop], scores)
+    assert set(rec["rx"]) == set(RX_M) - {"rx_n", "rx_s"}
+    fresh = [{"receiver": rid, "t": t, "value": 2.5, "updated": t} for rid in RX_M for t in (140, 150, 160)]
+    stale = [{"receiver": "rx_e", "t": t, "value": 9.0, "updated": 0.0} for t in (140, 150, 160)]
+    rec, = rc.evidence_from_run("r1", header, [stop], scores,
+                                [r for r in fresh if r["receiver"] != "rx_e"] + stale, 30)
+    assert set(rec["rx"]) == set(RX_M) - {"rx_n", "rx_s", "rx_e"}
+    assert all(v[0] == 2.5 for v in rec["rx"].values())
+
+
+def test_more_runs_dont_dilute_the_robots_say():
+    layout = make_layout(auto=True)
+    info = core.layout_snapshot(layout)["floors"]["Home"]
+    usable = rc.usable_stops(make_evidence(), "Home", info)
+    rows = rc.fit_rows(usable, info, rc.place_ids(usable, SCALE))
+    snap = probe_snap(layout)
+    once, t_once, _ = rc.solve_joint(snap, "Home", rows)
+    four, t_four, _ = rc.solve_joint(snap, "Home", rows * 4)
+    for rid in once:
+        assert 30 * math.log10(four[rid] / once[rid]) == pytest.approx(0.0, abs=0.05), rid
+    assert t_four[TRACKER] == pytest.approx(t_once[TRACKER], abs=0.05)
+
+
+def test_a_receiver_no_held_out_place_tried_keeps_whats_in_use():
+    places = [0, 0, 1, 2, 3]
+    stops = [{"rx_now": {"a": 1, "b": 1}}, {"rx_now": {"a": 1}}, {"rx_now": {"a": 1, "c": 1}},
+             {"rx_now": {"a": 1, "c": 1}}, {"rx_now": {"a": 1}}]
+    assert rc.checked_receivers(stops, places, rc.folds_for(places)) == {"a", "c"}
+    # rx_e heard at one place only: the check changes every other receiver, not it.
+    evidence = make_evidence()
+    for s in evidence:
+        if not s["label"].startswith("p0-"):
+            del s["rx"]["rx_e"]
+    report = _check(evidence, make_layout())
+    assert report["decision"] == "apply" and "rx_e" not in report["corrections"]
+    assert len(report["corrections"]) == len(RX_M) - 1
+    assert not any(r[0] == "rx_e" for r in rc.joint_rows(evidence, "Home", make_layout()))
+
+
+def test_the_card_says_joint_only_while_auto_calibration_is_on(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout(trims={TRACKER: 4.25}))
+        await robot.async_ensure_loaded()
+        robot.data["joint"]["Home"] = {"runs": ["r1"], "trim": True}
+        robot.data["last"]["Home"] = {"decision": "applied", "trims_db": {TRACKER: 3.0}}
+        view = robot.view("Home")
+        assert view["joint"] is False and view["trims_now"] == {TRACKER: 4.25}
+        await bps.save_bps_data(hass, make_layout(auto=True))
+        view = robot.view("Home")
+        assert view["joint"] is True and view["trims_now"] == {TRACKER: 0.0}
+    asyncio.run(main())
+
+
+def test_the_runs_made_before_are_checked_once_kept(tmp_path, monkeypatch):
+    from bps import survey
+
+    async def main():
+        env = _survey_env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200, body
+        run_id = body["run"]["id"]
+        await env.mgr.task
+        robot = rc.get_robot_calibration(env.hass)
+        await asyncio.gather(*robot.tasks)
+        robot.data = rc._empty_state()
+        monkeypatch.setattr(rc, "evidence_from_payload",
+                            lambda payload, max_age=None: make_evidence(places=PLACES_M[:2], visits=1,
+                                                                       run=run_id))
+        await survey.async_setup_survey(env.hass)
+        await asyncio.gather(*robot.tasks)
+        assert robot.data["last"]["Home"]["reason"] == "the runs made before this version"
+        await survey.async_shutdown_survey(env.hass)
+    asyncio.run(main())
+
+
+def test_a_trim_changed_during_the_check_postpones_it(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout(trims={TRACKER: 2.0}))
+        await robot.async_ensure_loaded()
+        checked = make_layout(trims={TRACKER: 1.0})       # what the check saw
+        report = await robot._apply("Home", _trim_report(), checked)
+        assert report["decision"] == "postponed"
+        assert bps.get_bps_data(hass)["tracker_ref_offsets"] == {TRACKER: 2.0}
+    asyncio.run(main())
+
+
+def test_a_run_ending_as_home_assistant_stops_is_kept_but_not_checked(tmp_path, monkeypatch):
+    monkeypatch.setattr(rc, "evidence_from_run",
+                        lambda run_id, *a, **k: make_evidence(places=PLACES_M[:2], visits=1, run=run_id))
+
+    async def main():
+        env = _survey_env(tmp_path, monkeypatch)
+        await env.setup()
+        robot = rc.get_robot_calibration(env.hass)
+        await robot.async_ensure_loaded()
+        spawned = []
+        monkeypatch.setattr(robot, "spawn_check", lambda *a: spawned.append(a))
+        run = {"id": "20261223-100000", "header": {}, "stop_rows": [], "floor": "Home"}
+        env.mgr._ha_stopping = True
+        await env.mgr._feed_calibration(run, {"stops": []})
+        assert len(robot.data["evidence"]) == 2 and spawned == []
+        env.mgr._ha_stopping = False
+        await env.mgr._feed_calibration({**run, "id": "20261223-110000"}, {"stops": []})
+        assert spawned == [("Home", "after run 20261223-110000")]
+    asyncio.run(main())
+
+
+def test_a_run_cancelled_while_saving_calibrates_nothing(tmp_path, monkeypatch):
+    from bps import survey
+    monkeypatch.setattr(rc, "evidence_from_run",
+                        lambda run_id, *a, **k: make_evidence(places=PLACES_M[:2], visits=1, run=run_id))
+
+    def cancelled(self, run_id, payload):
+        raise asyncio.CancelledError()
+    monkeypatch.setattr(survey.SurveyManager, "_write_raw", cancelled)
+
+    async def main():
+        env = _survey_env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200, body
+        with pytest.raises(asyncio.CancelledError):
+            await env.mgr.task
+        robot = rc.get_robot_calibration(env.hass)
+        assert robot.data is None or robot.data["evidence"] == []     # never fed
+    asyncio.run(main())
+
+
+def test_the_joint_scales_corrections_over_the_probes_alone():
+    layout = make_layout(auto=True)
+    info = core.layout_snapshot(layout)["floors"]["Home"]
+    usable = rc.usable_stops(make_evidence(), "Home", info)
+    rows = rc.fit_rows(usable, info, rc.place_ids(usable, SCALE))
+    # A receiver only the tag hears (no probe of its own), reading 6 dB long.
+    rows += [("rx_tag_only", TRACKER, r[2] + 0.2, r[3]) for r in rows if r[0] == "rx_n"]
+    corrections, _trims, stats = rc.solve_joint(probe_snap(layout), "Home", rows)
+    assert "rx_tag_only" not in stats["participants"]
+    mean = sum(math.log10(corrections[p]) for p in stats["participants"]) / len(stats["participants"])
+    assert mean == pytest.approx(0.0, abs=1e-3)
+    assert 30 * math.log10(corrections["rx_n"] / corrections["rx_tag_only"]) == pytest.approx(6.0, abs=0.5)
+
+
+def test_a_robot_change_takes_the_robot_out_of_auto_calibrations_solve(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())       # auto calibration off
+        await robot.async_add(make_evidence(), "r1")
+        robot.data["joint"]["Home"] = {"runs": ["r1"], "trim": True}
+        assert (await robot.async_check("Home", "test"))["chosen"] == "robot"
+        assert "Home" not in robot.data["joint"]
+    asyncio.run(main())

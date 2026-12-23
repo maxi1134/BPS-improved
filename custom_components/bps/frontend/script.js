@@ -6092,14 +6092,18 @@ document.addEventListener('DOMContentLoaded', async () => {
         return calibInUse ? selectedFloorResult(calibInUse, result.floor) : null;
     }
 
+    function calibRobotNote(floorName) {
+        const source = calibInUseSource ? selectedFloorResult(calibInUseSource, floorName) : null;
+        return source === "robot"
+            ? "The corrections in use came from the robot's runs (Robot survey tab, Calibrate from runs)." : "";
+    }
+
     function calibNotInUseNote(result) {
         const inUse = calibCorrectionsInUse(result);
         if (inUse && !Object.keys(inUse).length) {
             return "No corrections in use on this floor: the table is the last solve's report.";
         }
-        const source = calibInUseSource ? selectedFloorResult(calibInUseSource, result.floor) : null;
-        return inUse && source === "robot"
-            ? "The corrections in use came from the robot's runs (Robot survey tab, Calibrate from runs)." : "";
+        return inUse ? calibRobotNote(result.floor) : "";
     }
 
     function renderCalibrationResult(result) {
@@ -6246,6 +6250,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (missing) line += ` · ${missing} placed receiver${missing > 1 ? "s" : ""} missing — see below`;
                 const notInUse = calibNotInUseNote(result);
                 if (notInUse) line += ` · ${notInUse}`;
+            } else if (calibRobotNote(mapname.value)) {
+                line += ` · ${calibRobotNote(mapname.value)}`;
             }
             calibStatus.textContent = line;
             return;
@@ -6267,7 +6273,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             renderCalibrationResult(result);
             return;
         }
-        calibStatus.textContent = 'Idle. Select a floor, then start a run — or enable auto calibration.';
+        const robotNote = calibRobotNote(mapname.value);
+        calibStatus.textContent = 'Idle. Select a floor, then start a run — or enable auto calibration.'
+            + (robotNote ? ` ${robotNote}` : '');
         calibResults.innerHTML = '';
     }
 
@@ -7844,7 +7852,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // the words of its numbers. `metres` formats a distance (surveyMetres).
     function surveyCalibText(rc, metres) {
         if (!rc) return "";
-        if (!rc.enabled) return "Off: runs only measure, and BPS's corrections stay as they are.";
+        if (!rc.enabled) return "Off: runs only measure, and change no correction or trim.";
         if (rc.checking) return "Checking the robot's stops…";
         const last = rc.last;
         const kept = rc.stops ? `${rc.stops} stop${rc.stops === 1 ? "" : "s"} kept from `
@@ -7857,7 +7865,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         const chosen = cands.find(c => c && c.kind === last.chosen) || null;
         const when = surveyFmtTime(last.checked_at, true);
         if (last.decision === "applied" && chosen) {
-            const trims = Object.entries(last.trims_db || {})
+            // The trims in use now: a joint re-solve moves them after the check.
+            const now = rc.trims_now && typeof rc.trims_now === "object" ? rc.trims_now : (last.trims_db || {});
+            const trims = Object.entries(now).filter(([, db]) => surveyNum(db))
                 .map(([t, db]) => `${t} ${db > 0 ? "+" : ""}${Number(db).toFixed(1)} dB`);
             return `Applied ${when}: ${chosen.label}. On places it wasn't fitted on, the tag lands `
                 + `${metres(chosen.error_m, 2)} from the truth instead of ${metres(chosen.in_use_m, 2)}, `
@@ -7869,7 +7879,16 @@ document.addEventListener('DOMContentLoaded', async () => {
                 + "the last change are back." + joint;
         }
         if (last.decision === "kept") {
-            return `Checked ${when}: kept what's in use. ${last.why || ""}`.trim() + joint;
+            // Built here from the candidates, so it's in the grid's unit; a
+            // kept check without them (off mid-check, no fit) says its why.
+            const tried = cands.filter(c => c && c.kind !== "in_use" && surveyNum(c.error_m));
+            const top = tried.length ? tried.reduce((a, b) => (b.error_m < a.error_m ? b : a)) : null;
+            const why = top && !last.chosen && !cands.some(c => c && c.passes)
+                ? `Best was ${metres(top.error_m, 2)} against ${metres(top.in_use_m, 2)} in use, better at `
+                  + `${top.wins} of ${top.places} places; a change needs `
+                  + `${metres(surveyNum(rc.margin_m) ? rc.margin_m : 0.03, 2)} better at most places.`
+                : (last.why || "");
+            return `Checked ${when}: kept what's in use. ${why}`.trim() + joint;
         }
         return (last.why || "") + joint;
     }
@@ -7878,7 +7897,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         const rc = st.robot_calibration || null;
         const busy = !!surveyBusy, admin = !!st.is_admin, active = surveyRunActive(st);
         surveyCalibOn.checked = !!(rc && rc.enabled);
-        surveyCalibOn.disabled = !admin || busy || !rc;
+        // Not mid-check: the check's outcome would land after the switch.
+        surveyCalibOn.disabled = !admin || busy || !rc || !!rc.checking;
         surveyCalibCheckBtn.style.display = admin ? "" : "none";
         surveyCalibUndoBtn.style.display = admin && rc && rc.can_undo ? "" : "none";
         surveyCalibCheckBtn.disabled = busy || active || !rc || !rc.enabled || !!rc.checking;
@@ -7897,7 +7917,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         cands.forEach(c => {
             const err = surveyNum(c.error_m) ? surveyMetres(c.error_m, 2) : escHtml(c.error || "–");
             const at = c.kind === "in_use" || !surveyNum(c.wins) ? "–" : `${c.wins} of ${c.places}`;
-            const cls = c.kind === rc.last.chosen ? ' class="bps-survey-ok"' : "";
+            const cls = rc.last.decision === "applied" && c.kind === rc.last.chosen ? ' class="bps-survey-ok"' : "";
             html += `<tr${cls}><td>${escHtml(c.label || c.kind || "")}</td><td class="bps-num">${err}</td>`
                 + `<td class="bps-num">${at}</td></tr>`;
         });
@@ -8254,7 +8274,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         const id = surveyResultId;
         if (!id) return;
         const ok = await bpsConfirm(`Delete the run of ${surveyFmtTime((surveyStatus.runs || []).find(r => r.id === id)?.started, true)}? `
-            + "Its results and its recording are removed for good.", { confirmText: "Delete", danger: true });
+            + "Its results and its recording are removed for good, and its stops no longer calibrate BPS.",
+            { confirmText: "Delete", danger: true });
         if (!ok) return;
         const data = await surveyAction({ action: "delete_run", id });
         if (data) {

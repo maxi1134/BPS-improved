@@ -927,19 +927,30 @@ applied only if, on those places:
 
 It waits for at least **20 stops at 8 different places** (spots a metre or more
 apart; the [new spots](#4-plan-the-spots) planner gets you there faster).
-Otherwise it keeps what you have and tells you why. **Check again** runs the
-same check on demand, and **Undo the last change** puts back the corrections
-and trim it replaced.
+Otherwise it keeps what you have and tells you why. A receiver only one place
+hears never got its turn being checked, so it keeps what it has. **Check
+again** runs the same check on demand, and **Undo the last change** puts back
+the corrections and trim it replaced, as long as nothing has replaced them
+since (a calibration from the Calibration tab, a reset, a trim you set by
+hand: that one stays). Deleting a run from the list takes its stops out too,
+and checks again without them.
+
+A reading BPS itself would have thrown away doesn't count either: a distance
+that hasn't changed for longer than BPS's stale-reading limit (30 s; a sensor
+stuck on a tag it lost), or a receiver the run's own check flagged as read from
+the wrong probe.
 
 **With auto calibration off**, the robot calibrates alone. The corrections
 stay as the last check left them until the next run.
 
 **With auto calibration on**, the robot joins it. The check fits auto calibration's probe pairs and the
 robot's stops together, and when that wins, auto calibration's 15-minute
-re-solves keep the robot's stops in from then on, and the tag's trim follows
-along. The robot's stops, together, count three times as much as all the probe
-pairs: they're the truth about what BPS actually places, while the probes keep
-a receiver the robot rarely hears in line and follow drift between runs.
+re-solves keep those stops in from then on, and the tag's trim follows along.
+Only the runs that check looked at: a newer run joins when a later check picks
+it too. The robot's stops, together, outweigh all the probe pairs three to one,
+however many runs you add: they're the truth about what BPS actually places,
+while the probes keep a receiver the robot rarely hears in line and follow
+drift between runs.
 Turning auto calibration on checks again at its first solve, since what wins
 can change. If it can't solve a floor, it leaves that floor's corrections
 alone, and the robot sets them as if it were off.
@@ -953,7 +964,7 @@ each fit hadn't seen:
 | Auto calibration | In use now | After the robot | Closer at |
 |---|---|---|---|
 | Off (no corrections since my reset) | 1.23 m | 0.82 m | 15 of 20 places |
-| On (its own solve) | 1.11 m | 0.83 m | 13 of 20 places |
+| On (its own solve) | 1.11 m | 0.82 m | 13 of 20 places |
 
 One thing surprised me. The tag's distances read **short**, about 6 dB at the
 median, not long. Probe-to-probe distances are almost never short (walls only

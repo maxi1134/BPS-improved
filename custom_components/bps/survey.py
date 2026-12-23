@@ -2000,6 +2000,12 @@ class SurveyManager:
         await self._save()
         if _RUN_ID_RE.match(run_id):
             await self.hass.async_add_executor_job(_remove_file, self._raw_path(run_id))
+        # Its stops stop calibrating BPS too, and what's in use is checked
+        # again without them.
+        robot = robot_cal.get_robot_calibration(self.hass)
+        for floor in await robot.async_forget_run(run_id):
+            if robot.data["enabled"] and not self.active:
+                robot.spawn_check(floor, f"run {run_id} was deleted")
 
     # ---- the run ------------------------------------------------------------
     def _register_shutdown(self):
@@ -2274,7 +2280,7 @@ class SurveyManager:
             # The run's stops calibrate BPS (robot_calibration.py): kept,
             # then checked in the background, applied only if they help.
             try:
-                await asyncio.shield(self._feed_calibration(run, result))
+                await asyncio.shield(self._feed_calibration(run, result, sensors))
             except asyncio.CancelledError:
                 recancel = True
             except Exception:  # noqa: BLE001
@@ -2285,9 +2291,12 @@ class SurveyManager:
         if recancel:
             raise asyncio.CancelledError()
 
-    async def _feed_calibration(self, run, result):
+    async def _feed_calibration(self, run, result, sensors=None):
         robot = robot_cal.get_robot_calibration(self.hass)
-        records = robot_cal.evidence_from_run(run["id"], run["header"], run["stop_rows"], result)
+        # From the recorded readings, so one BPS would have dropped as stale
+        # doesn't calibrate it either.
+        records = robot_cal.evidence_from_run(run["id"], run["header"], run["stop_rows"], result,
+                                              sensors, robot_cal.reading_max_age(self.hass))
         await robot.async_add(records, run["id"])
         if records and robot.data["enabled"] and not self._ha_stopping:
             robot.spawn_check(run["floor"], f"after run {run['id']}")

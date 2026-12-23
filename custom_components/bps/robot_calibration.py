@@ -33,7 +33,8 @@ the places. Otherwise nothing changes, and the check says why.
     trim      the corrections in use, plus a trim fitted for the tag
 
 When `joint` wins, auto-calibration's 15-minute re-solves keep the robot's
-stops in from then on (joint_active). Receiver positions are never touched.
+stops in from then on (joint_active): the stops of the runs that check saw,
+not later ones no check has looked at. Receiver positions are never touched.
 
 Validated on the robot's tag only: corrections apply to every tracker, the
 tag's trim to the tag alone.
@@ -65,6 +66,7 @@ from .calibration import (
     _normalize,
     calibration_hold,
     get_calibration_state,
+    save_calibration_state,
     solve,
     solve_snapshot,
 )
@@ -89,9 +91,11 @@ MAX_FOLDS = 10             # more places than this: grouped folds, to bound the 
 # solve: they are the truth about what BPS places (the tag, through the
 # house), the pairs a stand-in (probe to probe, at mounting height) that keeps
 # a receiver the robot rarely hears in line and follows drift between runs.
-# At an even say (1) the pairs win: on four real runs the joint then tied
-# auto-calibration (1.12 against 1.11 m on held-out places); from 3 it put
-# the tag 0.79 to 0.82 m from the truth, flat up to 100.
+# A least-squares block's say is its summed SQUARED weights, so the robot's
+# block gets ROBOT_SAY^2 times the pairs' whatever either's row count: more
+# runs don't dilute it (see solve_joint). On four real runs the joint put the
+# tag 1.07 m from the truth on held-out places at 1 (auto-calibration alone:
+# 1.11 m), and 0.80 to 0.82 m anywhere from 2 to 8.
 ROBOT_SAY = 3.0
 ROBOT_F_SCALE = 0.1        # log10 units (3 dB): the robot rows' soft L1 knee
 TRIM_MAX_DB = 20.0         # TRACKER_REF_OFFSET_MAX_DB
@@ -120,14 +124,43 @@ def _xy(value):
 # --------------------------------------------------------------------------- #
 # Evidence: what a run leaves behind
 # --------------------------------------------------------------------------- #
-def evidence_from_run(run_id, header, stop_rows, scores):
+def fresh_readings(row, sensors, max_age, settle_s=core.STOP_SETTLE_S):
+    """score_stop's per-receiver median Bermuda distance at one stop, from
+    the readings BPS itself would have used: one older than max_age seconds
+    (its `updated`, HA's last_updated, when the run recorded it) is a sensor
+    stuck on a tag it lost, and the tracking loop drops it
+    (READING_MAX_AGE_SECS). {receiver: metres}, with 3 readings or more."""
+    t0 = float(row["t0"]) + settle_s
+    t1 = float(row["t1"])
+    by_receiver = {}
+    for r in sensors:
+        if not isinstance(r, dict) or r.get("ent") not in (None, row.get("tracker")):
+            continue
+        t, value = r.get("t"), r.get("value")
+        if not (_num(t) and _num(value) and t0 <= t <= t1):
+            continue
+        updated = r.get("updated")
+        if max_age and _num(updated) and t - updated > max_age:
+            continue
+        by_receiver.setdefault(r.get("receiver"), []).append(float(value))
+    return {str(rid): core.percentile(v, 50) for rid, v in by_receiver.items()
+            if rid is not None and len(v) >= 3}
+
+
+def evidence_from_run(run_id, header, stop_rows, scores, sensors=None, max_age=None):
     """One record per kept stop of a scored run: where the robot stood, the
     tag's height, and per receiver the median Bermuda reading (metres, before
-    BPS's correction and trim; score_stop's reading_m) with where that receiver
-    was on the map then. Stops with fewer than 3 receivers carry nothing."""
+    BPS's correction and trim) with where that receiver was on the map then.
+    The readings come from the run's recorded sensors when given (stale ones
+    dropped: fresh_readings), else from score_stop's reading_m. A receiver
+    the run's link check named (header["unlinked"]: left out of the solve, or
+    read with another probe's distances) carries nothing. Stops with fewer
+    than 3 receivers carry nothing."""
     layout = (header or {}).get("layout") or {}
     floors = layout.get("floors") or {}
     scales = (header or {}).get("scales") or {}
+    unlinked = {str(f.get("receiver")) for f in ((header or {}).get("unlinked") or [])
+                if isinstance(f, dict) and f.get("receiver")}
     scored = {s.get("label"): s for s in ((scores or {}).get("stops") or []) if isinstance(s, dict)}
     out = []
     for row in stop_rows or []:
@@ -141,10 +174,16 @@ def evidence_from_run(run_id, header, stop_rows, scores):
         if score is None or truth is None or not _num(scale) or scale <= 0:
             continue
         placed = info.get("receivers") or {}
+        if sensors is not None and _num(row.get("t0")) and _num(row.get("t1")):
+            readings = fresh_readings(row, sensors, max_age)
+        else:
+            readings = {rid: (r or {}).get("reading_m")
+                        for rid, r in (score.get("receivers") or {}).items()}
         rx = {}
-        for rid, r in (score.get("receivers") or {}).items():
+        for rid, reading in readings.items():
             pos = placed.get(rid) or {}
-            reading = (r or {}).get("reading_m")
+            if str(rid) in unlinked:
+                continue
             if _num(reading) and reading > 0 and _num(pos.get("x")) and _num(pos.get("y")):
                 rx[str(rid)] = [round(float(reading), 4), round(float(pos["x"]), 1),
                                 round(float(pos["y"]), 1)]
@@ -160,13 +199,16 @@ def evidence_from_run(run_id, header, stop_rows, scores):
     return out
 
 
-def evidence_from_payload(payload):
-    """evidence_from_run for a raw run file (version 1 or 2)."""
+def evidence_from_payload(payload, max_age=None):
+    """evidence_from_run for a raw run file (version 1 or 2; version 1's
+    readings have no `updated`, so none is known stale)."""
     if not isinstance(payload, dict):
         return []
     header = payload.get("header") or {}
+    sensors = payload.get("sensors")
     return evidence_from_run(payload.get("id") or header.get("run_id"), header,
-                             payload.get("stops"), payload.get("scores"))
+                             payload.get("stops"), payload.get("scores"),
+                             sensors if isinstance(sensors, list) else None, max_age)
 
 
 def merge_evidence(kept, new, max_stops=MAX_STOPS):
@@ -259,10 +301,15 @@ def place_ids(stops, scale, link_m=PLACE_LINK_M):
     return out
 
 
-def fit_rows(stops, floor_info, places):
+def fit_rows(stops, floor_info, places, receivers=None):
     """(receiver, tracker, log10(reading/true), weight) for every reading at
-    least MIN_TRUE_M from the truth. A place counts once however often the
-    robot stopped there: a spot's readings repeat, visit after visit."""
+    least MIN_TRUE_M from the truth (of the given receivers only, if any).
+    A place's k stops share one stop's weight (1/k each): a spot's readings
+    repeat, visit after visit, so the spots the plan keeps driving don't
+    outvote the new ones. The loss squares the weights, so such a place's say
+    is 1/k of a place visited once, not equal to it. Equal say (1/sqrt(k)
+    each) was tried: on four real runs (20 places, 1 to 10 visits each) it
+    put the tag 0.96 m from the truth on held-out places against 0.82 m."""
     scale = floor_info["scale"]
     placed = floor_info.get("receivers") or {}
     per_place = {}
@@ -272,6 +319,8 @@ def fit_rows(stops, floor_info, places):
     for s, p in zip(stops, places):
         tx, ty = s["truth"]
         for rid, reading in s["rx_now"].items():
+            if receivers is not None and rid not in receivers:
+                continue
             rx = placed[rid]
             horizontal = math.hypot(rx["x"] - tx, rx["y"] - ty) / scale
             h = _receiver_height(rx)
@@ -282,6 +331,18 @@ def fit_rows(stops, floor_info, places):
             rows.append((rid, s.get("tracker"), math.log10(reading / true_m),
                          1.0 / (1.0 + true_m) / per_place[p]))
     return rows
+
+
+def checked_receivers(stops, places, groups):
+    """The receivers heard in at least two held-out groups: only those can
+    have had a fitted value scored (a receiver heard at one group's places
+    only is unfitted whenever those places are the held-out ones)."""
+    group_of = {p: g for g, members in enumerate(groups) for p in members}
+    seen = {}
+    for s, p in zip(stops, places):
+        for rid in s["rx_now"]:
+            seen.setdefault(rid, set()).add(group_of.get(p))
+    return {rid for rid, gs in seen.items() if len(gs) >= 2}
 
 
 # --------------------------------------------------------------------------- #
@@ -399,8 +460,10 @@ def solve_joint(snap, floor_name, rows, say=ROBOT_SAY):
     whose readings share each receiver's receive bias with the probes'. The
     probe pairs keep auto-calibration's asymmetric loss, the robot's rows
     take the symmetric one (see the module's docstring).
-    The robot's rows weigh `say` times the pairs, as blocks (their weights
-    summed), whatever their counts. Corrections are normalized over the
+    The robot's block weighs `say`^2 times the pairs' block, whatever their
+    counts: a block's pull in least squares is its summed squared weights, so
+    that is what's matched (summed plain weights would let the robot's say
+    fall as 1/rows). Corrections are normalized over the
     probes, as auto-calibration does, so a receiver only the tag hears is
     scaled like the rest.
 
@@ -429,8 +492,8 @@ def solve_joint(snap, floor_name, rows, say=ROBOT_SAY):
     d_ba = np.array([d[1] for d in diff], dtype=int)
     y_r = np.array([r[2] for r in rows]) if rows else np.zeros(0)
     w_r = np.array([r[3] for r in rows]) if rows else np.zeros(0)
-    if len(w_r) and w_r.sum() > 0:
-        w_r = w_r * (say * w_p.sum() / w_r.sum())
+    if len(w_r) and (w_r * w_r).sum() > 0:
+        w_r = w_r * (say * math.sqrt((w_p * w_p).sum() / (w_r * w_r).sum()))
     rx_r = np.array([a_index[r[0]] for r in rows], dtype=int) if rows else np.zeros(0, dtype=int)
     tk_r = np.array([t_index[r[1]] for r in rows], dtype=int) if rows else np.zeros(0, dtype=int)
     n_vars = m + n + k
@@ -601,10 +664,10 @@ def check(stops, floor_name, layout, trilaterate, min_wr_m, tracker_height, prob
     else:
         kinds.insert(1, "robot")
 
-    def fit(kind, train):
+    def fit(kind, train, receivers=None):
         """(corrections to place with, trims to place with, the corrections
         the candidate changes)."""
-        rows = fit_rows(train, info, place_ids(train, info["scale"]))
+        rows = fit_rows(train, info, place_ids(train, info["scale"]), receivers)
         if kind == "trim":
             _c, trims = fit_robot(rows, in_log, trims_now, trim_only=True)
             return dict(in_corr), {**trims_now, **trims}, {}
@@ -625,9 +688,14 @@ def check(stops, floor_name, layout, trilaterate, min_wr_m, tracker_height, prob
         return out
 
     held = {kind: {} for kind in kinds}
+    # What's in use is scored on every stop. After an apply that is in
+    # sample (the corrections in use were fitted on these stops), so it
+    # looks a little better than it is, and the bar for the next change is a
+    # little higher than GATE_MARGIN_M: never lower.
     held["in_use"] = errors(range(len(usable)), in_corr, trims_now)
     failed = {}
-    for group in folds_for(places):
+    groups = folds_for(places)
+    for group in groups:
         out_set = set(group)
         test = [i for i, p in enumerate(places) if p in out_set]
         train = [s for s, p in zip(usable, places) if p not in out_set]
@@ -684,12 +752,16 @@ def check(stops, floor_name, layout, trilaterate, min_wr_m, tracker_height, prob
         return report
     kind = best[0]
     try:
-        _corrections, trims, changed = fit(kind, usable)
+        # Fitted on every stop, but only for the receivers a held-out score
+        # tried a fitted value on: the others keep what's in use, as they did
+        # for the places that hear them.
+        _corrections, trims, changed = fit(kind, usable, checked_receivers(usable, places, groups))
     except (ValueError, np.linalg.LinAlgError) as e:
         report.update(decision="kept", why=f"The final fit failed: {e}")
         return report
     report.update(decision="apply", chosen=kind, corrections=changed,
-                  trims_db={t: trims[t] for t in trackers if t in trims})
+                  trims_db={t: trims[t] for t in trackers if t in trims},
+                  runs=sorted({str(s.get("run")) for s in usable}))
     entry = next(c for c in report["candidates"] if c["kind"] == kind)
     report["why"] = (f"{entry['error_m']:.2f} m against {entry['in_use_m']:.2f} m in use on places "
                      f"it wasn't fitted on, better at {entry['wins']} of {entry['places']}.")
@@ -729,15 +801,26 @@ def joint_rows(stops, floor_name, layout):
     usable = usable_stops(stops, floor_name, info)
     if not usable:
         return []
-    return fit_rows(usable, info, place_ids(usable, info["scale"]))
+    places = place_ids(usable, info["scale"])
+    return fit_rows(usable, info, places, checked_receivers(usable, places, folds_for(places)))
 
 
 # --------------------------------------------------------------------------- #
 # State and the Home Assistant side
 # --------------------------------------------------------------------------- #
 def _empty_state():
+    # joint: {floor: {"runs": [the runs the check that picked it saw],
+    #                 "trim": whether its re-solves set the tag's trim}}
+    # trim_owner: {tracker: the floor whose check last set its trim}
     return {"version": 1, "enabled": True, "evidence": [], "seen_runs": [], "backfilled": False,
-            "joint": {}, "last": {}, "previous": {}, "autocal_checked": True}
+            "joint": {}, "last": {}, "previous": {}, "trim_owner": {}, "autocal_checked": True}
+
+
+def _joint_entry(value):
+    if isinstance(value, dict) and isinstance(value.get("runs"), list):
+        return {"runs": [str(r) for r in value["runs"] if isinstance(r, str)],
+                "trim": value.get("trim") is not False}
+    return None
 
 
 def _normalize_state(raw):
@@ -750,10 +833,11 @@ def _normalize_state(raw):
                          and isinstance(s.get("rx"), dict) and _xy(s.get("truth"))]
     state["seen_runs"] = [r for r in raw.get("seen_runs") or [] if isinstance(r, str)][-SEEN_RUNS_MAX:]
     state["backfilled"] = raw.get("backfilled") is True
-    for key in ("joint", "last", "previous"):
+    for key in ("joint", "last", "previous", "trim_owner"):
         if isinstance(raw.get(key), dict):
             state[key] = {k: v for k, v in raw[key].items() if isinstance(k, str)}
-    state["joint"] = {k: True for k, v in state["joint"].items() if v is True}
+    state["joint"] = {k: e for k, e in ((k, _joint_entry(v)) for k, v in state["joint"].items()) if e}
+    state["trim_owner"] = {k: v for k, v in state["trim_owner"].items() if isinstance(v, str)}
     state["autocal_checked"] = raw.get("autocal_checked") is not False
     return state
 
@@ -814,6 +898,7 @@ class RobotCalibration:
         await self.async_ensure_loaded()
         if self.data["backfilled"]:
             return 0
+        max_age = reading_max_age(self.hass)
         added = 0
         for run_id, load in payloads_by_id.items():
             if run_id in self.data["seen_runs"]:
@@ -823,7 +908,7 @@ class RobotCalibration:
             except Exception as e:  # noqa: BLE001 - one unreadable file skips one run
                 _LOGGER.debug("Robot calibration: couldn't read run %s: %s", run_id, e)
                 continue
-            records = evidence_from_payload(payload)
+            records = evidence_from_payload(payload, max_age)
             self.data["evidence"] = merge_evidence(self.data["evidence"], records)
             self.data["seen_runs"] = (self.data["seen_runs"] + [run_id])[-SEEN_RUNS_MAX:]
             added += len(records)
@@ -834,9 +919,45 @@ class RobotCalibration:
     def evidence_for(self, floor_name):
         return [s for s in (self.data or {}).get("evidence") or [] if s.get("floor") == floor_name]
 
+    async def async_forget_run(self, run_id):
+        """A run deleted from the survey: its stops stop counting. Its id
+        stays seen, so the backfill never brings it back. Returns the floors
+        it had stops on."""
+        await self.async_ensure_loaded()
+        gone = [s for s in self.data["evidence"] if s.get("run") == run_id]
+        if not gone:
+            return []
+        self.data["evidence"] = [s for s in self.data["evidence"] if s.get("run") != run_id]
+        for entry in self.data["joint"].values():
+            entry["runs"] = [r for r in entry["runs"] if r != run_id]
+        if run_id not in self.data["seen_runs"]:
+            self.data["seen_runs"] = (self.data["seen_runs"] + [run_id])[-SEEN_RUNS_MAX:]
+        await self._save()
+        return sorted({s.get("floor") for s in gone if isinstance(s.get("floor"), str)})
+
     # ---- the check -------------------------------------------------------------
     def joint_active(self, floor_name):
         return bool(self.data and self.data["enabled"] and self.data["joint"].get(floor_name))
+
+    def joint_stops(self, floor_name):
+        """The stops a joint re-solve takes: the runs the check that picked
+        joint saw, not the ones no check has looked at since."""
+        entry = (self.data or {}).get("joint", {}).get(floor_name)
+        if not entry:
+            return []
+        runs = set(entry["runs"])
+        return [s for s in self.evidence_for(floor_name) if s.get("run") in runs]
+
+    def joint_trims(self, floor_name, trims):
+        """Of a joint re-solve's trims, those it may write: not when a later
+        check set the tag's trim by itself, and only for the tags whose trim
+        this floor's check set last (a tag's trim is one number for every
+        floor)."""
+        entry = (self.data or {}).get("joint", {}).get(floor_name)
+        if not entry or not entry.get("trim"):
+            return {}
+        owner = self.data["trim_owner"]
+        return {t: db for t, db in trims.items() if owner.get(t) == floor_name}
 
     def spawn_check(self, floor_name, reason):
         """A check in the background (after a run, after auto-calibration's
@@ -915,6 +1036,10 @@ class RobotCalibration:
     async def _apply(self, floor_name, report, checked_layout):
         hass = self.hass
         async with BPS_FILE_LOCK:
+            if not self.data["enabled"]:
+                report.update(decision="kept",
+                              why="Calibrate from runs was turned off during the check.")
+                return report
             if calibration_hold(hass):
                 report.update(decision="postponed", why="A robot survey started; the next check "
                               "after it decides again.")
@@ -931,12 +1056,14 @@ class RobotCalibration:
             offsets = coords.get("tracker_ref_offsets")
             offsets = dict(offsets) if isinstance(offsets, dict) else {}
             previous = {
-                "at": time.time(),
+                "at": time.time(), "kind": report["chosen"],
                 "corrections": {str(r.get("entity_id")): r.get("correction")
                                 for r in floor.get("receivers") or [] if isinstance(r, dict)},
                 "trims": {t: offsets.get(t) for t in report["trims_db"]},
+                "wrote_trims": dict(report["trims_db"]),
+                "trim_owner": {t: self.data["trim_owner"].get(t) for t in report["trims_db"]},
                 "calibration": copy.deepcopy(floor.get("calibration")),
-                "joint": bool(self.data["joint"].get(floor_name)),
+                "joint": copy.deepcopy(self.data["joint"].get(floor_name)),
             }
             for receiver in floor.get("receivers") or []:
                 c = report["corrections"].get(str(receiver.get("entity_id")))
@@ -960,29 +1087,72 @@ class RobotCalibration:
                 cal["applied"][floor.get("name")] = {
                     str(r.get("entity_id")): r["correction"] for r in floor.get("receivers") or []
                     if isinstance(r, dict) and _num(r.get("correction"))}
-            await save_bps_data(hass, coords)
+            # The bookkeeping first, then the saves, shielded: an unload
+            # landing mid-save mustn't leave new corrections in the file with
+            # no Undo for them, or an Undo for corrections never written.
             if report["chosen"] == "joint":
-                self.data["joint"][floor_name] = True
+                self.data["joint"][floor_name] = {"runs": list(report.get("runs") or []),
+                                                  "trim": True}
             elif report["chosen"] == "robot":
                 self.data["joint"].pop(floor_name, None)
+            elif floor_name in self.data["joint"]:
+                # The tag's trim alone, on a floor auto calibration solves
+                # with the robot's stops: its re-solves leave this trim be.
+                self.data["joint"][floor_name]["trim"] = False
+            for tracker in report["trims_db"]:
+                self.data["trim_owner"][tracker] = floor_name
             self.data["previous"][floor_name] = previous
             report["decision"] = "applied"
+            self.data["last"][floor_name] = _report_view(report)
+            await asyncio.shield(self._persist(coords, report["chosen"] != "trim"))
             _LOGGER.info("Robot calibration applied %s on %s: %s", report["chosen"], floor_name,
                          report["why"])
             return report
 
+    async def _persist(self, coords, corrections_changed):
+        await save_bps_data(self.hass, coords)
+        if corrections_changed:
+            await save_calibration_state(self.hass)
+        await self._save()
+
+    def undo_state(self, floor_name, layout=None):
+        """(Undo can run, why not): there is a change of the robot's on this
+        floor, and nothing has replaced it since (a manual calibration, a
+        reset, auto calibration's own solve, a trim set by hand)."""
+        previous = (self.data or {}).get("previous", {}).get(floor_name)
+        if not previous:
+            return False, "Nothing to undo on this floor."
+        layout = get_bps_data(self.hass) if layout is None else layout
+        floor = _find_floor(layout, floor_name)
+        if floor is None:
+            return False, f"Floor '{floor_name}' is gone."
+        if previous.get("kind", "robot") != "trim":
+            if (floor.get("calibration") or {}).get("source") != "robot":
+                return False, ("A newer calibration replaced the robot's change: there is nothing "
+                               "of it left to undo.")
+            return True, None
+        offsets = (layout.get("tracker_ref_offsets") if isinstance(layout, dict) else None) or {}
+        if not any(_same_trim(offsets.get(t), db) for t, db in previous["wrote_trims"].items()):
+            return False, "The tag's trim was changed since: there is nothing of it left to undo."
+        return True, None
+
     async def async_undo(self, floor_name):
-        """Put back the corrections and trims the last applied check replaced."""
+        """Put back the corrections and trims the last applied check replaced,
+        if nothing has replaced them since (undo_state). A trim set by hand
+        since stays."""
         await self.async_ensure_loaded()
         previous = self.data["previous"].get(floor_name)
         if not previous:
             raise ValueError("Nothing to undo on this floor.")
         async with BPS_FILE_LOCK:
             coords = get_bps_data_for_edit(self.hass)
+            ok, why = self.undo_state(floor_name, coords)
+            if not ok:
+                raise ValueError(why)
             floor = _find_floor(coords, floor_name)
-            if floor is None:
-                raise ValueError(f"Floor '{floor_name}' is gone.")
-            for receiver in floor.get("receivers") or []:
+            kind = previous.get("kind", "robot")
+            receivers = (floor.get("receivers") or []) if kind != "trim" else []
+            for receiver in receivers:
                 rid = str(receiver.get("entity_id"))
                 if rid in previous["corrections"]:
                     old = previous["corrections"][rid]
@@ -992,29 +1162,40 @@ class RobotCalibration:
                         receiver.pop("correction", None)
             offsets = coords.get("tracker_ref_offsets")
             offsets = dict(offsets) if isinstance(offsets, dict) else {}
+            wrote = previous.get("wrote_trims") or {}
             for tracker, old in (previous.get("trims") or {}).items():
+                # The robot's own trim (or one its joint re-solves keep): put
+                # back. One changed by hand since: left be.
+                if not (_same_trim(offsets.get(tracker), wrote.get(tracker))
+                        or (kind == "joint" and self.joint_trims(floor_name, {tracker: 0.0}))):
+                    continue
                 if _num(old) and old != 0:
                     offsets[tracker] = old
                 else:
                     offsets.pop(tracker, None)
             coords["tracker_ref_offsets"] = offsets
-            if previous.get("calibration"):
-                floor["calibration"] = previous["calibration"]
+            if kind != "trim":
+                if previous.get("calibration"):
+                    floor["calibration"] = previous["calibration"]
+                else:
+                    floor.pop("calibration", None)
+                cal = get_calibration_state(self.hass)
+                cal["applied"][floor.get("name")] = {
+                    str(r.get("entity_id")): r["correction"] for r in floor.get("receivers") or []
+                    if isinstance(r, dict) and _num(r.get("correction"))}
+            if previous.get("joint"):
+                self.data["joint"][floor_name] = copy.deepcopy(previous["joint"])
             else:
-                floor.pop("calibration", None)
-            await save_bps_data(self.hass, coords)
-            cal = get_calibration_state(self.hass)
-            cal["applied"][floor.get("name")] = {
-                str(r.get("entity_id")): r["correction"] for r in floor.get("receivers") or []
-                if isinstance(r, dict) and _num(r.get("correction"))}
-        if previous.get("joint"):
-            self.data["joint"][floor_name] = True
-        else:
-            self.data["joint"].pop(floor_name, None)
-        self.data["previous"].pop(floor_name, None)
-        last = self.data["last"].get(floor_name) or {}
-        self.data["last"][floor_name] = {**last, "decision": "undone", "undone_at": time.time()}
-        await self._save()
+                self.data["joint"].pop(floor_name, None)
+            for tracker, owner in (previous.get("trim_owner") or {}).items():
+                if owner:
+                    self.data["trim_owner"][tracker] = owner
+                else:
+                    self.data["trim_owner"].pop(tracker, None)
+            self.data["previous"].pop(floor_name, None)
+            last = self.data["last"].get(floor_name) or {}
+            self.data["last"][floor_name] = {**last, "decision": "undone", "undone_at": time.time()}
+            await asyncio.shield(self._persist(coords, kind != "trim"))
 
     async def async_set_enabled(self, enabled):
         await self.async_ensure_loaded()
@@ -1026,11 +1207,21 @@ class RobotCalibration:
     def view(self, floor_name):
         data = self.data or _empty_state()
         stops = self.evidence_for(floor_name) if floor_name else []
+        layout = get_bps_data(self.hass)
+        layout = layout if isinstance(layout, dict) else {}
+        last = data["last"].get(floor_name)
+        offsets = layout.get("tracker_ref_offsets") if isinstance(layout.get("tracker_ref_offsets"), dict) \
+            else {}
         return {
             "enabled": data["enabled"], "checking": bool(floor_name) and self.is_checking(floor_name),
             "stops": len(stops), "runs": len({s.get("run") for s in stops}),
-            "last": data["last"].get(floor_name), "can_undo": bool(data["previous"].get(floor_name)),
-            "joint": bool(data["joint"].get(floor_name)),
+            "last": last,
+            "can_undo": bool(floor_name) and self.undo_state(floor_name, layout)[0],
+            # Only while auto calibration is on: off, it solves nothing.
+            "joint": bool(data["joint"].get(floor_name)) and bool(layout.get("auto_calibration")),
+            # The tags' trims in use now (a joint re-solve moves them after a check).
+            "trims_now": {t: offsets.get(t) if _num(offsets.get(t)) else 0.0
+                          for t in ((last or {}).get("trims_db") or {})},
             "min_stops": MIN_STOPS, "min_places": MIN_PLACES, "margin_m": GATE_MARGIN_M,
         }
 
@@ -1039,13 +1230,20 @@ class RobotCalibration:
         """joint_auto_result for auto-calibration's loop, off the event loop."""
         snap = solve_snapshot(cal)
         layout = copy.deepcopy(get_bps_data(self.hass))
-        stops = copy.deepcopy(self.evidence_for(floor_name))
-        return await self.hass.async_add_executor_job(joint_auto_result, snap, floor_name, stops,
-                                                      layout)
+        stops = copy.deepcopy(self.joint_stops(floor_name))
+        result = await self.hass.async_add_executor_job(joint_auto_result, snap, floor_name, stops,
+                                                        layout)
+        if "robot_trims_db" in result:
+            result = {**result, "robot_trims_db": self.joint_trims(floor_name,
+                                                                   result["robot_trims_db"])}
+        return result
 
-    def note_autocal_on(self):
-        if self.data is not None:
-            self.data["autocal_checked"] = False
+    async def async_note_autocal_on(self):
+        """Auto calibration was turned on: its first solve checks again.
+        Saved, so a restart before that solve still does."""
+        await self.async_ensure_loaded()
+        self.data["autocal_checked"] = False
+        await self._save()
 
     def after_auto_solve(self, floors):
         """auto-calibration's first solve since it was turned on: check again
@@ -1053,7 +1251,11 @@ class RobotCalibration:
         if not self.data or not self.data["enabled"] or self.data["autocal_checked"]:
             return
         self.data["autocal_checked"] = True
-        for floor_name in floors:
+        # The floors it solved, and those whose check is waiting for it (a
+        # floor it can't solve yet gets no result, and is checked without it).
+        waiting = {f for f, last in self.data["last"].items()
+                   if isinstance(last, dict) and last.get("decision") == "waiting"}
+        for floor_name in sorted(set(floors) | waiting):
             if self.evidence_for(floor_name):
                 self.spawn_check(floor_name, "auto-calibration was turned on")
 
@@ -1071,6 +1273,18 @@ def _report_view(report):
     if report.get("corrections"):
         view["changed"] = len(report["corrections"])
     return view
+
+
+def _same_trim(value, db):
+    """A trim in the layout (None: none) is the one written (db)."""
+    now = float(value) if _num(value) else 0.0
+    return _num(db) and abs(now - db) < TRIM_EPSILON_DB
+
+
+def reading_max_age(hass):
+    """The tracking loop's stale-reading limit (seconds; 0 or None: none)."""
+    from . import _reading_max_age  # noqa: PLC0415 (cycle)
+    return _reading_max_age(get_bps_data(hass))
 
 
 def _find_floor(coords, floor_name):

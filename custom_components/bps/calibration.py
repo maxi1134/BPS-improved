@@ -951,7 +951,7 @@ async def set_auto_calibration(hass, enabled: bool, resumed: bool = False) -> No
         # candidates with auto calibration on: its first solve checks again.
         robot = _robot_calibration(hass)
         if robot is not None:
-            robot.note_autocal_on()
+            await robot.async_note_autocal_on()
     if enabled:
         # Deliberately keeps cal["samples"]: a restored or still-warm window
         # means the first solve after enabling has history to work with.
