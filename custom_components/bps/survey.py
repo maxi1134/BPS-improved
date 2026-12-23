@@ -1162,7 +1162,7 @@ def _schedule_from(raw, base, strict):
                 bad(f"{key} must be a time of day as HH:MM")
     start, end = _minutes(out["start"]), _minutes(out["end"])
     day = min(end, SCHEDULE_DAY_END_MIN) - max(start, SCHEDULE_DAY_START_MIN)
-    if start >= end or day < SCHEDULE_MIN_WINDOW_MIN:
+    if day < SCHEDULE_MIN_WINDOW_MIN:         # From at or after Until has none
         if strict and start >= end:
             raise SurveyError("From must come before Until: a window can't span midnight, as runs "
                               "don't start at night.")
@@ -1832,8 +1832,9 @@ class SurveyManager:
                     options = _plan_options((self.data["plan"] or {}).get("options")) \
                         or self.data["plan_options"] or {}
                     await self._act_plan({**options, "new_spots": True}, context)
+                # Nothing between this and the Start's own look takes a turn.
                 self._refuse_if_called_off(epoch)
-                await self._act_start(start_body, context, epoch=epoch, unattended=True)
+                await self._act_start(start_body, context, unattended=True)
             except BaseException:
                 if before is not None and not self.active and not (self.data["plan"] or {}).get("dock_mm"):
                     # Its new plan has no dock after all (the position read
@@ -2098,15 +2099,13 @@ class SurveyManager:
         problems, warnings, notes, _prepared = await self._prepare(body, context, preflight=True)
         return {"ok": not problems, "problems": problems, "warnings": warnings, "notes": notes}
 
-    async def _act_start(self, body, context, epoch=None, unattended=False):
+    async def _act_start(self, body, context, unattended=False):
         if self.active:
             raise SurveyError("A survey is already running.")
         # Anything that happens from here on, while this Start awaits, must
-        # stop it: an unload/reload/HA stop (the epoch moves) or a Stop. An
-        # unattended start armed this before it planned (epoch given).
-        if epoch is None:
-            self._stop_pending = False
-            epoch = self._epoch
+        # stop it: an unload/reload/HA stop (the epoch moves) or a Stop.
+        self._stop_pending = False
+        epoch = self._epoch
         problems, warnings, notes, prep = await self._prepare(body, context, preflight=False,
                                                               unattended=unattended)
         if problems:

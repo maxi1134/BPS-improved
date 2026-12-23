@@ -488,6 +488,11 @@ def test_unattended_refusals_point_at_what_an_automation_can_do(tmp_path, monkey
             await _service(env, "start_survey", max_spots=1, dwell=60)
         assert "it's night (22:00-07:00); bps.start_survey with allow_night runs anyway" in str(err.value)
         assert "tick" not in str(err.value)
+        monkeypatch.setattr(survey.dt_util, "now", lambda: datetime.datetime(2026, 12, 20, 6, 30))
+        with pytest.raises(HomeAssistantError) as err:            # before 07:00 too
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert "it's night" in str(err.value)
+        monkeypatch.setattr(survey.dt_util, "now", lambda: datetime.datetime(2026, 12, 20, 23, 0))
         # The panel's own Start still says the panel's words.
         status, res = await env.post("start", max_spots=1, dwell=60)
         assert status == 400 and 'tick "Allow at night"' in res["error"]
@@ -704,7 +709,7 @@ def test_a_plan_with_no_dock_goes_back_however_the_start_ends(tmp_path, monkeypa
             self.data["plan"]["dock_mm"] = None          # its position read failed
         monkeypatch.setattr(survey.SurveyManager, "_act_plan", no_dock)
         for ending in (survey.SurveyError("Not starting: x"), asyncio.CancelledError()):
-            async def start(self, body, context, epoch=None, unattended=False):
+            async def start(self, body, context, unattended=False):
                 raise ending
             monkeypatch.setattr(survey.SurveyManager, "_act_start", start)
             before = copy.deepcopy(env.mgr.data["plan"])
