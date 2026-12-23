@@ -1016,15 +1016,19 @@ def receiver_links(tracker, receivers, sensors, also_placed=()):
                        <receiver>_2) - nothing here tells that from an
                        offline probe;
       "missing":       this tracker has no sensor for that scanner at all;
-      "contested":     `expected` works, and the other trackers' working
-                       sensors for the receiver carry another scanner key,
-                       but Bermuda's names for the probes say `expected` is
+      "contested":     `expected` works, the other trackers' working
+                       sensors for the receiver disagree with it, and only
+                       Bermuda's names for the probes could settle which is
                        right. Those names can lag behind a rename (Bermuda
-                       keeps a probe's first ESPHome name), so it may be
-                       either: no fix is offered.
+                       keeps a probe's first ESPHome name), so no fix is
+                       offered. "named" is True when this probe's own name
+                       is the receiver's (the names back `expected`), False
+                       when it isn't (they back neither, or another probe).
     also_placed: receivers placed where the loop doesn't read them (a floor
     with no scale): their names count when weighing the probes' names, as
-    identity_links_all weighs them.
+    identity_links_all weighs them. A contested receiver stays contested
+    when the loop reads the disagreeing trackers through this one's probe:
+    that link follows the same names (see identity_links_all's known limit).
     "unmatched" is True when no tracker has a sensor named after the receiver
     either: the placement's own name is the likelier culprit then. "offline"
     is True when no tracker's sensor for the receiver works, though some
@@ -1057,11 +1061,12 @@ def receiver_links(tracker, receivers, sensors, also_placed=()):
     # What identifies each placed receiver's scanner, from every tracker's
     # sensor named after it (and the receiver's own name, for the label).
     keys_live, keys_all, others_live, labels, named, heard = {}, {}, {}, {}, set(), set()
-    others_any = {}
+    others_any, others_strong = {}, {}
     current = _current_labels(by_id.values())
-    # Which placed receivers each scanner's counted sensors put it at: the
-    # name of a scanner already at another receiver doesn't make it this
-    # one's (a frozen name: Bermuda kept the board's first one).
+    # Which placed receivers each scanner's counted sensors put it at. Its
+    # name may make it this one's too, or be frozen (Bermuda kept the board's
+    # first one): the votes that count once that name is set aside are the
+    # "weak" ones, and they only ever make a finding "contested".
     at = {}
     for o_eid, o in by_id.items():
         o_rx = o_eid.split("_distance_to_", 1)[1]
@@ -1090,6 +1095,8 @@ def receiver_links(tracker, receivers, sensors, also_placed=()):
             # it's another scanner's now says nothing about this receiver.
             if key and not eid.startswith(prefix) and s.get("device") not in own_devices:
                 others_any.setdefault(rx, set()).add(key)
+                if _counts_as_vote(_sensor_label(s), rx, current, names_placed):
+                    others_strong.setdefault(rx, set()).add(key)
                 if counts(s, rx):
                     others_live.setdefault(rx, set()).add(key)
         if key and not dead(s):
@@ -1104,6 +1111,11 @@ def receiver_links(tracker, receivers, sensors, also_placed=()):
     alive_devices = {o.get("device") for o in by_id.values() if o.get("device") and working(o)}
     gone = {o.get("scanner") for o in by_id.values()
             if o.get("scanner") and dead(o) and o.get("device") in alive_devices}
+
+    def backed(k, rx):
+        """Does scanner k go by the receiver's name now?"""
+        return any(_label_names(lab, rx, names_placed) for lab in
+                   _current_labels([o for o in by_id.values() if o.get("scanner") == k]))
 
     def pick(found):
         """The enabled one first, then a working one, then by entity id."""
@@ -1121,20 +1133,25 @@ def receiver_links(tracker, receivers, sensors, also_placed=()):
                 out.append({**base, "kind": "disabled", "sensor": expected,
                             "disabled_by": str(s["disabled_by"])})
                 continue
-            right = others_live.get(rx)
+            right = others_strong.get(rx)
+            weak = others_live.get(rx) or set()   # always holds `right`'s
             key = s.get("scanner")
-            if key and right and key not in right:
+            if key and not dead(s) and (
+                    (right and key not in right and key in weak)
+                    or (not right and weak and key not in weak)
+                    or (not right and not weak and others_any.get(rx)
+                        and key not in others_any[rx])):
+                # Only the probes' names (which can lag behind a rename, or
+                # have followed a move) set the trackers apart: neither
+                # silence nor a rename to suggest.
+                out.append({**base, "kind": "contested", "sensor": None,
+                            "disabled_by": None, "live": True, "named": backed(key, rx)})
+            elif key and right and key not in right:
                 found = [(bool(c.get("disabled_by")), slug, c) for slug, c in own.items()
                          if slug != rx and c.get("scanner") in right]
                 sensor, disabled_by = pick(found) if found else (None, None)
                 out.append({**base, "kind": "wrong_scanner", "sensor": sensor,
                             "disabled_by": disabled_by, "live": not dead(s)})
-            elif key and not right and others_any.get(rx) and key not in others_any[rx] \
-                    and not dead(s):
-                # Only the probes' names (which can lag behind a rename) say
-                # this one is right: neither silence nor a rename to suggest.
-                out.append({**base, "kind": "contested", "sensor": None,
-                            "disabled_by": None, "live": True})
             elif dead(s) and own_alive:
                 # Nothing provides what BPS reads: a probe that's offline, or a
                 # swapped-out board's leftover (the new board's sensor got a _2

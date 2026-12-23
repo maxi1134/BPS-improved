@@ -210,11 +210,13 @@ def test_a_replaced_board_still_links_with_the_old_one_dead_everywhere(name, slu
         {"tag": {rx: f"sensor.tag_distance_to_{rx}_2"}}
 
 
-def test_a_disabled_old_board_living_on_under_another_name_doesnt_hold_the_new_one_back():
+@pytest.mark.parametrize("old_name", ["Salon", "Shed"])
+def test_a_disabled_old_board_living_on_under_another_name_doesnt_hold_the_new_one_back(old_name):
     # The salon's old board (k1) is the shed's now. The tag's salon sensor for
-    # it is disabled, so Home Assistant never renamed it: it still says Salon.
-    # The new board (k2) is Salon, and the old one is heard as Shed only.
-    sensors = [_s("sensor.tag_distance_to_salon", "k1", "tagdev", _n("Salon"), **OFF),
+    # it is disabled. It says Salon until Bermuda's next reload (Home
+    # Assistant refreshes a disabled sensor's name when Bermuda adds it
+    # again), Shed after. The new board (k2) is Salon, the old one Shed.
+    sensors = [_s("sensor.tag_distance_to_salon", "k1", "tagdev", _n(old_name), **OFF),
                _s("sensor.tag_distance_to_salon_2", "k2", "tagdev", _n("Salon")),
                _s("sensor.phone_distance_to_salon", "k2", "phonedev", _n("Salon")),
                _s("sensor.phone_distance_to_shed", "k1", "phonedev", _n("Shed"))]
@@ -403,7 +405,7 @@ def test_check_doesnt_send_the_tracker_whose_sensor_is_right_renaming():
     # sensor disagrees, and only the probes' names say the phone is right.
     # Those can lag behind a rename, so: a hedged line, no rename to follow.
     [phone] = core.receiver_links("phone", ["salon"], _moved())
-    assert phone["kind"] == "contested" and phone["sensor"] is None
+    assert phone["kind"] == "contested" and phone["sensor"] is None and phone["named"]
     [tag] = core.receiver_links("tag", ["salon"], _moved())
     assert tag["kind"] == "wrong_scanner" and tag["sensor"] == "sensor.tag_distance_to_esp32_b"
     said = survey.link_warning(phone)
@@ -432,20 +434,133 @@ def test_check_is_never_silent_when_trackers_disagree_on_frozen_names():
     assert tag["kind"] in ("contested", "wrong_scanner")
 
 
-def test_check_doesnt_take_a_frozen_name_already_placed_elsewhere():
-    # Board W, flashed 'bedroom', is the guest room's now; R, flashed 'esp-a',
-    # is Bedroom. The phone and the watch came later: both right. W's frozen
-    # name is the guest room's receiver's probe's, not the bedroom's.
-    sensors = [_s("sensor.tag_distance_to_bedroom", "kW", "tagdev", _n("bedroom")),
-               _s("sensor.tag_distance_to_esp_a", "kR", "tagdev", _n("esp-a"))]
+def _bedroom(frozen):
+    """Two stories, one registry but for the names. Frozen: board W, flashed
+    'bedroom', is the guest room's now, and R, flashed 'esp-a', is the
+    bedroom's; the phone and the watch came later (right), the tag before.
+    Following: board A was Bedroom and B Nursery when the phone and the watch
+    met them; A moved to the salon as Salon, B into the bedroom as Bedroom;
+    the keys came later (right)."""
+    if frozen:
+        sensors = [_s("sensor.tag_distance_to_bedroom", "kW", "tagdev", _n("bedroom")),
+                   _s("sensor.tag_distance_to_esp_a", "kR", "tagdev", _n("esp-a"))]
+        for t in ("phone", "watch"):
+            sensors += [_s(f"sensor.{t}_distance_to_bedroom", "kR", f"{t}dev", _n("esp-a")),
+                        _s(f"sensor.{t}_distance_to_guest_room", "kW", f"{t}dev",
+                           _n("bedroom"))]
+        return sensors, ["bedroom", "guest_room"], {"tag": False, "phone": True, "watch": True}
+    sensors = []
     for t in ("phone", "watch"):
-        sensors += [_s(f"sensor.{t}_distance_to_bedroom", "kR", f"{t}dev", _n("esp-a")),
-                    _s(f"sensor.{t}_distance_to_guest_room", "kW", f"{t}dev", _n("bedroom"))]
-    rx = ["bedroom", "guest_room"]
-    [tag] = [f for f in core.receiver_links("tag", rx, sensors) if f["receiver"] == "bedroom"]
-    assert tag["kind"] == "wrong_scanner" and tag["sensor"] == "sensor.tag_distance_to_esp_a"
-    assert core.receiver_links("phone", rx, sensors) == []
-    assert core.receiver_links("watch", rx, sensors) == []
+        sensors += [_s(f"sensor.{t}_distance_to_bedroom", "kA", f"{t}dev", _n("Salon")),
+                    _s(f"sensor.{t}_distance_to_nursery", "kB", f"{t}dev", _n("Bedroom"))]
+    sensors += [_s("sensor.keys_distance_to_bedroom", "kB", "keysdev", _n("Bedroom")),
+                _s("sensor.keys_distance_to_salon", "kA", "keysdev", _n("Salon"))]
+    return sensors, ["bedroom", "nursery"], {"keys": True, "phone": False, "watch": False}
+
+
+@pytest.mark.parametrize("frozen", [True, False])
+def test_check_hedges_where_a_name_may_be_frozen_or_may_have_followed_a_move(frozen):
+    # The same registry either way (but for the names): nothing tells the
+    # stories apart, so every tracker gets a hedged line, none a rename to
+    # follow or silence, and the line says what the names do back.
+    sensors, rx, right = _bedroom(frozen)
+    for tracker, is_right in right.items():
+        [f] = [f for f in core.receiver_links(tracker, rx, sensors) if f["receiver"] == "bedroom"]
+        assert f["kind"] == "contested" and f["sensor"] is None, (tracker, f)
+        # The names back the probe that goes by the bedroom's name now.
+        named = (tracker == "tag") if frozen else is_right
+        assert f["named"] is named, tracker
+        said = survey.link_warning(f)
+        assert ("is the right one" in said) is named
+        assert ("may be reading another probe" in said) is (not named)
+        assert "Settings > Entities" not in said
+        # Backed by the names: likely read right, a note; not: a warning.
+        assert survey.check_lines([f]) == (([], [said]) if named else ([said], []))
+
+
+def test_contested_says_the_names_back_another_probe_when_they_do():
+    # The den's board was replaced twice: k1 (Den when the phone met it) is
+    # esp32-b now, k3 (the den's when the nut met it) is Office, and k5 is
+    # Den. Both trackers read a probe whose name isn't the den's.
+    s = [_s("sensor.phone_distance_to_den", "k1", "phonedev", _n("esp32-b")),
+         _s("sensor.phone_distance_to_shed", "k3", "phonedev", _n("Office")),
+         _s("sensor.phone_distance_to_bedroom", "k5", "phonedev", _n("Den")),
+         _s("sensor.nut_distance_to_esp32_b", "k1", "nutdev", _n("esp32-b")),
+         _s("sensor.nut_distance_to_den", "k3", "nutdev", _n("Office")),
+         _s("sensor.nut_distance_to_bedroom", "k5", "nutdev", _n("Den"))]
+    for t in ("phone", "nut"):
+        [f] = core.receiver_links(t, ["den"], s)
+        assert f["kind"] == "contested" and f["named"] is False
+        said = survey.link_warning(f)
+        assert "is the right one" not in said and "may be reading another probe" in said
+    # Frozen names, a third board in the unplaced garage still 'salon': the
+    # tag reads A at the salon, the phone B (right). Neither is named salon.
+    s = [_s("sensor.tag_distance_to_salon", "kA", "tagdev", _n("esp-a")),
+         _s("sensor.tag_distance_to_bedroom", "kB", "tagdev", _n("bedroom")),
+         _s("sensor.tag_distance_to_garage", "kC", "tagdev", _n("salon")),
+         _s("sensor.phone_distance_to_office", "kA", "phonedev", _n("esp-a")),
+         _s("sensor.phone_distance_to_salon", "kB", "phonedev", _n("bedroom")),
+         _s("sensor.phone_distance_to_garage", "kC", "phonedev", _n("salon"))]
+    for t in ("tag", "phone"):
+        [f] = core.receiver_links(t, ["salon"], s, also_placed=["salon", "garage"])
+        assert f["kind"] == "contested" and f["named"] is False and f["sensor"] is None
+
+
+def test_contested_weighs_the_probes_current_names_against_every_receiver():
+    # The den story again, but a tracker Bermuda no longer tracks left a
+    # sensor for k1 from back when k1 was Den: k1 isn't called Den now.
+    s = [_s("sensor.phone_distance_to_den", "k1", "phonedev", _n("esp32-b")),
+         _s("sensor.phone_distance_to_shed", "k3", "phonedev", _n("Office")),
+         _s("sensor.phone_distance_to_bedroom", "k5", "phonedev", _n("Den")),
+         _s("sensor.nut_distance_to_esp32_b", "k1", "nutdev", _n("esp32-b")),
+         _s("sensor.nut_distance_to_den", "k3", "nutdev", _n("Office")),
+         _s("sensor.nut_distance_to_bedroom", "k5", "nutdev", _n("Den")),
+         _s("sensor.oldtag_distance_to_den", "k1", "olddev", _n("Den"), **DEAD)]
+    [f] = core.receiver_links("phone", ["den"], s)
+    assert f["kind"] == "contested" and f["named"] is False
+    # salon_2 placed, salon on a floor with no scale: the tag's probe called
+    # Salon is salon's, not salon_2's ('Salon 2' is), even though the loop
+    # doesn't read salon.
+    s = [_s("sensor.tag_distance_to_salon_2", "kX", "tagdev", _n("Salon")),
+         _s("sensor.tag_distance_to_salon_3", "kZ", "tagdev", _n("Salon 2")),
+         _s("sensor.phone_distance_to_salon_2", "kY", "phonedev", _n("Porch")),
+         _s("sensor.phone_distance_to_salon_3", "kZ", "phonedev", _n("Salon 2"))]
+    [f] = core.receiver_links("tag", ["salon_2"], s, also_placed=["salon_2", "salon"])
+    assert f["kind"] == "contested" and f["named"] is False
+    [f] = core.receiver_links("tag", ["salon_2"], s)
+    assert f["kind"] == "contested" and f["named"] is True
+
+
+def test_a_vote_whose_name_says_another_probe_doesnt_make_a_misread_contested():
+    # kY is called Salon. The phone reads it at the salon; the tag and the
+    # watch read kX, whose name says Garage. The watch's vote for kX doesn't
+    # count (its name isn't the salon's while kY's is), so the tag's salon is
+    # misread, plainly: the watch agreeing with the tag doesn't hedge it.
+    s = [_s("sensor.tag_distance_to_salon", "kX", "tagdev", _n("Garage")),
+         _s("sensor.tag_distance_to_salon_2", "kY", "tagdev", _n("Salon")),
+         _s("sensor.phone_distance_to_salon", "kY", "phonedev", _n("Salon")),
+         _s("sensor.watch_distance_to_salon", "kX", "watchdev", _n("Garage"))]
+    [f] = core.receiver_links("tag", ["salon"], s)
+    assert f["kind"] == "wrong_scanner" and f["sensor"] == "sensor.tag_distance_to_salon_2"
+
+
+def test_a_dead_sensor_is_never_contested():
+    # Nothing provides the phone's salon sensor: whatever the names say,
+    # there's no reading to hedge about.
+    sensors = [dict(x, live=False) if x["entity_id"] == "sensor.phone_distance_to_salon" else x
+               for x in _moved()]
+    [f] = core.receiver_links("phone", ["salon"], sensors)
+    assert f["kind"] == "dead"
+
+
+def test_a_disagreement_the_loop_reads_past_stays_contested():
+    # _moved(): the loop reads the tag through B, the phone's probe. That link
+    # follows the same names, which can be frozen (identity_links_all's known
+    # limit): the phone's hedged line is the one hint left then, so it stays.
+    assert core.identity_links_all(["salon"], _moved()) == \
+        {"tag": {"salon": "sensor.tag_distance_to_esp32_b"}}
+    [phone] = core.receiver_links("phone", ["salon"], _moved())
+    assert phone["kind"] == "contested" and phone["named"] is True
 
 
 def test_check_weighs_names_of_receivers_on_unscaled_floors_like_the_loop():

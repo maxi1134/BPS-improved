@@ -793,8 +793,9 @@ Debugging tab's **Receiver linking** marks the sensor it reads with *other
 name*, *new board* (Bermuda gave it a `_2` name because a newer board took
 the probe's name) or *new tracker* (the tag was added to Bermuda again, and
 the old device's sensors kept their names). When the trackers disagree on a
-receiver's probe and only Bermuda's names settle it, **Check** says so
-without suggesting a rename. Renaming the sensor is still the tidy fix; it
+receiver's probe in a way only Bermuda's names could settle, **Check** says
+so and suggests no rename: as a note when those names back the tag's sensor,
+and as a warning when they don't. Renaming the sensor is still the tidy fix; it
 just doesn't cost you the receiver in the meantime. The command line's `survey drive` and `record --sensors` read the
 same sensors BPS does. I replayed my second survey run with my three renamed probes read
 this way: the tag's mean error went from 1.76 m to 1.02 m, and it landed in

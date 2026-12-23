@@ -1135,6 +1135,49 @@ def test_a_refused_start_still_lists_the_receivers(tmp_path, monkeypatch):
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("phone_linked", [True, False])
+def test_check_lists_a_receiver_the_trackers_disagree_on_as_a_note(tmp_path, monkeypatch,
+                                                                    phone_linked):
+    """The README's story, the survey's tag the newer tracker: its probe_b
+    sensor is board B's, the probe called probe b now; the phone's is board
+    A's, called garage now. BPS reads the tag at probe_b: never "can't hear",
+    a hedged note, whether the loop reads the phone through B too (Bermuda's
+    names say so, and they can be frozen) or can't (its sensor for B is
+    disabled)."""
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.registry.entities
+        reg["sensor.tag_distance_to_probe_b"] = _bermuda(
+            "sensor.tag_distance_to_probe_b", "tagdev_aa:bb:cc:00:00:02_range", "Distance to probe b")
+        reg["sensor.tag_distance_to_garage"] = _bermuda(
+            "sensor.tag_distance_to_garage", "tagdev_aa:bb:cc:00:00:09_range", "Distance to garage")
+        reg["sensor.phone_distance_to_probe_b"] = _bermuda(
+            "sensor.phone_distance_to_probe_b", "phonedev_aa:bb:cc:00:00:09_range", "Distance to garage")
+        reg["sensor.phone_distance_to_esp32_b"] = _bermuda(
+            "sensor.phone_distance_to_esp32_b", "phonedev_aa:bb:cc:00:00:02_range", "Distance to probe b",
+            disabled_by=None if phone_linked else "user")
+        live = ["sensor.tag_distance_to_garage", "sensor.phone_distance_to_probe_b"]
+        if phone_linked:
+            live.append("sensor.phone_distance_to_esp32_b")
+        for e in live:
+            env.hass.states.set(e, "4.0", unit_of_measurement="m")
+        status, res = await env.post("preflight", tracker=TRACKER)
+        assert status == 200 and res["ok"] and res["warnings"] == [], res
+        [note] = [n for n in res["notes"] if n.startswith("probe_b:")]
+        assert "is the right one" in note and "Receiver linking" in note
+        assert env.hass.data["bps"]["identity_links"] == (
+            {"phone": {"probe_b": "sensor.phone_distance_to_esp32_b"}} if phone_linked else {})
+        env.world.advance(5)
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 200, body
+        await env.mgr.task
+        summary = env.stored()["runs"][0]
+        assert summary["unlinked"] == [] and summary["misread"] == []
+    asyncio.run(main())
+
+
 def test_check_weighs_names_against_every_floors_receivers(tmp_path, monkeypatch):
     """The Check reads the scaled floors' receivers, and weighs the probes'
     names against every floor's, as the tracking loop does."""
