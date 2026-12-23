@@ -126,6 +126,9 @@ def test_the_panel_sets_the_schedule(tmp_path, monkeypatch):
         assert env.stored()["schedule"]["start"] == "09:00"
         status, res = await env.post("schedule", enabled=False, user=USER)
         assert status == 400 and env.stored()["schedule"]["enabled"] is True
+        env.hass.config.time_zone = "America/Toronto"      # the card shows times in it
+        status, st = await env.get()
+        assert st["schedule"]["tz"] == "America/Toronto"
     asyncio.run(main())
 
 
@@ -607,7 +610,7 @@ def test_the_schedule_card(tmp_path):
     if NODE is None:
         pytest.skip("node not installed")
     js = (_fn("surveyNum") + _fn("surveyScheduleText") + _fn("surveyScheduleWindowBody")
-          + _fn("renderSurveySchedule") + r"""
+          + _fn("surveyScheduleLeavesPair") + _fn("renderSurveySchedule") + r"""
 const el = () => ({ value: "", disabled: false, checked: false, textContent: "", max: "" });
 const surveySchedOn = el(), surveySchedDays = el(), surveySchedStart = el(), surveySchedEnd = el(),
       surveySchedStatus = el();
@@ -639,9 +642,14 @@ out.old = view();
 out.night = surveyScheduleText(Object.assign({}, sc, { start: "05:00", last: null }), surveyFmtTime);
 out.bodies = [surveyScheduleWindowBody("10:00", "16:00", sc), surveyScheduleWindowBody("11:00", "18:00", sc),
               surveyScheduleWindowBody("11:", "18:00", sc), surveyScheduleWindowBody("11:00", "18:00", null)];
+out.leaves = [surveyScheduleLeavesPair(surveySchedEnd, surveySchedStart, surveySchedEnd),
+              surveyScheduleLeavesPair(surveySchedStart, surveySchedStart, surveySchedEnd),
+              surveyScheduleLeavesPair(null, surveySchedStart, surveySchedEnd),
+              surveyScheduleLeavesPair(surveySchedDays, surveySchedStart, surveySchedEnd)];
 console.log(JSON.stringify(out));
 """)
     out = _node(tmp_path, js)
+    assert out["leaves"] == [False, False, True, True]     # From to Until sends nothing yet
     admin = out["admin"]
     assert admin["on"] is True and admin["days"] == "7" and (admin["start"], admin["end"]) == ("10:00", "16:00")
     assert admin["dis"] == [False] * 4 and admin["max"] == "30"

@@ -7891,6 +7891,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         return { action: "schedule", start, end };
     }
+    // Whether focus going to `next` leaves the pair (not just From to Until).
+    function surveyScheduleLeavesPair(next, startEl, endEl) {
+        return next !== startEl && next !== endEl;
+    }
 
     function renderSurveySchedule(st) {
         const sc = st.schedule || null;
@@ -8314,8 +8318,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     };
     [surveySchedStart, surveySchedEnd].forEach(el => {
         el.addEventListener("blur", (ev) => {
-            if (ev.relatedTarget === surveySchedStart || ev.relatedTarget === surveySchedEnd) return;
-            surveyScheduleWindowSend();
+            if (surveyScheduleLeavesPair(ev.relatedTarget, surveySchedStart, surveySchedEnd)) {
+                surveyScheduleWindowSend();
+            }
         });
         el.addEventListener("keydown", (ev) => { if (ev.key === "Enter") surveyScheduleWindowSend(); });
     });
