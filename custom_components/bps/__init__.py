@@ -49,9 +49,10 @@ from .storage import (
     migrate_legacy,
     save_bps_data,
 )
-from .const import ACCURACY_ENTITY_ID
+from .const import ACCURACY_ENTITY_ID, SURVEY_CAPTURE_KEY
 from .access import admin_only, is_admin
 from . import history as history_mod
+from .survey import BPSSurveyAPI, async_setup_survey, async_shutdown_survey
 from .zone_adjust import adjust_zones, adjust_subzones
 
 _LOGGER = logging.getLogger(__name__)
@@ -657,7 +658,11 @@ async def update_tracked_entities(hass):
             unique_values = list(set(cleaned))
             # Use a separate copy per entity to avoid cross-entity mutation side effects.
             layout = get_bps_data(hass)
-            new_global_data = [{"entity": ent, "data": copy.deepcopy(layout)} for ent in unique_values]
+            # "source": the layout object the copy was made from. A survey's
+            # capture notes when it changes (a save replaces it), to record
+            # the layout a run was solved under.
+            new_global_data = [{"entity": ent, "data": copy.deepcopy(layout), "source": layout}
+                               for ent in unique_values]
 
             await process_entities(hass, new_global_data)
 
@@ -1090,11 +1095,45 @@ async def update_receiver_liveness(hass):
     dom["rl_offline"] = sorted(s for s in receivers if not is_online(s))
 
 
+def _state_distance_m(state):
+    """A Bermuda distance sensor's state in metres. Raises ValueError when the
+    state isn't a number (unavailable, unknown).
+
+    Bermuda's distance_to sensors can report in feet or meters, chosen per
+    entity. The floor scale and the calibration corrections are both in meters,
+    so normalize to meters first — otherwise a feet sensor reads ~3.28x too far
+    (treated as metres), inflating its circle and pulling the trilateration
+    toward it."""
+    distance = float(state.state)
+    unit = state.attributes.get("unit_of_measurement")
+    if unit in DistanceConverter.VALID_UNITS and unit != UnitOfLength.METERS:
+        distance = DistanceConverter.convert(distance, unit, UnitOfLength.METERS)
+    return distance
+
+
+def _survey_capture(hass, entity):
+    """The robot survey's per-cycle callback for this tracker, or None (almost
+    always: only the tag a running survey measures has one)."""
+    bucket = getattr(hass, "data", None)
+    bucket = bucket.get(DOMAIN) if isinstance(bucket, dict) else None
+    captures = bucket.get(SURVEY_CAPTURE_KEY) if isinstance(bucket, dict) else None
+    return captures.get(entity) if isinstance(captures, dict) else None
+
+
 async def update_receiver_radii(hass, eids):
     """Update receiver 'r' values (pixels) and raw 'distance' (meters) for an entity"""
     tracker_h = _tracker_height(eids["data"], eids["entity"])
     tracker_factor = _tracker_distance_factor(eids["data"], eids["entity"])
     max_age = _reading_max_age(eids["data"])
+    # A robot survey measuring this tracker gets the cycle's inputs as read:
+    # {receiver: (metres before correction and trim, age s or None, dropped as
+    # stale, {floor: correction})}, stale readings included, so a run can be
+    # replayed exactly later.
+    capture = _survey_capture(hass, eids["entity"])
+    captured = {} if capture is not None else None
+    # Each reading's age, read once a cycle: a receiver placed on two floors
+    # is kept or dropped on both, and the capture's flag is that decision.
+    ages = {}
     for floor in (f for f in eids["data"]["floor"] if f["scale"] is not None):
         for receiver in floor["receivers"]:
             entity_id = "sensor." + eids["entity"] + "_distance_to_" + receiver["entity_id"]
@@ -1106,8 +1145,13 @@ async def update_receiver_radii(hass, eids):
                 # fix to a receiver that can no longer see the device. Removing
                 # "distance" takes this receiver out of the cycle's candidate
                 # solve (see extract_candidate_floors).
-                age = _reading_age_secs(rec_value)
-                if max_age and age is not None and age > max_age:
+                if entity_id not in ages:
+                    age = _reading_age_secs(rec_value)
+                    ages[entity_id] = (age, bool(max_age) and age is not None and age > max_age)
+                age, stale = ages[entity_id]
+                if captured is not None:
+                    _capture_reading(captured, floor, receiver, rec_value, age, stale)
+                if stale:
                     receiver.pop("distance", None)
                     _LOGGER.debug(
                         "Ignoring stale distance for %s (%.0fs old, max %.0fs)",
@@ -1115,16 +1159,7 @@ async def update_receiver_radii(hass, eids):
                     )
                     continue
                 try:
-                    distance = float(rec_value.state)
-                    # Bermuda's distance_to sensors can report in feet or
-                    # meters, chosen per entity. The floor scale and the
-                    # calibration corrections are both in meters, so normalize
-                    # to meters first — otherwise a feet sensor reads ~3.28x too
-                    # far (treated as metres), inflating its circle and pulling
-                    # the trilateration toward it.
-                    unit = rec_value.attributes.get("unit_of_measurement")
-                    if unit in DistanceConverter.VALID_UNITS and unit != UnitOfLength.METERS:
-                        distance = DistanceConverter.convert(distance, unit, UnitOfLength.METERS)
+                    distance = _state_distance_m(rec_value)   # metres, see there
                     # Per-receiver correction factor learned by the
                     # calibration (calibration.py); equivalent to a
                     # per-scanner RSSI offset in Bermuda's exponential model.
@@ -1186,6 +1221,33 @@ async def update_receiver_radii(hass, eids):
             else:
                 #_LOGGER.info(f"Entity had no value: {receiver['entity_id']}")
                 pass
+    if capture is not None:
+        try:
+            capture({"t": time.time(), "trim": tracker_factor, "h": tracker_h,
+                     "max_age": max_age, "readings": captured, "layout": eids.get("source")})
+        except Exception as e:  # noqa: BLE001 - a survey recording must never break tracking
+            _LOGGER.debug("Robot survey capture for %s failed: %s", eids["entity"], e)
+
+
+def _capture_reading(captured, floor, receiver, state, age, stale):
+    """One receiver's reading for the survey capture, as update_receiver_radii
+    reads it: metres before the correction and the trim, its age (None when
+    the state carries no usable time), whether the loop dropped it as stale,
+    and the correction it applies on this floor. A receiver placed on several
+    floors gets one entry with each floor's correction: calibration solves
+    them per floor. Never raises."""
+    rid = receiver.get("entity_id")
+    try:
+        correction = receiver.get("correction")
+        if not (isinstance(correction, (int, float)) and correction > 0):
+            correction = 1.0
+        entry = captured.get(rid)
+        if entry is None:
+            entry = captured[rid] = (_state_distance_m(state), age, stale, {})
+        entry[3][floor.get("name")] = float(correction)
+    except Exception:  # noqa: BLE001 - not a number (or worse): nothing to keep
+        return
+
 
 async def update_trilateration_and_zone(hass, new_global_data, entity):
     """Trilateration with floor hypothesis competition, soft radius-jump
@@ -1905,6 +1967,7 @@ async def async_setup(hass, config):
             hass.http.register_view(BPSSelfTestAPI(hass))
             hass.http.register_view(BPSTrackerTuneAPI())
             hass.http.register_view(BPSHistoryAPI(hass))
+            hass.http.register_view(BPSSurveyAPI())
             hass.data["bps_views_registered"] = True
 
         config_path = hass.config.path()
@@ -1968,6 +2031,13 @@ async def async_setup(hass, config):
         # Layout is loaded, so the history settings are readable: bring the
         # retained window back before the tracking loop starts appending.
         await restore_position_history(hass)
+        # The robot survey's saved state. A run the last shutdown cut short is
+        # marked interrupted here, for the panel to offer sending the robot
+        # home; nothing is sent to the robot at startup. Never fatal to BPS.
+        try:
+            await async_setup_survey(hass)
+        except Exception as e:
+            _LOGGER.error("Could not load the robot survey state: %s", e)
 
         old_task = hass.data.get("bps_update_task")
         if old_task:
@@ -1977,6 +2047,12 @@ async def async_setup(hass, config):
         async def handle_homeassistant_stop(event):
             """Stop background work promptly so shutdown cannot drag or leave
             the unload half-done (which strands stale registry entries)."""
+            # A survey run normally went already (its shutdown job runs before
+            # this event); this is the fallback, and it releases the hold.
+            try:
+                await async_shutdown_survey(hass, "Home Assistant is stopping")
+            except Exception as e:
+                _LOGGER.error("Stopping the robot survey failed: %s", e)
             update_task = hass.data.pop("bps_update_task", None)
             if update_task:
                 update_task.cancel()
@@ -2007,6 +2083,15 @@ async def async_setup(hass, config):
 async def async_unload_entry(hass: HomeAssistant, entry):
     """Remove a configuration entry"""
     _LOGGER.info("Attempting to offload platforms for entry: %s", entry.entry_id)
+
+    # A running robot survey goes first, while everything it leans on still
+    # stands: its cancel sends the robot home once, and its finally releases
+    # the calibration hold (calibration is shut down further on). Saving the
+    # integration's options reloads it, so that ends a run too.
+    try:
+        await async_shutdown_survey(hass, "BPS was unloaded or reloaded")
+    except Exception as e:
+        _LOGGER.error("Stopping the robot survey on unload failed: %s", e)
 
     state_listener_unsub = hass.data.pop("bps_state_listener_unsub", None)
     if state_listener_unsub:

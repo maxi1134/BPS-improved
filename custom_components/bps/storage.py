@@ -1,4 +1,4 @@
-"""Persistent storage for BPS layout + calibration state.
+"""Persistent storage for BPS layout + calibration state (and the robot survey's).
 
 The floor/zone/receiver layout and the calibration state used to live as flat
 files in ``www/bps_maps`` (``bpsdata.txt`` / ``bps_calibration_state.json``),
@@ -28,6 +28,7 @@ DOMAIN = "bps"
 STORAGE_VERSION = 1
 STORAGE_KEY_LAYOUT = "bps"                       # -> config/.storage/bps
 STORAGE_KEY_CALIB = "bps_calibration_state"      # -> config/.storage/bps_calibration_state
+STORAGE_KEY_SURVEY = "bps_survey"                # -> config/.storage/bps_survey
 
 # Serializes read-modify-write sequences on the layout across every writer
 # (panel save + calibration). Lives here so both importers share one lock
@@ -60,6 +61,14 @@ def _calib_store(hass) -> Store:
     store = bucket.get("_calib_store")
     if store is None:
         store = bucket["_calib_store"] = Store(hass, STORAGE_VERSION, STORAGE_KEY_CALIB)
+    return store
+
+
+def _survey_store(hass) -> Store:
+    bucket = _bucket(hass)
+    store = bucket.get("_survey_store")
+    if store is None:
+        store = bucket["_survey_store"] = Store(hass, STORAGE_VERSION, STORAGE_KEY_SURVEY)
     return store
 
 
@@ -125,6 +134,26 @@ async def load_calib_state(hass):
 
 async def save_calib_state(hass, payload) -> None:
     await _calib_store(hass).async_save(payload)
+
+
+# --- Robot survey (settings, registration, plan, run summaries) ---------------
+# Kept out of the layout on purpose: the layout is deep-copied per tracker on
+# every tracking tick, and a stale panel save writes it back verbatim, which
+# would silently drop anything the survey stored there.
+
+async def load_survey(hass):
+    """The persisted survey state, or None on first run / if unreadable."""
+    try:
+        return await _survey_store(hass).async_load()
+    except Exception as e:
+        _LOGGER.warning("Could not load the robot survey state; starting empty: %s", e)
+        return None
+
+
+async def save_survey(hass, payload) -> None:
+    # A snapshot, not the live dict: HA serialises the data in the executor,
+    # while the survey keeps updating its state on the event loop.
+    await _survey_store(hass).async_save(copy.deepcopy(payload))
 
 
 # --- One-time migration of the old flat files -------------------------------
