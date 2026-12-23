@@ -883,14 +883,16 @@ def _scanner_linking(hass, coordinates_json):
     bucket = hass.data.get(DOMAIN) if isinstance(getattr(hass, "data", None), dict) else None
     links = (bucket or {}).get(IDENTITY_LINKS_KEY) or {}
     registry = er.async_get(hass) if links else None
+    entries = links_mod.distance_entries(hass) if links else []
     for device, found in links.items():
         for slug, eid in (found or {}).items():
             st = states.get(eid)
             named = f"sensor.{device}_distance_to_{slug}"
             relinked.setdefault(slug, {})[device] = {
                 "device": device, "entity_id": eid, "via": "identity",
-                # survey_core.identity_link_kind: a new board's _2 sensor?
-                "kind": identity_link_kind(slug, eid),
+                # survey_core.identity_link_kind: a new board's or a new
+                # tracker device's _2 sensor, or another name?
+                "kind": identity_link_kind(slug, eid, entries),
                 # The sensor named after the receiver exists (enabled or
                 # not, so the registry, not the states): another board's.
                 "replaced": _registry_has(registry, named),

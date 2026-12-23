@@ -5107,11 +5107,13 @@ document.addEventListener('DOMContentLoaded', async () => {
                         // which name is stale, s.replaced that the sensor named
                         // after the receiver is another board's).
                         const linked = s.via === "identity";
-                        const taken = s.replaced
+                        const taken = s.replaced && s.kind !== "new_tracker"
                             ? " (the sensor named after this receiver is another board's, an old or replaced one)" : "";
                         const via = s.kind === "new_board"
                             ? ["new board", "a newer board took this probe's name, so Bermuda named its sensor differently"]
-                            : ["other name", "this device's sensor for the probe goes by another name than the receiver"];
+                            : s.kind === "new_tracker"
+                                ? ["new tracker", "this device was added again under the same name, and the old device's sensor kept the receiver's name"]
+                                : ["other name", "this device's sensor for the probe goes by another name than the receiver"];
                         const title = !linked ? s.entity_id
                             : "Read from " + s.entity_id + ": " + via[1] + taken + ", BPS matched it by the probe's identity";
                         return '<span class="bps-debug-reading ' + cls + '" title="' + escHtml(title) + '">'

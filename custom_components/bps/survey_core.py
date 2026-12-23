@@ -975,7 +975,7 @@ def _scanner_label(name):
     return _norm_name(_scanner_text(name)) or None
 
 
-def receiver_links(tracker, receivers, sensors):
+def receiver_links(tracker, receivers, sensors, also_placed=()):
     """The placed receivers BPS can't hear `tracker` through, and why.
 
     BPS reads sensor.<tracker>_distance_to_<receiver> and nothing else. Bermuda
@@ -1015,7 +1015,16 @@ def receiver_links(tracker, receivers, sensors):
                        board's, IF the board was replaced (Bermuda names it
                        <receiver>_2) - nothing here tells that from an
                        offline probe;
-      "missing":       this tracker has no sensor for that scanner at all.
+      "missing":       this tracker has no sensor for that scanner at all;
+      "contested":     `expected` works, and the other trackers' working
+                       sensors for the receiver carry another scanner key,
+                       but Bermuda's names for the probes say `expected` is
+                       right. Those names can lag behind a rename (Bermuda
+                       keeps a probe's first ESPHome name), so it may be
+                       either: no fix is offered.
+    also_placed: receivers placed where the loop doesn't read them (a floor
+    with no scale): their names count when weighing the probes' names, as
+    identity_links_all weighs them.
     "unmatched" is True when no tracker has a sensor named after the receiver
     either: the placement's own name is the likelier culprit then. "offline"
     is True when no tracker's sensor for the receiver works, though some
@@ -1040,6 +1049,7 @@ def receiver_links(tracker, receivers, sensors):
 
     placed = list(dict.fromkeys(r for r in receivers or () if isinstance(r, str) and r))
     placed_set = set(placed)
+    names_placed = placed_set | {r for r in also_placed or () if isinstance(r, str) and r}
     own = {eid[len(prefix):]: s for eid, s in by_id.items() if eid.startswith(prefix)}
     # This tracker's device (and so its _unfiltered twin): not "another tracker".
     own_devices = {s.get("device") for s in own.values() if s.get("device")}
@@ -1047,7 +1057,25 @@ def receiver_links(tracker, receivers, sensors):
     # What identifies each placed receiver's scanner, from every tracker's
     # sensor named after it (and the receiver's own name, for the label).
     keys_live, keys_all, others_live, labels, named, heard = {}, {}, {}, {}, set(), set()
+    others_any = {}
     current = _current_labels(by_id.values())
+    # Which placed receivers each scanner's counted sensors put it at: the
+    # name of a scanner already at another receiver doesn't make it this
+    # one's (a frozen name: Bermuda kept the board's first one).
+    at = {}
+    for o_eid, o in by_id.items():
+        o_rx = o_eid.split("_distance_to_", 1)[1]
+        if o_rx in names_placed and o.get("scanner") and working(o) \
+                and _counts_as_vote(_sensor_label(o), o_rx, current, names_placed):
+            at.setdefault(o["scanner"], set()).add(o_rx)
+    current_for = {}
+
+    def counts(s, rx):
+        if rx not in current_for:
+            current_for[rx] = _current_labels(
+                [o for o in by_id.values() if not (at.get(o.get("scanner"), set()) - {rx})])
+        return _counts_as_vote(_sensor_label(s), rx, current_for[rx], names_placed)
+
     for eid, s in by_id.items():
         rx = eid.split("_distance_to_", 1)[1]
         if rx not in placed_set:
@@ -1060,9 +1088,10 @@ def receiver_links(tracker, receivers, sensors):
             heard.add(rx)
             # As identity_links_all weighs it: a sensor whose own name says
             # it's another scanner's now says nothing about this receiver.
-            if key and not eid.startswith(prefix) and s.get("device") not in own_devices \
-                    and _counts_as_vote(_sensor_label(s), rx, current, placed_set):
-                others_live.setdefault(rx, set()).add(key)
+            if key and not eid.startswith(prefix) and s.get("device") not in own_devices:
+                others_any.setdefault(rx, set()).add(key)
+                if counts(s, rx):
+                    others_live.setdefault(rx, set()).add(key)
         if key and not dead(s):
             keys_live.setdefault(rx, set()).add(key)
         label = _scanner_label(s.get("name"))
@@ -1100,6 +1129,12 @@ def receiver_links(tracker, receivers, sensors):
                 sensor, disabled_by = pick(found) if found else (None, None)
                 out.append({**base, "kind": "wrong_scanner", "sensor": sensor,
                             "disabled_by": disabled_by, "live": not dead(s)})
+            elif key and not right and others_any.get(rx) and key not in others_any[rx] \
+                    and not dead(s):
+                # Only the probes' names (which can lag behind a rename) say
+                # this one is right: neither silence nor a rename to suggest.
+                out.append({**base, "kind": "contested", "sensor": None,
+                            "disabled_by": None, "live": True})
             elif dead(s) and own_alive:
                 # Nothing provides what BPS reads: a probe that's offline, or a
                 # swapped-out board's leftover (the new board's sensor got a _2
@@ -1226,18 +1261,31 @@ def _counts_as_vote(label, rx, current, placed):
     return not (called and names is False)
 
 
-def identity_link_kind(rx, sensor):
+def identity_link_kind(rx, sensor, sensors=()):
     """How receiver rx's link to the sensor with entity id `sensor` came
-    about, for what BPS says about it: "new_board" when Bermuda named that
-    sensor rx_2 (and on), the name it gives a board that took over a name
-    the tracker already had a sensor for; "other_name" otherwise (the
-    tracker's sensor kept the probe's old name, or the receiver is placed
-    under one). Only the entity ids say which: a sensor's scanner name is
-    Bermuda's, which needn't follow the names Home Assistant shows."""
-    slug = sensor.split("_distance_to_", 1)[1] \
-        if isinstance(sensor, str) and "_distance_to_" in sensor else ""
+    about, for what BPS says about it. Home Assistant gives an entity id
+    _2, _3, ... when the plain one is taken, so when `sensor` is rx_<n>
+    (n >= 2) and the tracker's sensor named rx exists (in `sensors`, as
+    receiver_links takes them):
+      "new_tracker": that one is another Bermuda device's: the tracker was
+                     added again under the same name, the probe is the same;
+      "new_board":   it is the same device's, for another scanner: a newer
+                     board took over the probe's name.
+    "other_name" otherwise: the tracker's sensor kept the probe's old name,
+    or the receiver is placed under one, and nothing says which (a sensor's
+    scanner name is Bermuda's, which needn't follow Home Assistant's)."""
+    if not (isinstance(sensor, str) and "_distance_to_" in sensor):
+        return "other_name"
+    head_id, slug = sensor.split("_distance_to_", 1)
     head, _sep, tail = slug.rpartition("_")
-    return "new_board" if head == rx and tail.isdigit() else "other_name"
+    if not (head == rx and tail.isdigit() and int(tail) >= 2):
+        return "other_name"
+    devices = {s.get("entity_id"): s.get("device") for s in sensors or () if isinstance(s, dict)}
+    named = f"{head_id}_distance_to_{rx}"
+    if named not in devices:
+        return "other_name"
+    mine, theirs = devices.get(sensor), devices[named]
+    return "new_tracker" if mine and theirs and mine != theirs else "new_board"
 
 
 def identity_links_all(receivers, sensors, also_placed=()):
@@ -1261,22 +1309,25 @@ def identity_links_all(receivers, sensors, also_placed=()):
       is called like the receiver now (_current_labels), a vote from a sensor
       whose name says its scanner is called something else doesn't count:
       that sensor kept the receiver's name from a probe since renamed.
-      Bermuda's name for a scanner needn't be the one Home Assistant shows
-      (the real registry has probes whose every sensor says the ESPHome name
-      while the newer ones are named after the device), so a name that says
-      "something else" is weak evidence: on its own it only ever holds a
-      link back (below), never makes one;
+      Bermuda's name for a scanner needn't be the one Home Assistant shows:
+      the real registry has probes whose every sensor still says the first
+      ESPHome name while the newer ones are named after the device. Where a
+      board's frozen name is the receiver's while another board took the
+      receiver's place, these names pick the wrong one: a known limit, as
+      nothing in the registry says which tracker is newer. The rules below
+      hold back wherever the names and the trackers disagree otherwise;
     - the tracker's sensor named after the receiver is missing, or carries
       another scanner key (one with no key can't be judged: left alone), and
-      it doesn't still say its scanner is the receiver's while that scanner
-      is heard (two scanners with one name: which is placed there is anyone's
-      guess; a dead or disabled old board's leftover doesn't count). A
+      it doesn't still say its scanner is the receiver's while another live
+      probe than the voted one goes by that name (two scanners with one name:
+      which is placed there is anyone's guess; a dead or disabled old board's
+      leftover, its probe gone or renamed, doesn't count). A
       working one whose name says its probe is called something else now is
       only relinked on a vote whose name is the receiver's (both renamed:
       anyone's guess again), unless that name is another placed receiver's. Where its name can't be compared, it is left
       alone too if other trackers know its probe, working or not, under a
-      name of their own, unless it's a dead board's leftover and the one
-      sensor for the probe carries its very name (a replaced board);
+      name of their own, unless the one sensor for the probe carries its
+      very name and no other live probe does (a replaced board);
     - exactly one of the tracker's own sensors carries that key, enabled and
       provided right now, and it isn't named after another placed receiver;
     - the tracker's sensors are one Bermuda device's (two devices with one
@@ -1294,7 +1345,8 @@ def identity_links_all(receivers, sensors, also_placed=()):
     if not placed:
         return {}
     placed_set = set(placed) | {r for r in also_placed or () if isinstance(r, str) and r}
-    by_tracker, votes, labels, elsewhere, heard, kept = {}, {}, {}, {}, set(), []
+    by_tracker, votes, labels, elsewhere, kept = {}, {}, {}, {}, []
+    heard_labels = {}   # {scanner key: its names, folded and raw, from working sensors}
     for s in sensors or ():
         eid = s.get("entity_id") if isinstance(s, dict) else None
         if not (isinstance(eid, str) and eid.startswith("sensor.") and "_distance_to_" in eid):
@@ -1308,7 +1360,8 @@ def identity_links_all(receivers, sensors, also_placed=()):
         if not key:
             continue
         if working(s):
-            heard.add(key)
+            heard_labels.setdefault(key, set()).update(
+                x for x in (label, _scanner_label(s.get("name"))) if x)
         if slug in placed_set:
             if working(s):
                 votes.setdefault(slug, []).append((tracker, s.get("device"), key, label))
@@ -1317,14 +1370,14 @@ def identity_links_all(receivers, sensors, also_placed=()):
             elsewhere.setdefault(key, set()).add(s.get("device"))
     current = _current_labels(kept)
     placed_names = {_fold_label(r) for r in placed_set} - {None}
-    # {receiver: {scanner key: [(tracker, device, its name names rx)]}}, from
-    # the votes that count.
+    # {receiver: {scanner key: [(tracker, device, its name names rx, its
+    # name)]}}, from the votes that count.
     agg = {}
     for rx, found in votes.items():
         for tracker, device, key, label in found:
             if _counts_as_vote(label, rx, current, placed_set):
                 agg.setdefault(rx, {}).setdefault(key, []).append(
-                    (tracker, device, _label_names(label, rx, placed_set)))
+                    (tracker, device, _label_names(label, rx, placed_set), label))
 
     out = {}
     for tracker, own in by_tracker.items():
@@ -1338,11 +1391,13 @@ def identity_links_all(receivers, sensors, also_placed=()):
                 own_by_key.setdefault(c["scanner"], []).append(slug)
         found = {}
         for rx in placed:
-            keys = {}
+            keys, voter_labels = {}, {}
             for k, voters in agg.get(rx, {}).items():
-                found_names = [n for t, d, n in voters if t != tracker and d not in own_devices]
+                found_names = [n for t, d, n, _l in voters if t != tracker and d not in own_devices]
                 if found_names:
                     keys[k] = any(found_names)
+                    voter_labels[k] = {lab for t, d, _n, lab in voters
+                                       if t != tracker and d not in own_devices}
             if len(keys) != 1:
                 continue
             key, named = next(iter(keys.items()))
@@ -1357,18 +1412,25 @@ def identity_links_all(receivers, sensors, also_placed=()):
                     continue
                 says = _label_names(labels.get(f"sensor.{tracker}_distance_to_{rx}"), rx,
                                     placed_set)
-                if says and mine["scanner"] in heard:
+                mine_label = labels.get(f"sensor.{tracker}_distance_to_{rx}")
+                if says and {k for k, labs in heard_labels.items() if mine_label in labs} - {key}:
+                    # Another live probe than the voted one goes by the
+                    # receiver's name (this sensor's own, if it works): two
+                    # with one name, anyone's guess. A dead or disabled old
+                    # board's sensor, its probe gone or renamed, doesn't count.
                     continue
-                if says is False and working(mine) and not named \
-                        and labels.get(f"sensor.{tracker}_distance_to_{rx}") not in placed_names:
+                if says is False and working(mine) and not named and (
+                        mine_label not in placed_names or voter_labels[key] & placed_names):
                     continue   # both say their probe goes by another name now
                 if says is None and elsewhere.get(mine["scanner"], set()) - own_devices:
                     # Unless it's a dead board's and the one sensor for the
                     # probe carries its very name: a board replaced under a
                     # name that can't be compared (no slug for it).
                     lab = _scanner_label(mine.get("name"))
-                    if not (len(cands) == 1 and mine["scanner"] not in heard and lab
-                            and lab == _scanner_label(own[cands[0]].get("name"))):
+                    if not (len(cands) == 1 and lab
+                            and lab == _scanner_label(own[cands[0]].get("name"))
+                            and not {k for k, labs in heard_labels.items() if lab in labs}
+                            - {key}):
                         continue
             if len(cands) == 1:
                 found[rx] = f"sensor.{tracker}_distance_to_{cands[0]}"

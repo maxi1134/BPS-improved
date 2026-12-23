@@ -210,6 +210,18 @@ def test_a_replaced_board_still_links_with_the_old_one_dead_everywhere(name, slu
         {"tag": {rx: f"sensor.tag_distance_to_{rx}_2"}}
 
 
+def test_a_disabled_old_board_living_on_under_another_name_doesnt_hold_the_new_one_back():
+    # The salon's old board (k1) is the shed's now. The tag's salon sensor for
+    # it is disabled, so Home Assistant never renamed it: it still says Salon.
+    # The new board (k2) is Salon, and the old one is heard as Shed only.
+    sensors = [_s("sensor.tag_distance_to_salon", "k1", "tagdev", _n("Salon"), **OFF),
+               _s("sensor.tag_distance_to_salon_2", "k2", "tagdev", _n("Salon")),
+               _s("sensor.phone_distance_to_salon", "k2", "phonedev", _n("Salon")),
+               _s("sensor.phone_distance_to_shed", "k1", "phonedev", _n("Shed"))]
+    assert core.identity_links_all(["salon"], sensors) == \
+        {"tag": {"salon": "sensor.tag_distance_to_salon_2"}}
+
+
 def test_two_live_boards_with_one_name_stay_alone_with_one_sensor_disabled():
     # The tag's k1 sensor is disabled, but the phone hears k1: a live board.
     sensors = [_s("sensor.tag_distance_to_salon", "k1", "tagdev", _n("Salon"), **OFF),
@@ -311,6 +323,37 @@ def test_a_base_name_vote_doesnt_count_while_a_scanner_has_the_receivers_own_nam
     assert core.identity_links_all(["salon_2"], sensors) == {}
 
 
+@pytest.mark.parametrize("b_sensor", ["salon_3", "esp32_b"])
+def test_two_boards_called_salon_placed_as_salon_and_salon_2_are_left_alone(b_sensor):
+    # C (placed as salon) and A (placed as salon_2) were both 'Salon'. C died
+    # and B took its name and spot. The phone, later, got salon=A, salon_2=B:
+    # only Bermuda's order says which, so the tag's salon_2 stays as it is.
+    salon = _n("Salon")
+    sensors = [_s("sensor.tag_distance_to_salon", "kC", "tagdev", salon, **DEAD),
+               _s("sensor.tag_distance_to_salon_2", "kA", "tagdev", salon),
+               _s(f"sensor.tag_distance_to_{b_sensor}", "kB", "tagdev", salon),
+               _s("sensor.phone_distance_to_salon", "kA", "phonedev", salon),
+               _s("sensor.phone_distance_to_salon_2", "kB", "phonedev", salon)]
+    assert core.identity_links_all(["salon", "salon_2"], sensors) == {}
+
+
+@pytest.mark.parametrize("name, slug", [("Кухня", "kukhnia"), ("Кухня", None),
+                                        ("Kitchen", None)])
+def test_a_dead_leftover_isnt_a_replaced_board_while_another_live_probe_has_its_name(name, slug):
+    # The kitchen's probe k2 moved to the garage ('Garage' in Home Assistant
+    # only: Bermuda's name stays). Its replacement k3 died (the tag's sensor
+    # is disabled), and k4 is in the kitchen now. Every name says the same.
+    rx = slug or ("kitchen" if name == "Kitchen" else "kukhnia")
+    s_ = lambda eid, key, dev, **kw: _s(eid, key, dev, _n(name), label_slug=slug, **kw)
+    sensors = [s_(f"sensor.tag_distance_to_{rx}", "k2", "tagdev"),
+               s_(f"sensor.tag_distance_to_{rx}_2", "k3", "tagdev", **OFF),
+               s_(f"sensor.tag_distance_to_{rx}_3", "k4", "tagdev"),
+               s_(f"sensor.watch_distance_to_{rx}", "k3", "watchdev", **DEAD),
+               s_("sensor.watch_distance_to_garage", "k2", "watchdev"),
+               s_(f"sensor.watch_distance_to_{rx}_2", "k4", "watchdev")]
+    assert "watch" not in core.identity_links_all([rx], sensors)
+
+
 def test_a_tracker_gone_before_a_rename_doesnt_hide_the_new_name():
     # The old phone left before 'esphome a' became 'Bermuda A': its leftover
     # still says 'esphome a', but Bermuda provides none of its sensors.
@@ -355,26 +398,96 @@ def test_a_replaced_trackers_leftovers_dont_block_its_new_sensors():
     assert "keys" not in core.identity_links_all(["salon", "garage"], sensors)
 
 
-def test_check_doesnt_flag_the_tracker_whose_sensor_is_right():
-    # The phone's salon is B, the probe called Salon now: the tag's stale
-    # 'Garage' sensor says nothing against it.
-    assert core.receiver_links("phone", ["salon"], _moved()) == []
+def test_check_doesnt_send_the_tracker_whose_sensor_is_right_renaming():
+    # The phone's salon is B, the probe called Salon now: the tag's 'Garage'
+    # sensor disagrees, and only the probes' names say the phone is right.
+    # Those can lag behind a rename, so: a hedged line, no rename to follow.
+    [phone] = core.receiver_links("phone", ["salon"], _moved())
+    assert phone["kind"] == "contested" and phone["sensor"] is None
     [tag] = core.receiver_links("tag", ["salon"], _moved())
     assert tag["kind"] == "wrong_scanner" and tag["sensor"] == "sensor.tag_distance_to_esp32_b"
+    said = survey.link_warning(phone)
+    assert "Receiver linking" in said and "Settings > Entities" not in said
+    assert survey._split_links([phone, tag]) == ([], ["salon"])   # the tag's is misread
 
 
-def test_each_link_says_whether_a_new_board_took_the_name():
+def _frozen():
+    """The README's story with Bermuda's names frozen at the boards' first
+    ESPHome names (as the real registry has them): board A, first flashed
+    'salon', moved to the shed (Shed in Home Assistant only); new board B,
+    flashed 'espresense-salon-2', is Salon in Home Assistant now."""
+    return [_s("sensor.tag_distance_to_salon", "kA", "tagdev", _n("salon")),
+            _s("sensor.tag_distance_to_salon_2", "kB", "tagdev", _n("espresense-salon-2")),
+            _s("sensor.phone_distance_to_salon", "kB", "phonedev", _n("espresense-salon-2")),
+            _s("sensor.phone_distance_to_shed", "kA", "phonedev", _n("salon"))]
+
+
+def test_check_is_never_silent_when_trackers_disagree_on_frozen_names():
+    # A's frozen name says it's salon's probe: the tag isn't sent renaming,
+    # but it isn't left silent either (it may be reading the shed's probe).
+    [tag] = core.receiver_links("tag", ["salon"], _frozen())
+    assert tag["kind"] in ("contested", "wrong_scanner")
+    [tag] = [f for f in core.receiver_links("tag", ["salon", "shed"], _frozen())
+             if f["receiver"] == "salon"]
+    assert tag["kind"] in ("contested", "wrong_scanner")
+
+
+def test_check_doesnt_take_a_frozen_name_already_placed_elsewhere():
+    # Board W, flashed 'bedroom', is the guest room's now; R, flashed 'esp-a',
+    # is Bedroom. The phone and the watch came later: both right. W's frozen
+    # name is the guest room's receiver's probe's, not the bedroom's.
+    sensors = [_s("sensor.tag_distance_to_bedroom", "kW", "tagdev", _n("bedroom")),
+               _s("sensor.tag_distance_to_esp_a", "kR", "tagdev", _n("esp-a"))]
+    for t in ("phone", "watch"):
+        sensors += [_s(f"sensor.{t}_distance_to_bedroom", "kR", f"{t}dev", _n("esp-a")),
+                    _s(f"sensor.{t}_distance_to_guest_room", "kW", f"{t}dev", _n("bedroom"))]
+    rx = ["bedroom", "guest_room"]
+    [tag] = [f for f in core.receiver_links("tag", rx, sensors) if f["receiver"] == "bedroom"]
+    assert tag["kind"] == "wrong_scanner" and tag["sensor"] == "sensor.tag_distance_to_esp_a"
+    assert core.receiver_links("phone", rx, sensors) == []
+    assert core.receiver_links("watch", rx, sensors) == []
+
+
+def test_check_weighs_names_of_receivers_on_unscaled_floors_like_the_loop():
+    # salon_2 on a scaled floor, salon on one with no scale: 'Salon' still
+    # names salon's probe, not salon_2's, for the Check as for the loop.
+    salon, porch = _n("Salon"), _n("Porch")
+    sensors = []
+    for t in ("tag", "phone"):
+        sensors += [_s(f"sensor.{t}_distance_to_salon", "k1", f"{t}dev", salon, **DEAD),
+                    _s(f"sensor.{t}_distance_to_salon_2", "k2", f"{t}dev", porch),
+                    _s(f"sensor.{t}_distance_to_salon_3", "k3", f"{t}dev", salon)]
+    sensors += [_s("sensor.watch_distance_to_salon", "k1", "watchdev", salon, **DEAD),
+                _s("sensor.watch_distance_to_porch", "k2", "watchdev", porch),
+                _s("sensor.watch_distance_to_salon_2", "k3", "watchdev", salon)]
+    assert core.receiver_links("tag", ["salon_2"], sensors, also_placed=["salon"]) == []
+    assert core.receiver_links("phone", ["salon_2"], sensors, also_placed=["salon"]) == []
+    assert core.identity_links_all(["salon_2"], sensors, also_placed=["salon_2", "salon"]) == \
+        {"watch": {"salon_2": "sensor.watch_distance_to_porch"}}
+
+
+def test_each_link_says_whether_a_new_board_or_tracker_took_the_name():
     kind = core.identity_link_kind
-    # Bermuda's name for a newer board under a name already used.
-    assert kind("salon", "sensor.tag_distance_to_salon_2") == "new_board"
-    assert kind("salon", "sensor.tag_unfiltered_distance_to_salon_12") == "new_board"
-    # Anything else: which name is the old one, the ids can't say (and a
-    # sensor's scanner name is Bermuda's, which needn't follow Home
-    # Assistant's: the real registry has receivers named after the device
-    # while every sensor still says the ESPHome name).
-    assert kind("bermuda_a", "sensor.tag_distance_to_esphome_a") == "other_name"
-    assert kind("salon", "sensor.tag_distance_to_salon_tv") == "other_name"
-    assert kind("salon_2", "sensor.tag_distance_to_salon_3") == "other_name"
+    board = [_s("sensor.tag_distance_to_salon", "k1", "tagdev", **DEAD),
+             _s("sensor.tag_distance_to_salon_2", "k2", "tagdev"),
+             _s("sensor.tag_unfiltered_distance_to_salon", "k1", "tagdev", **DEAD),
+             _s("sensor.tag_unfiltered_distance_to_salon_12", "k2", "tagdev")]
+    # Home Assistant's _2 because the tracker's salon was taken: a newer board.
+    assert kind("salon", "sensor.tag_distance_to_salon_2", board) == "new_board"
+    assert kind("salon", "sensor.tag_unfiltered_distance_to_salon_12", board) == "new_board"
+    # ... by another device of the same name: a new tracker, the same probe.
+    tracker = [_s("sensor.keys_distance_to_garage_2", "k2", "newdev"),
+               _s("sensor.keys_distance_to_garage", "k2", "olddev", **DEAD)]
+    assert kind("garage", "sensor.keys_distance_to_garage_2", tracker) == "new_tracker"
+    # Nothing took the name, or no such suffix: which name is the old one,
+    # nothing says ('Probe 1' renamed 'Probe'; 'Office 2' renamed 'Office').
+    assert kind("probe", "sensor.tag_distance_to_probe_1",
+                [_s("sensor.tag_distance_to_probe", "k9", "tagdev")]) == "other_name"
+    assert kind("office", "sensor.tag_distance_to_office_2",
+                [_s("sensor.tag_distance_to_office_2", "k1", "tagdev")]) == "other_name"
+    assert kind("salon", "sensor.tag_distance_to_salon_2") == "other_name"
+    assert kind("bermuda_a", "sensor.tag_distance_to_esphome_a", board) == "other_name"
+    assert kind("salon_2", "sensor.tag_distance_to_salon_3", board) == "other_name"
     assert kind("salon", None) == "other_name"
 
 
@@ -390,6 +503,10 @@ def test_the_note_for_each_kind_of_link():
     assert "old name" not in other                 # which one is old, nothing says
     taken = survey.relinked_note(t, "salon", "sensor.tag_distance_to_esp32_b", taken=True)
     assert f"the tag's {e} is another board's" in taken
+    again = survey.relinked_note(t, "salon", "sensor.tag_distance_to_salon_2", taken=True,
+                                 kind="new_tracker")
+    assert "added the tag again as a new device" in again and f"delete the old {e}" in again
+    assert "board" not in again
 
 
 def test_label_slugs_come_from_home_assistant(monkeypatch):
@@ -695,9 +812,18 @@ def test_receiver_linking_shows_the_linked_sensor(monkeypatch):
     entries["sensor.tag_distance_to_bermuda_a_2"] = types.SimpleNamespace(
         entity_id="sensor.tag_distance_to_bermuda_a_2", platform="bermuda")
     hass.data["bps"][IDENTITY_LINKS_KEY] = {"tag": {"bermuda_a": "sensor.tag_distance_to_bermuda_a_2"}}
+    monkeypatch.setattr(links, "distance_entries", lambda h: [
+        _s("sensor.tag_distance_to_bermuda_a", "k9", "tagdev"),
+        _s("sensor.tag_distance_to_bermuda_a_2", "k1", "tagdev")])
     [row] = [r for r in bps._scanner_linking(hass, json.dumps(_layout("bermuda_a")))["placed"]
              if r["entity_id"] == "bermuda_a"]
     assert [s.get("kind") for s in row["sensors"]] == [None, "new_board"]
+    monkeypatch.setattr(links, "distance_entries", lambda h: [
+        _s("sensor.tag_distance_to_bermuda_a", "k1", "olddev", **DEAD),
+        _s("sensor.tag_distance_to_bermuda_a_2", "k1", "tagdev")])
+    [row] = [r for r in bps._scanner_linking(hass, json.dumps(_layout("bermuda_a")))["placed"]
+             if r["entity_id"] == "bermuda_a"]
+    assert [s.get("kind") for s in row["sensors"]] == [None, "new_tracker"]
     del states["sensor.tag_distance_to_bermuda_a_2"], entries["sensor.tag_distance_to_bermuda_a_2"]
     hass.data["bps"][IDENTITY_LINKS_KEY] = {"tag": {"bermuda_a": "sensor.tag_distance_to_esphome_a"}}
     # The tag's sensor named after the receiver gone (renamed, not replaced).

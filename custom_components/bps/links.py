@@ -75,6 +75,16 @@ def label_slug(name):
         return None
 
 
+def distance_entries(hass):
+    """survey.bermuda_distance_entries, or [] on any trouble."""
+    try:
+        from .survey import bermuda_distance_entries   # survey imports this module
+        return bermuda_distance_entries(hass)
+    except Exception as e:  # noqa: BLE001 - only the wording depends on it
+        _LOGGER.debug("BPS could not list the Bermuda distance sensors: %s", e)
+        return []
+
+
 def placed_anywhere(layout):
     """Every floor's receivers, scaled or not."""
     out = []

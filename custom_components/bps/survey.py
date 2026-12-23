@@ -420,6 +420,14 @@ def placed_receivers(snap):
     return out
 
 
+def every_placed_receiver(snap):
+    """Every floor's receivers, scaled or not."""
+    out = []
+    for floor in (snap.get("floors") or {}).values():
+        out.extend(floor.get("receivers") or {})
+    return out
+
+
 def link_warning(link):
     """One survey_core.receiver_links finding, as the panel says it."""
     rx, expected, sensor = link["receiver"], link["expected"], link.get("sensor")
@@ -445,6 +453,11 @@ def link_warning(link):
         return (f"{rx}: BPS reads {expected}, but that sensor is another scanner's (left over "
                 f"from a renamed or replaced probe), so this receiver never counts for the tag. "
                 f"{fix}")
+    if link["kind"] == "contested":
+        return (f"{rx}: the other trackers' sensors named after this receiver are another "
+                f"probe's than {expected}. Bermuda's names for the probes say {expected} is the "
+                "right one, but Bermuda can keep a probe's old name after a rename, so check "
+                "which probe is at this receiver in the Debugging tab's Receiver linking.")
     if link["kind"] == "dead":
         swap = (f" If this probe's board was replaced instead, Bermuda's sensor for the new one "
                 f"is likely {sensor}: rename {expected} out of the way, then rename {sensor} to "
@@ -472,6 +485,12 @@ def relinked_note(tracker, receiver, sensor, taken=False, kind="other_name"):
     an old or replaced one): it has to go before the names can agree.
     kind: survey_core.identity_link_kind's."""
     expected = f"sensor.{tracker}_distance_to_{receiver}"
+    if kind == "new_tracker":
+        return (f"{receiver}: Bermuda added the tag again as a new device under the same name, "
+                f"and the old device's {expected} kept its name, so the new one's sensor for "
+                f"this probe is {sensor}. BPS reads that one, matched by the probe's identity, "
+                f"and the receiver counts. To make the names agree, delete the old {expected} in "
+                f"Settings > Entities first, then rename {sensor} to {expected}.")
     if kind == "new_board":
         fix = (f"To make the names agree, delete or rename {expected} in Settings > Entities "
                f"first, then rename {sensor} to {expected}." if taken else
@@ -501,6 +520,8 @@ def _split_links(links):
     for f in links:
         if not isinstance(f, dict) or not f.get("receiver"):
             continue
+        if f.get("kind") == "contested":
+            continue   # read, maybe from the right probe: neither
         live_wrong = f.get("kind") == "wrong_scanner" and f.get("live")
         (misread if live_wrong else left_out).append(f["receiver"])
     return left_out, misread
@@ -1658,7 +1679,8 @@ class SurveyManager:
         entries = []
         try:
             entries = bermuda_distance_entries(self.hass)
-            links = core.receiver_links(tracker, placed_receivers(snap), entries)
+            links = core.receiver_links(tracker, placed_receivers(snap), entries,
+                                        also_placed=every_placed_receiver(snap))
         except Exception as e:  # noqa: BLE001 - a check that can't run refuses nothing
             _LOGGER.debug("Robot survey: could not check the tag's receiver links: %s", e)
             links = []
@@ -1674,7 +1696,7 @@ class SurveyManager:
         for rx, eid in sorted(relinked.items()):
             notes.append(relinked_note(
                 tracker, rx, eid, taken=f"sensor.{tracker}_distance_to_{rx}" in registered,
-                kind=core.identity_link_kind(rx, eid)))
+                kind=core.identity_link_kind(rx, eid, entries)))
         if targets:
             minutes = len(targets) * (dwell + 90) / 60.0
             notes.append(f"{len(targets)} spot(s), about {minutes:.0f} minutes, then back to the dock.")

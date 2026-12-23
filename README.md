@@ -779,16 +779,23 @@ that one. It only does it when there's no doubt: the other trackers have to
 agree on which probe the receiver is, and a disabled sensor or an offline
 probe stays a warning, because there's nothing to read. When a name moved to
 another probe (a new board took over "Salon" while the old one lives on as
-"Shed"), Bermuda's names for the sensors say which probe is called what now,
-and BPS goes by them; where they can't tell, it leaves things as they are,
-since a wrong guess puts another probe's distance at the receiver. Names like
-"Køkken" or "Салон" are compared the way Home Assistant turns them into entity
-IDs. **Check**
-then lists the receiver as a note instead of a warning, and the Debugging
-tab's **Receiver linking** marks the sensor it reads with *other name* (or
-*new board*, when Bermuda gave it a `_2` name because a newer board took the
-probe's name). Renaming the sensor is still the tidy fix; it just doesn't cost
-you the receiver in the meantime. The command line's `survey drive` and `record --sensors` read the
+"Shed"), Bermuda's names for the sensors usually say which probe is called
+what now, and BPS goes by them; where they can't tell, it leaves things as
+they are, since a wrong guess puts another probe's distance at the receiver.
+Names like "Køkken" or "Салон" are compared the way Home Assistant turns them
+into entity IDs. One catch: Bermuda can keep a probe's first ESPHome name
+after you rename it in Home Assistant (three of mine still have theirs). If
+that old name is the receiver's while another board took its place, those
+names point at the wrong board, so after swapping boards, check the
+Debugging tab. **Check**
+then lists a relinked receiver as a note instead of a warning, and the
+Debugging tab's **Receiver linking** marks the sensor it reads with *other
+name*, *new board* (Bermuda gave it a `_2` name because a newer board took
+the probe's name) or *new tracker* (the tag was added to Bermuda again, and
+the old device's sensors kept their names). When the trackers disagree on a
+receiver's probe and only Bermuda's names settle it, **Check** says so
+without suggesting a rename. Renaming the sensor is still the tidy fix; it
+just doesn't cost you the receiver in the meantime. The command line's `survey drive` and `record --sensors` read the
 same sensors BPS does. I replayed my second survey run with my three renamed probes read
 this way: the tag's mean error went from 1.76 m to 1.02 m, and it landed in
 the right room at 16 of 18 spots instead of 11.
