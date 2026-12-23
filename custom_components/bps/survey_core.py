@@ -1023,7 +1023,8 @@ def receiver_links(tracker, receivers, sensors, also_placed=()):
                        keeps a probe's first ESPHome name), so no fix is
                        offered. "named" is True when this probe's own name
                        is the receiver's (the names back `expected`), False
-                       when it isn't (they back neither, or another probe).
+                       when it isn't (they back neither, or another probe:
+                       "Salon" isn't salon_2's while a probe is "Salon 2").
     also_placed: receivers placed where the loop doesn't read them (a floor
     with no scale): their names count when weighing the probes' names, as
     identity_links_all weighs them. A contested receiver stays contested
@@ -1113,9 +1114,12 @@ def receiver_links(tracker, receivers, sensors, also_placed=()):
             if o.get("scanner") and dead(o) and o.get("device") in alive_devices}
 
     def backed(k, rx):
-        """Does scanner k go by the receiver's name now?"""
-        return any(_label_names(lab, rx, names_placed) for lab in
-                   _current_labels([o for o in by_id.values() if o.get("scanner") == k]))
+        """Does scanner k go by the receiver's name now? Not by the base name
+        ("Salon" for salon_2) while a probe goes by the receiver's own, as
+        _counts_as_vote weighs a vote."""
+        full = _fold_label(rx)
+        return any(_label_names(lab, rx, names_placed) and (lab == full or full not in current)
+                   for lab in _current_labels([o for o in by_id.values() if o.get("scanner") == k]))
 
     def pick(found):
         """The enabled one first, then a working one, then by entity id."""

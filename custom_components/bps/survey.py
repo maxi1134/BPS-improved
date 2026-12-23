@@ -457,12 +457,12 @@ def link_warning(link):
     if link["kind"] == "contested":
         check = "check which probe is at this receiver in the Debugging tab's Receiver linking."
         if link.get("named", True) is False:
-            return (f"{rx}: the other trackers' sensors named after this receiver read another "
-                    f"probe than {expected}, and Bermuda's names for the probes don't say "
+            return (f"{rx}: some of the other trackers' sensors named after this receiver read "
+                    f"another probe than {expected}, and Bermuda's names for the probes don't say "
                     f"{expected} is this receiver's either, so BPS may be reading another probe "
                     f"here: {check}")
-        return (f"{rx}: the other trackers' sensors named after this receiver read another "
-                f"probe than {expected}. Bermuda's names for the probes say {expected} is the "
+        return (f"{rx}: some of the other trackers' sensors named after this receiver read "
+                f"another probe than {expected}. Bermuda's names for the probes say {expected} is the "
                 f"right one, but Bermuda can keep a probe's old name after a rename, so {check}")
     if link["kind"] == "dead":
         swap = (f" If this probe's board was replaced instead, Bermuda's sensor for the new one "
