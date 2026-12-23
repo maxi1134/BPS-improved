@@ -905,3 +905,41 @@ console.log(JSON.stringify(out));
         "blurs": [], "toasts": ["From and Until need a time of day each."], "renders": 0}
     assert out["leaveBroken"] == {"toasts": 2, "renders": 1}
     assert out["enterWhole"] is True and out["blurs"] == ["Enter"]
+
+
+def test_an_unattended_plan_reads_the_dock_once(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        reads = []
+        real_factory = env.mgr.link_factory
+
+        class Link(real_factory):
+            async def position(self):
+                reads.append(1)
+                return await super().position()
+        env.mgr.link_factory = Link
+        env.world.battery = 20.0                    # refused once planned: no run's reads after
+        env.world.publish_states()
+        created = env.mgr.data["plan"]["created"]
+        with pytest.raises(HomeAssistantError):
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert env.mgr.data["plan"]["created"] != created and env.mgr.data["plan"]["dock_mm"]
+        assert len(reads) == 1, reads                # the plan's own, handed to the planner
+    asyncio.run(main())
+
+
+def test_with_no_robot_chosen_nothing_is_planned(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        before = copy.deepcopy(env.mgr.data["plan"])
+        real = env.mgr.effective_settings
+        monkeypatch.setattr(env.mgr, "effective_settings", lambda *a, **k: {**real(*a, **k), "vacuum": None})
+        with pytest.raises(HomeAssistantError) as err:
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert "Pick the robot vacuum first." in str(err.value)
+        assert env.mgr.data["plan"] == before
+    asyncio.run(main())
