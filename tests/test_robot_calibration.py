@@ -150,6 +150,39 @@ def test_true_readings_place_the_tag_where_it_stood():
     assert sum(tall) / len(tall) > sum(errs) / len(errs) + 0.1
 
 
+def test_a_stop_is_fed_to_trilaterate_as_the_tracking_loop_feeds_it():
+    """What update_receiver_radii hands trilaterate: (x, y, horizontal px,
+    1.0, slant px), the horizontal floored at MIN_WEIGHT_RADIUS_M when the
+    reading is shorter than the height gap, bounds around receivers and
+    zones with a 10% margin, the weight radius floor in px."""
+    seen = {}
+
+    def fake(pts, bounds=None, min_weight_radius=None):
+        seen.update(pts=pts, bounds=bounds, mwr=min_weight_radius)
+        return (100.0, 100.0)
+    info = {"scale": SCALE, "zones": [{"cords": [[0.0, 0.0], [600.0, 450.0]]}], "receivers": {
+        "a": {"x": 100.0, "y": 100.0, "height": 2.0, "correction": 2.0},
+        "b": {"x": 300.0, "y": 100.0, "height": None, "correction": None},
+        "c": {"x": 100.0, "y": 300.0, "height": 2.0},
+    }}
+    stop = {"truth": [100.0, 150.0], "rx_now": {"a": 0.5, "b": 4.0, "c": 3.0}}
+    err = rc.place_error_m(stop, info, {"a": 2.0}, 1.5, 0.1, fake, 0.5)
+    assert err == pytest.approx(1.0)                       # 50 px at 50 px/m
+    a, b, c = seen["pts"]
+    # a: 0.5 x 2.0 x 1.5 = 1.5 m slant, under the 1.9 m height gap: floored at 0.5 m.
+    assert a == pytest.approx((100.0, 100.0, 0.5 * SCALE, 1.0, 1.5 * SCALE))
+    # b: no height, no correction in use: the reading as it is, times the trim.
+    assert b == pytest.approx((300.0, 100.0, 6.0 * SCALE, 1.0, 6.0 * SCALE))
+    # c: 4.5 m slant, 1.9 m gap.
+    assert c == pytest.approx((100.0, 300.0, math.sqrt(4.5 ** 2 - 1.9 ** 2) * SCALE, 1.0, 4.5 * SCALE))
+    assert seen["bounds"] == pytest.approx((-60.0, -60.0, 660.0, 510.0))   # 10% of the larger span, both ways
+    assert seen["mwr"] == pytest.approx(0.5 * SCALE)
+    # Fewer than 3 receivers, or no fix: not placed.
+    assert rc.place_error_m({"truth": [0, 0], "rx_now": {"a": 1.0, "b": 1.0}}, info, {}, 1.0, 0.1,
+                            fake, 0.5) is None
+    assert rc.place_error_m(stop, info, {}, 1.0, 0.1, lambda *a, **k: None, 0.5) is None
+
+
 # --------------------------------------------------------------------------- #
 # Evidence
 # --------------------------------------------------------------------------- #
@@ -274,12 +307,17 @@ def test_the_robot_fit_recovers_the_gains_and_the_tags_trim():
         assert 30 * math.log10(c / want[rid]) == pytest.approx(0.0, abs=0.6), rid
     assert trims[TRACKER] == pytest.approx(want_trim, abs=0.6)
     # Their geometric mean stays the one in use: other trackers see the same scale.
-    assert np.mean(np.log10(list(corrections.values()))) == pytest.approx(0.0, abs=1e-3)
+    assert np.mean(np.log10(list(corrections.values()))) == pytest.approx(0.0, abs=2e-5)
     # With corrections already in use, the fit keeps their mean and moves the trim.
     in_use = {rid: 1.2 for rid in RX_M}
     info2 = core.layout_snapshot(make_layout(corrections=in_use))["floors"]["Home"]
     c2, t2 = rc.fit_robot(rows, rc._in_use_log(info2), {})
-    assert np.mean(np.log10(list(c2.values()))) == pytest.approx(math.log10(1.2), abs=1e-3)
+    assert np.mean(np.log10(list(c2.values()))) == pytest.approx(math.log10(1.2), abs=2e-5)
+    # The shift that puts the mean back is the trim's to absorb: corrected
+    # readings come out the same whichever mean the corrections keep.
+    for rid in RX_M:
+        assert 30 * math.log10(c2[rid] / corrections[rid]) + t2[TRACKER] - trims[TRACKER] \
+            == pytest.approx(0.0, abs=0.02), rid
     assert t2[TRACKER] == pytest.approx(want_trim - 30 * math.log10(1.2), abs=0.6)
     # Trim only: the corrections in use stay, the trim makes up the tag's bias.
     c3, t3 = rc.fit_robot(rows, {rid: math.log10(want[rid]) for rid in RX_M}, {}, trim_only=True)
@@ -373,6 +411,36 @@ def test_a_tag_that_reads_short_gets_a_trim_alone():
     report = _check(make_evidence(), layout)
     assert report["decision"] == "apply" and report["chosen"] in ("trim", "robot")
     assert report["trims_db"][TRACKER] == pytest.approx(expected()[1], abs=0.6)
+
+
+@pytest.mark.parametrize("candidate, decision", [
+    ({p: 0.95 for p in range(24)}, "apply"),                        # 0.05 m better everywhere
+    ({p: 0.98 for p in range(24)}, "kept"),                         # better everywhere, by 0.02 only
+    ({**{p: 0.0 for p in range(3)}, **{p: 1.01 for p in range(3, 24)}}, "kept"),  # mean only
+    ({**{p: 0.85 for p in range(12)}, **{p: 1.0 for p in range(12, 24)}}, "kept"),  # half isn't most
+    ({**{p: 0.85 for p in range(13)}, **{p: 1.0 for p in range(13, 24)}}, "apply"),
+])
+def test_the_gate_needs_the_margin_and_most_places(monkeypatch, candidate, decision):
+    """In use lands 1.0 m off at each of 24 places; the robot's candidate as
+    given. It needs 0.03 m better on average and better at most places."""
+    stops = make_evidence()
+    layout = make_layout()
+    info = core.layout_snapshot(layout)["floors"]["Home"]
+    places = rc.place_ids(rc.usable_stops(stops, "Home", info), SCALE)
+    by_label = {s["label"]: p for s, p in zip(rc.usable_stops(stops, "Home", info), places)}
+    monkeypatch.setattr(rc, "fit_robot", lambda rows, in_log, trims, trim_only=False: (
+        ({}, {TRACKER: 0.0}) if trim_only else ({rid: 2.0 for rid in RX_M}, {TRACKER: 0.0})))
+
+    def place(stop, info, corrections, factor, h, tri, mwr):
+        fitted = corrections.get("rx_n") == 2.0
+        return candidate[by_label[stop["label"]]] if fitted else 1.0
+    monkeypatch.setattr(rc, "place_error_m", place)
+    report = _check(stops, layout)
+    assert report["decision"] == decision, report["candidates"]
+    robot = next(c for c in report["candidates"] if c["kind"] == "robot")
+    assert robot["passes"] is (decision == "apply")
+    trim = next(c for c in report["candidates"] if c["kind"] == "trim")
+    assert trim["passes"] is False and trim["error_m"] == 1.0
 
 
 def test_too_few_stops_or_places_change_nothing():
@@ -513,6 +581,115 @@ def test_apply_writes_corrections_and_trim_and_undo_puts_them_back(tmp_path):
         with pytest.raises(ValueError):
             await robot.async_undo("Home")
     asyncio.run(main())
+
+
+def test_undo_restores_a_floor_that_had_no_calibration(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        assert (await robot.async_check("Home", "test"))["decision"] == "applied"
+        assert bps.get_bps_data(hass)["floor"][0]["calibration"]["source"] == "robot"
+        await robot.async_undo("Home")
+        floor = bps.get_bps_data(hass)["floor"][0]
+        assert "calibration" not in floor and all("correction" not in r for r in floor["receivers"])
+        assert bps.get_bps_data(hass)["tracker_ref_offsets"] == {}
+    asyncio.run(main())
+
+
+def test_undoing_a_second_joint_change_keeps_the_robot_in(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        layout = make_layout(auto=True)
+        await bps.save_bps_data(hass, layout)
+        await robot.async_add(make_evidence(), "r1")
+        cal = cal_mod.get_calibration_state(hass)
+        cal.update(mode="auto", started_at=time.time() - cal_mod.AUTO_MIN_WINDOW - 1,
+                   receivers=cal_mod._build_receiver_map(layout), samples=probe_snap(layout)["samples"])
+        assert (await robot.async_check("Home", "test"))["chosen"] == "joint"
+        # Auto calibration's re-solve wanders off; the next check joins again.
+        edited = copy.deepcopy(bps.get_bps_data(hass))
+        for r in edited["floor"][0]["receivers"]:
+            r["correction"] = 1.0
+        edited["tracker_ref_offsets"] = {}
+        await bps.save_bps_data(hass, edited)
+        assert (await robot.async_check("Home", "test"))["chosen"] == "joint"
+        await robot.async_undo("Home")
+        # The first joint change is still in force: so is the robot's place in the solve.
+        assert robot.joint_active("Home")
+        assert all(r["correction"] == 1.0 for r in bps.get_bps_data(hass)["floor"][0]["receivers"])
+    asyncio.run(main())
+
+
+def test_off_from_the_stored_state_keeps_the_robot_out_of_the_solve():
+    robot = rc.RobotCalibration(make_hass())
+    robot.data = rc._normalize_state({"enabled": False, "joint": {"Home": True}})
+    assert robot.data["joint"] == {"Home": True} and not robot.joint_active("Home")
+    robot.data["enabled"] = True
+    assert robot.joint_active("Home")
+
+
+def test_a_joint_floor_whose_stops_no_longer_compare_is_plain_auto_calibration(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        layout = make_layout(auto=True)
+        await bps.save_bps_data(hass, layout)
+        # Stops from before the floor was rescaled: none of them compare.
+        await robot.async_add(make_evidence(), "r1")
+        rescaled = copy.deepcopy(layout)
+        rescaled["floor"][0]["scale"] = SCALE * 1.2
+        await bps.save_bps_data(hass, rescaled)
+        robot.data["joint"]["Home"] = True
+        cal = cal_mod.get_calibration_state(hass)
+        cal.update(mode="auto", receivers=cal_mod._build_receiver_map(rescaled),
+                   samples=probe_snap(rescaled)["samples"])
+        await cal_mod._auto_solve_and_apply_locked(hass, cal)
+        calib = bps.get_bps_data(hass)["floor"][0]["calibration"]
+        assert calib["auto"] is True and "source" not in calib and "robot" not in calib
+        assert "robot" not in cal["results"]["Home"]
+    asyncio.run(main())
+
+
+def test_auto_calibrations_loop_tells_the_robot_after_each_solve(tmp_path, monkeypatch):
+    hass = make_hass(tmp_path)
+
+    class Stop(Exception):
+        pass
+    calls = []
+
+    class FakeRobot:
+        def after_auto_solve(self, floors):
+            calls.append(floors)
+    hass.data.setdefault("bps", {})["robot_calibration"] = FakeRobot()
+
+    async def nothing(*a, **k):
+        return {}
+    outcomes = [None, RuntimeError("solve broke")]
+
+    async def solve_and_apply(hass, cal):
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            raise outcome
+        cal["results"]["Home"] = {}
+
+    async def sleep(_s):
+        if not outcomes:
+            raise Stop()
+    monkeypatch.setattr(cal_mod, "_dump_devices", nothing)
+    monkeypatch.setattr(cal_mod, "_ingest_dump", lambda *a: None)
+    monkeypatch.setattr(cal_mod, "save_calibration_state", nothing)
+    monkeypatch.setattr(cal_mod, "_auto_solve_and_apply", solve_and_apply)
+    monkeypatch.setattr(cal_mod, "AUTO_MIN_WINDOW", 0)
+    monkeypatch.setattr(cal_mod, "AUTO_SOLVE_INTERVAL", 0)
+    monkeypatch.setattr(cal_mod.asyncio, "sleep", sleep)
+    cal = cal_mod.get_calibration_state(hass)
+    with pytest.raises(Stop):
+        asyncio.run(cal_mod._auto_loop(hass, cal))
+    # Told after the solve that worked, not after the one that failed.
+    assert calls == [["Home"]]
 
 
 def test_a_check_never_applies_under_a_hold_or_over_a_change(tmp_path, monkeypatch):
@@ -708,6 +885,8 @@ def test_the_calibration_api_says_where_corrections_came_from(tmp_path):
         layout["floor"][0]["calibration"] = {"source": "robot"}
         layout["floor"].append({"name": "Up", "scale": 50, "receivers": [],
                                 "calibration": {"auto": True}})
+        layout["floor"].append({"name": "Attic", "scale": 50, "receivers": [],
+                                "calibration": {"source": "something else"}})
         await bps.save_bps_data(hass, layout)
         payload = cal_mod._api_payload(hass, cal_mod.get_calibration_state(hass))
         assert payload["in_use_source"] == {"Home": "robot"}
@@ -762,11 +941,14 @@ def test_a_finished_run_keeps_its_stops_and_checks(tmp_path, monkeypatch):
         status, _ = await env.post("calibrate_enable", enabled=False)
         assert status == 200
         robot.data["last"] = {}
+        spawned = []
+        monkeypatch.setattr(robot, "spawn_check", lambda *a: spawned.append(a))
         env.world.advance(600)
         status, body = await env.post("start", max_spots=1, dwell=60)
         assert status == 200, body
         await env.mgr.task
         assert len(seen) == 2 and len(robot.data["evidence"]) == 4 and robot.data["last"] == {}
+        assert spawned == []
     asyncio.run(main())
 
 
@@ -810,6 +992,11 @@ def test_the_panel_actions(tmp_path, monkeypatch):
         assert st["robot_calibration"]["last"]["reason"] == "checked again from the panel"
         status, undo = await env.post("calibrate_undo")
         assert status == 400 and "Nothing to undo" in undo["error"]
+
+        # Never queued behind a slow survey action (the survey's lock held).
+        async with env.mgr._lock:
+            status, res = await asyncio.wait_for(env.post("calibrate_enable", enabled=True), 5)
+            assert status == 200
 
         # Not while a run is on.
         monkeypatch.setattr(survey.SurveyManager, "active", property(lambda self: True))
@@ -916,3 +1103,81 @@ console.log(JSON.stringify(out));
     assert out["robot"].startswith("The corrections in use came from the robot's runs")
     assert out["empty"].startswith("No corrections in use on this floor")
     assert out["older"] == "" and out["auto"] == ""
+
+
+def test_the_card_escapes_and_hides_what_it_should(tmp_path):
+    from test_calibration_reset import _esc_html
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = (_esc_html() + _fn("surveyNum") + _fn("surveyWhen") + _fn("surveyFmtTime") + _fn("surveyMetres")
+          + _fn("surveyRunActive") + _fn("surveyCalibText") + _fn("renderSurveyCalibration") + r"""
+const el = () => ({ style: {}, disabled: false, checked: false, textContent: "", innerHTML: "" });
+const surveyCalibOn = el(), surveyCalibStatus = el(), surveyCalibDetail = el(),
+      surveyCalibCheckBtn = el(), surveyCalibUndoBtn = el();
+let surveyBusy = "", gridUnit = "m";
+const surveyRendered = {};
+const last = { decision: "kept", why: "x", candidates: [
+  { kind: "in_use", label: "<img src=x onerror=alert(1)>", error_m: 1.0, in_use_m: 1.0, places: 9, wins: 0 },
+  { kind: "robot", label: "robot", error: "<b>failed</b>" }] };
+const st = (rc, extra) => Object.assign({ state: "idle", is_admin: true, robot_calibration: rc }, extra);
+const view = () => ({ on: surveyCalibOn.checked, onDis: surveyCalibOn.disabled,
+  check: surveyCalibCheckBtn.style.display, checkDis: surveyCalibCheckBtn.disabled,
+  undo: surveyCalibUndoBtn.style.display, undoDis: surveyCalibUndoBtn.disabled,
+  html: surveyCalibDetail.innerHTML, text: surveyCalibStatus.textContent });
+const out = {};
+renderSurveyCalibration(st({ enabled: true, checking: false, can_undo: false, stops: 30, runs: 2, last }));
+out.kept = view();
+renderSurveyCalibration(st({ enabled: true, checking: false, can_undo: true, stops: 30, runs: 2, last }));
+out.undoable = view();
+renderSurveyCalibration(st({ enabled: true, checking: true, can_undo: true, stops: 30, runs: 2, last }));
+out.checking = view();
+renderSurveyCalibration(st({ enabled: true, checking: false, can_undo: true, stops: 30, runs: 2, last }, { state: "running" }));
+out.running = view();
+renderSurveyCalibration(st({ enabled: true, checking: false, can_undo: true, stops: 30, runs: 2, last }, { is_admin: false }));
+out.viewer = view();
+renderSurveyCalibration(st({ enabled: false, checking: false, can_undo: true, stops: 30, runs: 2, last }));
+out.off = view();
+renderSurveyCalibration(st(null));
+out.old_backend = view();
+console.log(JSON.stringify(out));
+""")
+    out = _node(tmp_path, js)
+    kept = out["kept"]
+    assert kept["on"] is True and kept["onDis"] is False and kept["check"] == "" and kept["checkDis"] is False
+    assert kept["undo"] == "none"
+    assert "<img" not in kept["html"] and "&lt;img" in kept["html"]
+    assert "<b>" not in kept["html"] and "&lt;b&gt;failed" in kept["html"]
+    assert out["undoable"]["undo"] == "" and out["undoable"]["undoDis"] is False
+    assert out["checking"]["checkDis"] is True and out["checking"]["undoDis"] is True
+    assert out["running"]["checkDis"] is True and out["running"]["undoDis"] is True
+    viewer = out["viewer"]
+    assert viewer["onDis"] is True and viewer["check"] == "none" and viewer["undo"] == "none"
+    assert out["off"]["on"] is False and out["off"]["checkDis"] is True and out["off"]["html"] == ""
+    assert out["old_backend"]["onDis"] is True and out["old_backend"]["text"] == ""
+
+
+def test_the_tab_looks_again_quickly_while_a_check_runs(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = (_fn("surveyRunActive") + _fn("surveySchedule") + r"""
+let surveyTimer = null, surveyStatus = null, shown = true;
+const surveyTabShown = () => shown;
+const delays = [];
+globalThis.setTimeout = (fn, ms) => { delays.push(ms); return 1; };
+globalThis.clearTimeout = () => {};
+const pollSurvey = () => {};
+const out = {};
+const at = (st, tab) => { surveyStatus = st; shown = tab; delays.length = 0; surveyTimer = null;
+  surveySchedule(); return delays.slice(); };
+out.idle = at({ state: "idle", robot_calibration: { checking: false } }, true);
+out.checking = at({ state: "idle", robot_calibration: { checking: true } }, true);
+out.checking_hidden = at({ state: "idle", robot_calibration: { checking: true } }, false);
+out.hidden = at({ state: "idle", robot_calibration: { checking: false } }, false);
+out.running = at({ state: "running" }, false);
+out.old = at({ state: "idle" }, true);
+console.log(JSON.stringify(out));
+""")
+    assert _node(tmp_path, js) == {"idle": [15000], "checking": [2000], "checking_hidden": [2000],
+                                   "hidden": [], "running": [2000], "old": [15000]}
