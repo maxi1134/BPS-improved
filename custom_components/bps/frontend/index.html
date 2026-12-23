@@ -11,6 +11,9 @@
             <button type="button" class="bps-tab active" data-tab="map" role="tab">Map &amp; Setup</button>
             <button type="button" class="bps-tab" data-tab="calibration" role="tab">Receiver Calibration</button>
             <button type="button" class="bps-tab" data-tab="debugging" role="tab">Debugging</button>
+            <!-- No section of its own: it shows the Map section with the
+                 survey panel in the sidebar's place (see #surveyPanel). -->
+            <button type="button" class="bps-tab" data-tab="survey" role="tab">Robot survey</button>
             <button type="button" id="themeToggle" class="bps-theme-toggle" title="Toggle light / dark theme" aria-label="Toggle theme">🌙</button>
         </nav>
 
@@ -336,6 +339,187 @@
                     </div>
                     <div id="message"></div>
                 </aside>
+
+                <!-- ======================= ROBOT SURVEY ======================= -->
+                <!-- The Robot survey tab re-uses this section's map: there is one
+                     canvas and ~40 draw helpers are tied to it. Showing that tab
+                     sets body[data-tab=survey], which hides the setup row and the
+                     Zones & Receivers sidebar and shows this panel in the
+                     sidebar's place. The shells are static (tooltips bind once at
+                     load, and a poll re-rendering a button mid-click would eat
+                     the click); script.js fills in the text and tables. -->
+                <aside id="surveyPanel" class="bps-survey-panel" aria-label="Robot survey">
+                    <div id="surveyNotice" class="bps-calib-status bps-survey-notice"></div>
+
+                    <div class="bps-card bps-survey-card">
+                        <div class="bps-section-head">
+                            <h3>Robot</h3>
+                            <span class="tooltip">❓
+                                <span class="tooltip-text">The robot vacuum that carries the tag, the map in it that holds the named rooms, the BLE tag riding on top, and the BPS floor it drives on. The robot drives to spots and stands still; where it stood is the truth BPS is scored against.</span>
+                            </span>
+                        </div>
+                        <div class="bps-field-row">
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveyVacuum">Vacuum</label>
+                                <select id="surveyVacuum" class="bps-input"></select>
+                            </div>
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveyMap">Robot map</label>
+                                <select id="surveyMap" class="bps-input"></select>
+                            </div>
+                        </div>
+                        <div class="bps-field-row">
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveyTracker">Tag on the robot</label>
+                                <select id="surveyTracker" class="bps-input"></select>
+                            </div>
+                            <div class="bps-field" id="surveyFloorField" style="display: none">
+                                <label class="bps-label" for="surveyFloor">Floor</label>
+                                <select id="surveyFloor" class="bps-input"></select>
+                            </div>
+                        </div>
+                        <div id="surveyTagWarn" class="bps-calib-missing" style="display: none"></div>
+                        <div id="surveyRobotInfo" class="bps-calib-status"></div>
+                    </div>
+
+                    <div class="bps-card bps-survey-card">
+                        <div class="bps-section-head">
+                            <h3>Line up the map</h3>
+                            <span class="tooltip">❓
+                                <span class="tooltip-text">Fits the robot's map onto the floor plan by matching its rooms to BPS zones of the same name. A room named differently in the two places gets a zone picked from its row. Pins add exact points: put the robot somewhere, click Add a pin, then click where it is on the map. Rotation and Scale hold the turn or the size at a value you type, when the rooms alone get it a little off.</span>
+                            </span>
+                        </div>
+                        <div class="bps-btnrow">
+                            <button type="button" id="surveyRegister" class="bps-btn bps-btn-primary">Line up</button>
+                            <button type="button" id="surveyPinMode" class="bps-btn bps-btn-outline">Add a pin</button>
+                            <label class="bps-switch" title="Hold the floor's own scale (Scale ×1) and fit the rest">
+                                <input type="checkbox" id="surveyFixScale">
+                                <span class="bps-slider"></span>
+                                <span>Keep the floor's scale</span>
+                            </label>
+                        </div>
+                        <div class="bps-field-row bps-survey-nums bps-survey-fit">
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveyRotation">Rotation (°)</label>
+                                <input type="number" id="surveyRotation" class="bps-input" step="0.1" placeholder="auto">
+                            </div>
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveyScale">Scale (×)</label>
+                                <input type="number" id="surveyScale" class="bps-input" min="0.5" max="2" step="0.001" placeholder="auto">
+                            </div>
+                        </div>
+                        <div class="bps-survey-fit-hint">Leave empty to let the rooms decide; type a value to hold it, and the rest is fitted around it.</div>
+                        <div id="surveyRegStatus" class="bps-calib-status"></div>
+                        <div id="surveyRegProblems"></div>
+                        <div id="surveyRegTable"></div>
+                        <div id="surveyPins"></div>
+                    </div>
+
+                    <div class="bps-card bps-survey-card">
+                        <div class="bps-section-head">
+                            <h3>Plan</h3>
+                            <span class="tooltip">❓
+                                <span class="tooltip-text">Picks spots room by room, away from walls and doorways, inside the robot's own box for the room, and orders them into a short tour from the dock. With "New spots" on, it also keeps at least a metre from the stops your earlier runs kept (the grey dots) wherever a room has the space and the search has the time (the plan line says when it ran out), because a spot gives nearly the same readings every visit: new spots are what tells BPS something new. Plan again before each run for new ones. To compare before and after a change, don't plan again: run the same plan. Turned off, it plans the standard spots, the same ones every time for the same settings. Rooms and zones know nothing about furniture: look at the spots on the map and click any the robot can't reach to leave it out.</span>
+                            </span>
+                        </div>
+                        <div class="bps-field-row bps-survey-nums">
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveySpacing">Spacing (m)</label>
+                                <input type="number" id="surveySpacing" class="bps-input" min="0.5" max="10" step="0.25" placeholder="1.5">
+                            </div>
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveyPerRoom">Spots per room</label>
+                                <input type="number" id="surveyPerRoom" class="bps-input" min="1" max="10" step="1" placeholder="2">
+                            </div>
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveyEdgeMargin">Edge margin (m)</label>
+                                <input type="number" id="surveyEdgeMargin" class="bps-input" min="0" max="3" step="0.05" placeholder="0.75">
+                            </div>
+                        </div>
+                        <div class="bps-survey-checks">
+                            <label class="bps-switch">
+                                <input type="checkbox" id="surveyNewSpots" checked>
+                                <span class="bps-slider"></span>
+                                <span>New spots, away from the stops earlier runs kept</span>
+                            </label>
+                        </div>
+                        <div class="bps-btnrow">
+                            <button type="button" id="surveyPlan" class="bps-btn bps-btn-primary">Plan spots</button>
+                        </div>
+                        <div id="surveyPlanStatus" class="bps-calib-status"></div>
+                        <div id="surveyPlanSkipped"></div>
+                    </div>
+
+                    <div class="bps-card bps-survey-card">
+                        <div class="bps-section-head">
+                            <h3>Drive</h3>
+                            <span class="tooltip">❓
+                                <span class="tooltip-text">The robot leaves its dock, stops at each spot and stands still while BPS listens to the tag, then goes home. Auto calibration is paused for the run so every stop is scored under the same corrections. Anyone can stop a run; the robot is then sent home.</span>
+                            </span>
+                        </div>
+                        <!-- First in the card: a robot that may be stranded comes
+                             before anything else, for anyone looking. -->
+                        <div id="surveyInterrupted" class="bps-calib-missing" style="display: none">
+                            <div class="bps-calib-missing-title">A survey was cut off</div>
+                            <p id="surveyInterruptedText"></p>
+                            <div class="bps-btnrow">
+                                <button type="button" id="surveyHome" class="bps-btn bps-btn-primary">Send the robot home</button>
+                                <button type="button" id="surveyDismiss" class="bps-btn bps-btn-outline">Dismiss</button>
+                            </div>
+                        </div>
+                        <div class="bps-field-row bps-survey-nums">
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveyDwell">Listen at each spot (s)</label>
+                                <input type="number" id="surveyDwell" class="bps-input" min="60" max="600" step="10" placeholder="90">
+                            </div>
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveyMaxSpots">Only the first N spots</label>
+                                <input type="number" id="surveyMaxSpots" class="bps-input" min="1" step="1" placeholder="all">
+                            </div>
+                        </div>
+                        <div class="bps-survey-checks">
+                            <label class="bps-switch">
+                                <input type="checkbox" id="surveyRevisit">
+                                <span class="bps-slider"></span>
+                                <span>Go back to the first spot at the end</span>
+                            </label>
+                            <label class="bps-switch">
+                                <input type="checkbox" id="surveyAllowNight">
+                                <span class="bps-slider"></span>
+                                <span>Allow at night</span>
+                            </label>
+                            <label class="bps-switch">
+                                <input type="checkbox" id="surveyIgnoreDock">
+                                <span class="bps-slider"></span>
+                                <span>Ignore the dock error</span>
+                            </label>
+                        </div>
+                        <div class="bps-btnrow">
+                            <button type="button" id="surveyCheck" class="bps-btn bps-btn-outline">Check</button>
+                            <button type="button" id="surveyStart" class="bps-btn bps-btn-primary">Start survey</button>
+                            <button type="button" id="surveyStop" class="bps-btn bps-btn-danger" style="display: none">Stop and send home</button>
+                        </div>
+                        <div id="surveyCheckResult"></div>
+                        <div id="surveyRun" class="bps-survey-run"></div>
+                    </div>
+
+                    <div class="bps-card bps-survey-card">
+                        <div class="bps-section-head">
+                            <h3>Results</h3>
+                            <span class="tooltip">❓
+                                <span class="tooltip-text">How far BPS put the tag from where the robot really stood, per stop and over the run, and how often it named the right room. Per receiver: its reading against the true distance (above ×1 reads long), raw and after BPS's correction. Download keeps the readings taken around each stop, not the whole drive.</span>
+                            </span>
+                        </div>
+                        <div class="bps-viewrow">
+                            <select id="surveyRunPicker" class="bps-input" title="Which run to show"></select>
+                            <button type="button" id="surveyDownload" class="bps-btn bps-btn-outline">Download</button>
+                            <button type="button" id="surveyDeleteRun" class="bps-btn bps-btn-outline">Delete</button>
+                        </div>
+                        <div id="surveyResultSummary" class="bps-calib-status"></div>
+                        <div id="surveyResultStops"></div>
+                        <div id="surveyResultReceivers"></div>
+                    </div>
+                </aside>
             </div>
         </section>
 
@@ -369,6 +553,10 @@
                         <button type="button" id="calibReset" class="bps-btn bps-btn-outline">Reset corrections</button>
                     </div>
                 </div>
+                <!-- A robot survey holds auto calibration for its whole run, so
+                     every stop is scored under the same corrections. Shown by
+                     renderCalibration while the backend reports the hold. -->
+                <div id="calibHold" class="bps-calib-missing" style="display: none"></div>
                 <div id="calibStatus" class="bps-calib-status"></div>
                 <div id="calibResults" class="bps-calib-matrix"></div>
             </div>
