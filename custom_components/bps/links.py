@@ -21,6 +21,7 @@ import logging
 import time
 
 from homeassistant.core import callback
+from homeassistant.util import slugify
 
 from . import survey_core as core
 from .const import DOMAIN, IDENTITY_LINKS_KEY
@@ -61,6 +62,27 @@ def loop_receivers(layout):
             if isinstance(rid, str) and rid:
                 out.append(rid)
     return list(dict.fromkeys(out))
+
+
+def label_slug(name):
+    """Home Assistant's slug of the scanner name in a Bermuda distance
+    sensor's name ("Distance to Køkken" -> kokken), for the names
+    survey_core compares; None if it has none."""
+    text = core._scanner_text(name)
+    try:
+        return (slugify(text) or None) if text else None
+    except Exception:  # noqa: BLE001 - the raw name is the fallback
+        return None
+
+
+def distance_entries(hass):
+    """survey.bermuda_distance_entries, or [] on any trouble."""
+    try:
+        from .survey import bermuda_distance_entries   # survey imports this module
+        return bermuda_distance_entries(hass)
+    except Exception as e:  # noqa: BLE001 - only the wording depends on it
+        _LOGGER.debug("BPS could not list the Bermuda distance sensors: %s", e)
+        return []
 
 
 def placed_anywhere(layout):

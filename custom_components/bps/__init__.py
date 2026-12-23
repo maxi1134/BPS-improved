@@ -54,6 +54,7 @@ from .access import admin_only, is_admin
 from . import history as history_mod
 from . import links as links_mod
 from .survey import BPSSurveyAPI, async_setup_survey, async_shutdown_survey
+from .survey_core import identity_link_kind
 from .zone_adjust import adjust_zones, adjust_subzones
 
 _LOGGER = logging.getLogger(__name__)
@@ -882,15 +883,19 @@ def _scanner_linking(hass, coordinates_json):
     bucket = hass.data.get(DOMAIN) if isinstance(getattr(hass, "data", None), dict) else None
     links = (bucket or {}).get(IDENTITY_LINKS_KEY) or {}
     registry = er.async_get(hass) if links else None
+    entries = links_mod.distance_entries(hass) if links else []
     for device, found in links.items():
         for slug, eid in (found or {}).items():
             st = states.get(eid)
             named = f"sensor.{device}_distance_to_{slug}"
             relinked.setdefault(slug, {})[device] = {
                 "device": device, "entity_id": eid, "via": "identity",
-                # The sensor named after the receiver exists, another board's
-                # (a replaced one): not an old name, a new board's sensor.
-                "replaced": named in states or _registry_has(registry, named),
+                # survey_core.identity_link_kind: a new board's or a new
+                # tracker device's _2 sensor, or another name?
+                "kind": identity_link_kind(slug, eid, entries),
+                # The sensor named after the receiver exists (enabled or
+                # not, so the registry, not the states): another board's.
+                "replaced": _registry_has(registry, named),
                 "state": st["state"] if st else None}
 
     placed = _placed_receivers(coordinates_json)

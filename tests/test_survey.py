@@ -1135,6 +1135,32 @@ def test_a_refused_start_still_lists_the_receivers(tmp_path, monkeypatch):
     asyncio.run(main())
 
 
+def test_check_weighs_names_against_every_floors_receivers(tmp_path, monkeypatch):
+    """The Check reads the scaled floors' receivers, and weighs the probes'
+    names against every floor's, as the tracking loop does."""
+    snap = {"floors": {"a": {"scale": 0.05, "receivers": {"x": {}}},
+                       "b": {"scale": None, "receivers": {"y": {}}}}}
+    assert survey.placed_receivers(snap) == ["x"]
+    assert survey.every_placed_receiver(snap) == ["x", "y"]
+
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        seen = []
+        real = survey.core.receiver_links
+
+        def spy(tracker, receivers, sensors, also_placed=()):
+            seen.append((list(receivers), list(also_placed)))
+            return real(tracker, receivers, sensors, also_placed=also_placed)
+        monkeypatch.setattr(survey.core, "receiver_links", spy)
+        status, res = await env.post("preflight", tracker=TRACKER)
+        assert status == 200 and seen, res
+        receivers, also = seen[-1]
+        assert receivers and set(receivers) <= set(also)
+    asyncio.run(main())
+
+
 def test_a_renamed_probe_counts_and_the_run_reads_its_old_name_sensor(tmp_path, monkeypatch):
     """probe_b was renamed after the tag's sensors were made: BPS reads the
     tag's old-name sensor for it (links.py), so Check says so as a note, not a
@@ -1157,6 +1183,10 @@ def test_a_renamed_probe_counts_and_the_run_reads_its_old_name_sensor(tmp_path, 
         [note] = [n for n in res["notes"] if n.startswith("probe_b:")]
         assert "sensor.tag_distance_to_old_b" in note \
             and f"sensor.{TRACKER}_distance_to_probe_b" in note, note
+        # Compared as Home Assistant slugs the names (the stub's slugify
+        # keeps them as they are).
+        slugs = {e["entity_id"]: e["label_slug"] for e in survey.bermuda_distance_entries(env.hass)}
+        assert slugs["sensor.tag_distance_to_old_b"] == "old b"
         assert "aa:bb" not in json.dumps(res).lower()        # never a scanner address
         # The tracking loop has the same link from now on.
         assert env.hass.data["bps"]["identity_links"][TRACKER] == {
@@ -1206,6 +1236,7 @@ def test_a_replaced_board_counts_and_the_note_says_how_to_tidy_up(tmp_path, monk
         [note] = [n for n in res["notes"] if n.startswith("probe_b:")]
         assert f"delete or rename sensor.{TRACKER}_distance_to_probe_b in Settings > Entities " \
             f"first, then rename sensor.{TRACKER}_distance_to_probe_b_2" in note, note
+        assert "is a newer board under the same name" in note, note
         assert not [n for n in res["notes"] if n.startswith("probe_a:")]
 
         env.world.advance(5)
