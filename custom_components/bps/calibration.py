@@ -50,6 +50,7 @@ _LOGGER = logging.getLogger(__name__)
 from .access import admin_only
 from .storage import (
     BPS_FILE_LOCK,
+    get_bps_data,
     get_bps_data_for_edit,
     save_bps_data,
     load_calib_state,
@@ -222,8 +223,44 @@ def get_calibration_state(hass) -> dict:
             "last_solved_at": None,
             "error": None,
             "task": None,
+            "hold": None,  # {"by", "since"} while something (the robot survey) pauses solving
         },
     )
+
+
+# --- Hold: pause auto solves without touching the persisted flag ---------------
+# The robot survey measures BPS against ground truth, so the corrections must
+# not change under it; an auto apply every 15 minutes would split one run into
+# stops scored under different calibrations. Turning auto calibration off would
+# persist the flag (a restart mid-run would leave it off), flip the panel's
+# checkbox, and restart the window. A hold does none of that: sampling goes on,
+# only the solve-and-apply is skipped, and it lives in memory, so a restart
+# drops it with the run that took it.
+HOLD_MESSAGE = "Calibration is paused while the robot survey runs."
+
+
+def calibration_hold(hass):
+    """The active hold ({"by", "since"}), or None."""
+    cal = hass.data.get(DOMAIN, {}).get("calibration")
+    return (cal or {}).get("hold") or None
+
+
+async def async_hold_auto_calibration(hass, by: str) -> None:
+    """Pause auto solves (and the panel's start/apply/reset/auto) until released."""
+    cal = get_calibration_state(hass)
+    cal["hold"] = {"by": by, "since": time.time()}
+    # Barrier: an auto apply that took the file lock before the hold was set
+    # finishes inside it, so once this lock is ours nothing more can land. The
+    # one that comes after re-checks the hold inside the lock and skips.
+    async with BPS_FILE_LOCK:
+        pass
+
+
+def release_auto_calibration_hold(hass, by: str) -> None:
+    """Lift a hold taken by `by` (anyone else's stays). Safe to call twice."""
+    cal = hass.data.get(DOMAIN, {}).get("calibration")
+    if cal and (cal.get("hold") or {}).get("by") == by:
+        cal["hold"] = None
 
 
 def _build_receiver_map(coords, floor_name=None) -> dict:
@@ -698,7 +735,10 @@ async def _auto_loop(hass, cal: dict) -> None:
                 cal["error"] = f"bermuda.dump_devices failing: {e}"
 
             now = time.time()
-            if now - started >= AUTO_MIN_WINDOW and now - last_solve >= AUTO_SOLVE_INTERVAL:
+            # While held (robot survey) keep sampling but don't solve; the
+            # solve that was due runs on the first pass after the release.
+            if now - started >= AUTO_MIN_WINDOW and now - last_solve >= AUTO_SOLVE_INTERVAL \
+                    and not cal.get("hold"):
                 last_solve = now
                 try:
                     await _auto_solve_and_apply(hass, cal)
@@ -734,6 +774,11 @@ async def _auto_solve_and_apply(hass, cal: dict) -> None:
 
 
 async def _auto_solve_and_apply_locked(hass, cal: dict) -> None:
+    if cal.get("hold"):
+        # A hold set while this solve was in its pre-lock part (the dump):
+        # checking again here, under the lock, is what makes the hold's
+        # barrier (async_hold_auto_calibration) airtight.
+        return
     # Re-read inside the lock so a concurrent writer is not clobbered; the
     # wrapper's pre-lock read was only to refresh the matching state.
     coords = await _read_coords(hass)
@@ -1000,11 +1045,40 @@ def _status_payload(cal: dict) -> dict:
         "last_solved_at": cal["last_solved_at"],
         "pair_counts": pair_counts,
         "receiver_count": len(cal["receivers"]),
+        "hold": dict(cal["hold"]) if cal.get("hold") else None,
     }
     if cal["mode"] == "manual" and cal["state"] == "sampling" and cal["ends_at"]:
         payload["seconds_left"] = max(0, int(cal["ends_at"] - time.time()))
         payload["duration"] = cal["duration"]
     return payload
+
+
+def _corrections_in_use(hass) -> dict:
+    """{floor: {receiver: correction}} the tracking loop applies right now.
+
+    Read from the saved layout, not from the last solve: a solve only proposes
+    corrections, and a reset takes them out of the layout while the solve's
+    report stays. Every floor is listed, an empty dict meaning none in use.
+    """
+    layout = get_bps_data(hass)
+    floors = layout.get("floor") if isinstance(layout, dict) else None
+    in_use = {}
+    for floor in floors if isinstance(floors, list) else []:
+        if not isinstance(floor, dict) or not isinstance(floor.get("name"), str):
+            continue
+        receivers = floor.get("receivers")
+        in_use[floor["name"]] = {
+            str(r.get("entity_id")): r["correction"]
+            for r in (receivers if isinstance(receivers, list) else [])
+            if isinstance(r, dict)
+            and isinstance(r.get("correction"), (int, float))
+            and r["correction"] > 0
+        }
+    return in_use
+
+
+def _api_payload(hass, cal: dict) -> dict:
+    return {**_status_payload(cal), "in_use": _corrections_in_use(hass)}
 
 
 class BPSCalibrationAPI(HomeAssistantView):
@@ -1016,7 +1090,7 @@ class BPSCalibrationAPI(HomeAssistantView):
 
     async def get(self, request):
         hass = request.app["hass"]
-        return web.json_response(_status_payload(get_calibration_state(hass)))
+        return web.json_response(_api_payload(hass, get_calibration_state(hass)))
 
     @admin_only
     async def post(self, request):
@@ -1027,6 +1101,15 @@ class BPSCalibrationAPI(HomeAssistantView):
         except json.JSONDecodeError:
             return web.json_response({"error": "Invalid JSON body"}, status=400)
         action = data.get("action")
+
+        # While the robot survey holds calibration, nothing here may change the
+        # corrections or the auto mode under it. "cancel" in auto mode is the
+        # same as turning auto off, so it is refused with it; a manual window's
+        # cancel and "solve" (which only computes) stay allowed.
+        if cal.get("hold") and (action in ("start", "apply", "reset", "auto")
+                                or (action == "cancel" and cal["mode"] == "auto")):
+            # The message last: the status payload carries an "error" of its own.
+            return web.json_response({**_api_payload(hass, cal), "error": HOLD_MESSAGE}, status=400)
 
         try:
             if action == "start":
@@ -1052,14 +1135,15 @@ class BPSCalibrationAPI(HomeAssistantView):
             elif action == "apply":
                 updated = await apply_corrections(hass, cal, data.get("floor") or cal.get("floor"))
                 await save_calibration_state(hass)
-                return web.json_response({"applied": updated, **_status_payload(cal)})
+                return web.json_response({"applied": updated, **_api_payload(hass, cal)})
             elif action == "reset":
                 removed = await reset_corrections(hass, cal, data.get("floor") or cal.get("floor"))
                 await save_calibration_state(hass)
-                return web.json_response({"reset": removed, **_status_payload(cal)})
+                return web.json_response({"reset": removed, **_api_payload(hass, cal)})
             else:
                 return web.json_response({"error": f"Unknown action {action!r}"}, status=400)
         except ValueError as e:
-            return web.json_response({"error": str(e), **_status_payload(cal)}, status=400)
+            # The message last: the status payload carries an "error" of its own.
+            return web.json_response({**_api_payload(hass, cal), "error": str(e)}, status=400)
 
-        return web.json_response(_status_payload(cal))
+        return web.json_response(_api_payload(hass, cal))
