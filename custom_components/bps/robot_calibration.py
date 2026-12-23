@@ -919,6 +919,44 @@ class RobotCalibration:
     def evidence_for(self, floor_name):
         return [s for s in (self.data or {}).get("evidence") or [] if s.get("floor") == floor_name]
 
+    async def async_follow_renames(self, layout):
+        """A floor renamed in the layout (floors have no id of their own):
+        what's kept under a name that's gone moves to the one floor that now
+        holds at least 3 of its receivers. Saved when anything moved."""
+        if self.data is None:
+            return
+        floors = {}
+        for floor in (layout.get("floor") or []) if isinstance(layout, dict) else []:
+            if isinstance(floor, dict) and isinstance(floor.get("name"), str):
+                floors[floor["name"]] = {str(r.get("entity_id")) for r in floor.get("receivers") or []
+                                         if isinstance(r, dict)}
+        if not floors:
+            return
+        known = {_normalize(n) for n in floors}
+        moved = False
+        for old in sorted({s.get("floor") for s in self.data["evidence"] if isinstance(s.get("floor"), str)}):
+            if _normalize(old) in known:
+                continue
+            heard = {rid for s in self.data["evidence"] if s.get("floor") == old for rid in s.get("rx") or {}}
+            matches = [name for name, rids in floors.items() if len(heard & rids) >= 3]
+            if len(matches) != 1:
+                continue
+            new = matches[0]
+            for stop in self.data["evidence"]:
+                if stop.get("floor") == old:
+                    stop["floor"] = new
+            for key in ("last", "previous", "joint"):
+                entry = self.data[key].pop(old, None)
+                if entry is not None and new not in self.data[key]:
+                    self.data[key][new] = entry
+            for tracker, owner in list(self.data["trim_owner"].items()):
+                if owner == old:
+                    self.data["trim_owner"][tracker] = new
+            _LOGGER.info("Robot calibration: floor '%s' is now '%s'; its stops follow", old, new)
+            moved = True
+        if moved:
+            await self._save()
+
     async def async_forget_run(self, run_id):
         """A run deleted from the survey: its stops stop counting. Its id
         stays seen, so the backfill never brings it back. Returns the floors
@@ -995,6 +1033,7 @@ class RobotCalibration:
         from . import MIN_WEIGHT_RADIUS_M, _tracker_height, trilaterate  # noqa: PLC0415 (cycle)
         hass = self.hass
         layout = copy.deepcopy(get_bps_data(hass))
+        await self.async_follow_renames(layout)
         cal = get_calibration_state(hass)
         probe = None
         if isinstance(layout, dict) and layout.get("auto_calibration"):
@@ -1141,6 +1180,7 @@ class RobotCalibration:
         if nothing has replaced them since (undo_state). A trim set by hand
         since stays."""
         await self.async_ensure_loaded()
+        await self.async_follow_renames(get_bps_data(self.hass))
         previous = self.data["previous"].get(floor_name)
         if not previous:
             raise ValueError("Nothing to undo on this floor.")
@@ -1230,6 +1270,7 @@ class RobotCalibration:
         """joint_auto_result for auto-calibration's loop, off the event loop."""
         snap = solve_snapshot(cal)
         layout = copy.deepcopy(get_bps_data(self.hass))
+        await self.async_follow_renames(layout)
         stops = copy.deepcopy(self.joint_stops(floor_name))
         result = await self.hass.async_add_executor_job(joint_auto_result, snap, floor_name, stops,
                                                         layout)
