@@ -279,6 +279,11 @@ class FakeServices:
     def has_service(self, domain, service):
         return (domain, service) in self.registered
 
+    def async_register(self, domain, service, service_func, schema=None):
+        """BPS's own actions (bps.stop_survey): kept for the tests to call."""
+        self.handlers = getattr(self, "handlers", {})
+        self.handlers[(domain, service)] = service_func
+
     async def async_call(self, domain, service, service_data=None, blocking=False, context=None,
                          target=None, return_response=False):
         data = service_data

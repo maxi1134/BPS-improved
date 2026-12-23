@@ -1495,6 +1495,8 @@ SURVEY_NEW_SPOT_M = 1.0
 # a Raspberry Pi; it runs in the executor.
 SURVEY_PLAN_BUDGET = 3_000_000
 SURVEY_DWELL_S = 90.0          # STOP_SETTLE_S of it settles, the rest counts
+# The night no run starts in (preflight), unless allowed: from 22:00 to 07:00.
+NIGHT_START_H, NIGHT_END_H = 22, 7
 SURVEY_MIN_BATTERY = 60
 SURVEY_HOME_BATTERY = 35
 # How long a run may go on before the robot is sent home, from how many spots
@@ -2603,17 +2605,18 @@ async def survey_preflight(link, opts, layout, reg, rooms, plan, now_local):
     if plan.get("registration") != registration_fingerprint(reg):
         problems.append("the plan was made with another registration; plan again")
     hour = now_local.hour
-    if (hour >= 22 or hour < 7) and not opts.allow_night:
-        problems.append("it's night (22:00-07:00); --allow-night to run anyway")
+    if (hour >= NIGHT_START_H or hour < NIGHT_END_H) and not opts.allow_night:
+        problems.append(f"it's night ({NIGHT_START_H:02d}:00-{NIGHT_END_H:02d}:00); --allow-night to "
+                        "run anyway")
     elif not opts.allow_night and getattr(opts, "max_minutes", None) is not None:
         # The night rule holds for the whole run, not just its start: the time
         # limit can be hours, and it is only checked before each spot.
-        left = 22 * 60 - (hour * 60 + now_local.minute)
+        left = NIGHT_START_H * 60 - (hour * 60 + now_local.minute)
         if left * 60 < float(opts.dwell) + SURVEY_STOP_ALLOW_S:
-            problems.append("it's nearly 22:00, too late for a spot to finish before the "
-                            "night; --allow-night to run anyway")
+            problems.append(f"it's nearly {NIGHT_START_H:02d}:00, too late for a spot to finish "
+                            "before the night; --allow-night to run anyway")
         elif opts.max_minutes > left:
             opts.max_minutes = float(left)
-            notes.append(f"no new spot is started after 22:00, {left} minutes from now "
+            notes.append(f"no new spot is started after {NIGHT_START_H:02d}:00, {left} minutes from now "
                          "(--allow-night to go on)")
     return problems, notes

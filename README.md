@@ -1007,30 +1007,37 @@ until you turn it on:
 |---|---|---|
 | **Run on a schedule** | off | Turns it on |
 | **Every (days)** | 7 | Days since the last run started, 1 to 30 |
-| **From / Until** | 10:00 / 16:00 | The window of the day it may start in (Home Assistant's time). It may span midnight |
+| **From / Until** | 10:00 / 16:00 | The window of the day it may start in (Home Assistant's time) |
+
+Runs don't start at night (22:00 to 07:00), same as **Start survey**, so the
+window stays inside one day and the night part of it is left out. It needs half
+an hour of day at least.
 
 Inside the window it looks every 15 minutes, and starts once the robot is on
-its dock with enough charge, no error, and it isn't night: every check
-**Start survey** makes. When something says no (the robot is out cleaning,
-say), it tries again at the next look, and the card shows what stopped it. It
-never starts while a run is on, and never right as Home Assistant starts.
+its dock with enough charge and no error: every check **Start survey** makes.
+It starts once per window at most. When something says no (the robot is out
+cleaning, say), it tries again at the next look, and the card shows what
+stopped it. It never starts while a run is on, and never right as Home
+Assistant starts.
 
-Each of those runs plans first. If a run has already driven the plan, BPS
-plans again with the [new spots](#4-plan-the-spots) planner and the last plan's
-settings (spacing, per room, edge margin), so every run adds places the
-calibration hasn't seen. Then it drives every spot, and step 7 takes it from
-there.
+If a run has already driven the plan, BPS plans again first, with the
+[new spots](#4-plan-the-spots) planner and the last plan's settings (spacing,
+per room, edge margin; the planner's defaults until you've planned once in
+2.8.0). That way every run adds places the calibration hasn't seen. A start
+that's refused leaves the plan as it was. Then it drives every spot, and step 7
+takes it from there.
 
 Prefer your own rules (only when nobody's home, say)? There are two actions
 for automations, schedule on or off:
 
 | Action | What it does |
 |---|---|
-| `bps.start_survey` | Starts a run like the schedule does. Optional: `dwell` (seconds at each spot), `max_spots`, and `new_plan` (`false` drives the plan as it is) |
+| `bps.start_survey` | Starts a run like the schedule does. Optional: `dwell` (seconds at each spot), `max_spots`, `new_plan` (`false` drives the plan as it is), and `allow_night` (start at night too) |
 | `bps.stop_survey` | Stops a run and sends the robot home |
 
 When a start is refused, the action fails and says why, so the automation's
-trace shows it. Both are for administrators; automations may use them.
+trace shows it. Starting is for administrators, and automations may. Stopping
+is for anyone, like the panel's Stop.
 
 ```yaml
 automation:

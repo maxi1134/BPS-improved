@@ -507,7 +507,7 @@
                         <div class="bps-section-head">
                             <h3>Run by itself</h3>
                             <span class="tooltip">❓
-                                <span class="tooltip-text">BPS starts a run by itself every few days, inside a window of the day (Home Assistant's time zone), with every check Start makes: docked, charged, no error, not at night. A refusal is tried again at the next look. Each run plans new spots first, with the last plan's settings, and drives them all. Automations can do the same with the bps.start_survey and bps.stop_survey actions, schedule on or off.</span>
+                                <span class="tooltip-text">BPS starts a run by itself every few days, inside a window of the day (Home Assistant's time zone, 07:00 to 22:00 at most), with every check Start makes: docked, charged, no error, not at night. A refusal is tried again at the next look. Once a run has driven the plan, the next one plans new spots first, with the last plan's settings. Automations can do the same with the bps.start_survey and bps.stop_survey actions, schedule on or off.</span>
                             </span>
                         </div>
                         <label class="bps-switch">

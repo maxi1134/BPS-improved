@@ -6562,12 +6562,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         return null;
     }
-    function surveyFmtTime(t, withDate = false) {
+    // timeZone (an IANA name, Home Assistant's): shown in that zone, not the browser's.
+    function surveyFmtTime(t, withDate = false, timeZone = null) {
         const d = surveyWhen(t);
         if (!d) return "–";
-        return withDate
-            ? d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
-            : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        const opts = withDate
+            ? { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }
+            : { hour: "2-digit", minute: "2-digit", second: "2-digit" };
+        if (timeZone) {
+            try {
+                return d.toLocaleString([], Object.assign({ timeZone }, opts));
+            } catch (e) { /* a zone this browser doesn't know: its own */ }
+        }
+        return withDate ? d.toLocaleString([], opts) : d.toLocaleTimeString([], opts);
     }
     function surveyAgo(t) {
         const d = surveyWhen(t);
@@ -7857,28 +7864,45 @@ document.addEventListener('DOMContentLoaded', async () => {
     // The line under the fields: what it does, then what came of its last try.
     function surveyScheduleText(sc, fmtTime) {
         if (!sc) return "";
+        // Runs don't start at night: a window reaching into it is cut to the day.
+        const day = Array.isArray(sc.day) && sc.day.length === 2 ? sc.day : null;
+        const cut = day && (sc.start < day[0] || sc.end > day[1])
+            ? `, not before ${day[0]} or after ${day[1]} as runs don't start at night` : "";
         let text = sc.enabled
             ? `Every ${sc.every_days} day${sc.every_days === 1 ? "" : "s"}, between ${sc.start} and ${sc.end}`
-              + ` (Home Assistant's time), once the robot is docked and charged: it looks every ${sc.look_min} minutes.`
+              + ` (Home Assistant's time)${cut}, once the robot is docked and charged: it looks every ${sc.look_min} minutes.`
             : "Off. Automations can still start a run with the bps.start_survey action.";
         const last = sc.last;
         if (last && surveyNum(last.at)) {
             text += last.run
-                ? ` Last started ${fmtTime(last.at, true)}.`
-                : ` Last try ${fmtTime(last.at, true)}: ${last.why || "not started"}`;
+                ? ` Last started ${fmtTime(last.at, true, sc.tz)}.`
+                : ` Last try ${fmtTime(last.at, true, sc.tz)}: ${last.why || "not started"}`;
         }
         return text;
+    }
+
+    // From and Until go together, once both are left (or on Enter): a time
+    // field changes with each digit typed, and its other end may be next.
+    // Returns null (nothing to send), {error}, or the action's body.
+    function surveyScheduleWindowBody(start, end, sc) {
+        if (!sc || (start === sc.start && end === sc.end)) return null;
+        if (!/^\d\d:\d\d$/.test(start) || !/^\d\d:\d\d$/.test(end)) {
+            return { error: "From and Until need a time of day each." };
+        }
+        return { action: "schedule", start, end };
     }
 
     function renderSurveySchedule(st) {
         const sc = st.schedule || null;
         const can = !!st.is_admin && !surveyBusy && !!sc;
         surveySchedOn.checked = !!(sc && sc.enabled);
-        // A field being typed in keeps what's typed until it's sent.
-        const put = (el, value) => { if (document.activeElement !== el) el.value = value; };
+        // A field being typed in keeps what's typed until it's sent; From and
+        // Until are sent as a pair, so both keep theirs while either has focus.
+        const inPair = document.activeElement === surveySchedStart || document.activeElement === surveySchedEnd;
+        const put = (el, value, keep) => { if (!keep && document.activeElement !== el) el.value = value; };
         put(surveySchedDays, sc ? String(sc.every_days) : "");
-        put(surveySchedStart, sc ? sc.start : "");
-        put(surveySchedEnd, sc ? sc.end : "");
+        put(surveySchedStart, sc ? sc.start : "", inPair);
+        put(surveySchedEnd, sc ? sc.end : "", inPair);
         if (sc && surveyNum(sc.days_max)) surveySchedDays.max = String(sc.days_max);
         [surveySchedOn, surveySchedDays, surveySchedStart, surveySchedEnd].forEach(el => { el.disabled = !can; });
         surveySchedStatus.textContent = surveyScheduleText(sc, surveyFmtTime);
@@ -8281,11 +8305,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!Number.isInteger(days)) { bpsToast("Every (days) must be a whole number."); renderSurvey(); return; }
         surveyAction({ action: "schedule", every_days: days });
     });
-    [[surveySchedStart, "start"], [surveySchedEnd, "end"]].forEach(([el, key]) => {
-        el.addEventListener("change", () => {
-            if (!/^\d\d:\d\d$/.test(el.value)) { renderSurvey(); return; }
-            surveyAction({ action: "schedule", [key]: el.value });
+    const surveyScheduleWindowSend = () => {
+        const body = surveyScheduleWindowBody(surveySchedStart.value, surveySchedEnd.value,
+                                              surveyStatus && surveyStatus.schedule);
+        if (!body) return;
+        if (body.error) { bpsToast(body.error); renderSurvey(); return; }
+        surveyAction(body);
+    };
+    [surveySchedStart, surveySchedEnd].forEach(el => {
+        el.addEventListener("blur", (ev) => {
+            if (ev.relatedTarget === surveySchedStart || ev.relatedTarget === surveySchedEnd) return;
+            surveyScheduleWindowSend();
         });
+        el.addEventListener("keydown", (ev) => { if (ev.key === "Enter") surveyScheduleWindowSend(); });
     });
     surveyCalibUndoBtn.addEventListener("click", async () => {
         const ok = await bpsConfirm("Put back the receivers' corrections and the tag's trim from "

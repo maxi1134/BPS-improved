@@ -3,8 +3,12 @@ bps.stop_survey actions, and the optional schedule (every N days, inside a
 window of the day). Both go through the panel's own Start, with every check
 it makes, and plan new spots first once a run has driven the plan."""
 import asyncio
+import copy
 import datetime
+import importlib
+import math
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -47,15 +51,37 @@ def test_the_schedule_is_due_inside_its_window_every_n_days():
     assert survey.schedule_due(daily, _at(10, 0, day=24), _at(15, 50).timestamp())
 
 
-def test_a_window_can_span_midnight():
-    s = _sched(every_days=1, start="22:30", end="02:00")
-    assert survey.schedule_due(s, _at(23, 0), None)
-    assert survey.schedule_due(s, _at(1, 59, day=24), None)
-    assert not survey.schedule_due(s, _at(2, 0, day=24), None)
-    assert not survey.schedule_due(s, _at(12, 0), None)
-    # Started at 23:00: not again after midnight, the same night.
-    assert not survey.schedule_due(s, _at(0, 30, day=24), _at(23, 0).timestamp())
-    assert survey.schedule_due(s, _at(22, 30, day=24), _at(23, 0).timestamp())
+def test_a_window_stays_in_the_day():
+    # Runs don't start at night (22:00 to 07:00): no window spans midnight,
+    # one that reaches into the night is cut to the day, and the day part
+    # holds two looks at least.
+    base = survey._default_schedule()
+    for start, end in (("22:30", "02:00"), ("16:00", "10:00"), ("22:00", "23:30"),
+                       ("05:00", "07:20"), ("21:40", "23:00")):
+        with pytest.raises(survey.SurveyError):
+            survey._schedule_from({"start": start, "end": end}, base, strict=True)
+    assert survey._schedule_from({"start": "06:00", "end": "07:30"}, base, strict=True)["end"] == "07:30"
+    s = _sched(every_days=1, start="05:00", end="23:30")
+    assert not survey.schedule_due(s, _at(6, 59), None)
+    assert survey.schedule_due(s, _at(7, 0), None)
+    assert survey.schedule_due(s, _at(21, 59), None)
+    assert not survey.schedule_due(s, _at(22, 0), None)
+
+
+def test_a_long_window_starts_once_a_day_and_never_a_day_early():
+    daily = _sched(every_days=1, start="07:00", end="22:00")
+    # Started at 07:05: not again that day, however long the window.
+    assert not survey.schedule_due(daily, _at(20, 0), _at(7, 5).timestamp())
+    assert survey.schedule_due(daily, _at(7, 0, day=24), _at(7, 5).timestamp())
+    # Started late in the window: the next day still gets its run.
+    assert survey.schedule_due(daily, _at(13, 0, day=24), _at(21, 50).timestamp())
+    # Weekly: never on the sixth day.
+    weekly = _sched(every_days=7, start="07:00", end="22:00")
+    last = _at(7, 0, day=16).timestamp()
+    assert not survey.schedule_due(weekly, _at(21, 59, day=22), last)
+    assert survey.schedule_due(weekly, _at(7, 0, day=23), last)
+    # A run started outside the window (from the panel) counts as well.
+    assert not survey.schedule_due(daily, _at(12, 0), _at(6, 0).timestamp())
 
 
 def test_the_schedules_settings_are_checked():
@@ -85,7 +111,8 @@ def test_the_panel_sets_the_schedule(tmp_path, monkeypatch):
         await env.setup()
         status, st = await env.get()
         assert st["schedule"] == {**survey._default_schedule(), "last": None,
-                                  "look_min": 15, "days_max": survey.SCHEDULE_DAYS_MAX}
+                                  "look_min": 15, "days_max": survey.SCHEDULE_DAYS_MAX,
+                                  "day": ["07:00", "22:00"], "tz": None}
         status, st = await env.post("schedule", enabled=True)
         assert status == 200 and st["schedule"]["enabled"] is True
         status, st = await env.post("schedule", every_days=2, start="09:00")
@@ -93,7 +120,10 @@ def test_the_panel_sets_the_schedule(tmp_path, monkeypatch):
         assert env.stored()["schedule"] == {"enabled": True, "every_days": 2, "start": "09:00",
                                             "end": "16:00"}
         status, res = await env.post("schedule", end="09:00")
-        assert status == 400 and "differ" in res["error"]
+        assert status == 400 and "before Until" in res["error"]
+        status, res = await env.post("schedule", start="22:15", end="23:00")
+        assert status == 400 and "night" in res["error"]
+        assert env.stored()["schedule"]["start"] == "09:00"
         status, res = await env.post("schedule", enabled=False, user=USER)
         assert status == 400 and env.stored()["schedule"]["enabled"] is True
     asyncio.run(main())
@@ -119,10 +149,11 @@ class _Call:
         self.context = survey.Context(user_id=user_id)
 
 
-async def _service(env, name, **data):
+async def _service(env, name, user_id=None, **data):
     await survey.async_setup_survey(env.hass)
-    handler = env.hass.data["_admin_services"][("bps", name)]
-    return await handler(_Call(data))
+    services = {**getattr(env.hass.services, "handlers", {}), **env.hass.data.get("_services", {}),
+                **env.hass.data.get("_admin_services", {})}
+    return await services[("bps", name)](_Call(data, user_id=user_id))
 
 
 def test_an_automation_starts_and_stops_a_run(tmp_path, monkeypatch):
@@ -149,6 +180,7 @@ def test_an_automation_starts_and_stops_a_run(tmp_path, monkeypatch):
         await _service(env, "stop_survey")
         await env.mgr.task
         assert env.stored()["runs"][0]["ended"].startswith("stopped")
+        assert any(m["msg"] == "stop asked for by an automation (bps.stop_survey)" for m in run["log"])
         # Stopping when nothing runs does nothing.
         await _service(env, "stop_survey")
     asyncio.run(main())
@@ -232,7 +264,7 @@ def test_a_due_schedule_starts_a_run_and_retries_a_refusal(tmp_path, monkeypatch
         await env.setup()
         await env.ready()
         env.world.advance(5)
-        now = datetime.datetime.fromtimestamp(time.time())
+        now = datetime.datetime.combine(datetime.date.today(), datetime.time(12, 0))
         env.mgr.schedule_options["now"] = lambda: now
         # Off: nothing.
         assert await env.mgr.schedule_tick() is None
@@ -339,3 +371,285 @@ console.log(JSON.stringify({
     html = (Path(bps.__file__).parent / "frontend" / "index.html").read_text(encoding="utf-8")
     days = re.search(r'<input[^>]*id="surveySchedDays"[^>]*>', html).group(0)
     assert 'min="1"' in days and f'max="{survey.SCHEDULE_DAYS_MAX}"' in days
+
+
+# --------------------------------------------------------------------------- #
+# What the review found
+# --------------------------------------------------------------------------- #
+async def _driven(env, **plan):
+    """A plan a run has driven: the next unattended start plans again."""
+    await env.ready(**plan)
+    env.world.advance(5)
+    status, body = await env.post("start", max_spots=1, dwell=60)
+    assert status == 200, body
+    await env.mgr.task
+    assert env.mgr._plan_driven()
+    env.world.advance(600)
+
+
+def test_a_stop_during_the_new_plan_calls_the_start_off(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        real_plan = survey.SurveyManager._act_plan
+        for call_off in ("stop", "reload"):
+            async def plan_then(self, body, context):
+                await real_plan(self, body, context)
+                if call_off == "stop":
+                    await _service(env, "stop_survey")
+                else:
+                    self._epoch += 1               # what async_shutdown does
+            monkeypatch.setattr(survey.SurveyManager, "_act_plan", plan_then)
+            before = copy.deepcopy(env.mgr.data["plan"])
+            calls = len(env.hass.services.calls)
+            with pytest.raises(HomeAssistantError) as err:
+                await _service(env, "start_survey", max_spots=1, dwell=60)
+            assert "stopped while starting" in str(err.value), call_off
+            sent = [c[1] for c in env.hass.services.calls[calls:]]
+            assert not env.mgr.active and "set_vacuum_goto_position" not in sent, sent
+            assert env.mgr.data["plan"] == before        # and the plan it made is gone
+    asyncio.run(main())
+
+
+def test_a_refused_start_leaves_the_plan_as_it_was(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        label = env.mgr.data["plan"]["targets"][0]["label"]
+        status, _ = await env.post("spot", label=label, enabled=False)
+        assert status == 200
+        before = copy.deepcopy((env.mgr.data["plan"], env.mgr.data["disabled_spots"]))
+        planned = []
+        real_plan = survey.SurveyManager._act_plan
+
+        async def spy(self, body, context):
+            planned.append(body)
+            return await real_plan(self, body, context)
+        monkeypatch.setattr(survey.SurveyManager, "_act_plan", spy)
+        # A bad value: nothing is planned at all.
+        for bad, words in (({"dwell": 30}, "dwell must be between"),
+                           ({"max_spots": 2.5}, "whole number"),
+                           ({"allow_night": "yes"}, "allow_night")):
+            with pytest.raises(HomeAssistantError) as err:
+                await _service(env, "start_survey", **bad)
+            assert words in str(err.value)
+        assert planned == []
+        # Off its dock: planned, refused, and the plan put back.
+        env.world.status = "idle"
+        env.world.publish_states()
+        with pytest.raises(HomeAssistantError) as err:
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert "Not starting" in str(err.value) and len(planned) == 1
+        assert (env.mgr.data["plan"], env.mgr.data["disabled_spots"]) == before
+        assert env.stored()["plan"]["created"] == before[0]["created"]
+        # Docked again: it plans again, from the dock.
+        env.world.status = "charging"
+        env.world.publish_states()
+        env.world.advance(5)
+        await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert len(planned) == 2 and env.mgr.active and env.mgr.data["plan"]["dock_mm"] is not None
+        env.mgr.link.request_stop()
+        await env.mgr.task
+    asyncio.run(main())
+
+
+def test_unattended_refusals_point_at_what_an_automation_can_do(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)
+        monkeypatch.setattr(survey.dt_util, "now", lambda: datetime.datetime(2026, 12, 20, 23, 0))
+        with pytest.raises(HomeAssistantError) as err:
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert "it's night (22:00-07:00); bps.start_survey with allow_night runs anyway" in str(err.value)
+        assert "tick" not in str(err.value)
+        # The panel's own Start still says the panel's words.
+        status, res = await env.post("start", max_spots=1, dwell=60)
+        assert status == 400 and 'tick "Allow at night"' in res["error"]
+        # allow_night goes through.
+        await _service(env, "start_survey", max_spots=1, dwell=60, allow_night=True)
+        assert env.mgr.active
+        env.mgr.link.request_stop()
+        await env.mgr.task
+    asyncio.run(main())
+
+
+def test_anyone_may_stop_but_only_an_admin_start(tmp_path, monkeypatch):
+    from test_survey import USER, ADMIN
+
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)
+        env.hass.data["_users"] = {"u-user": USER, "u-admin": ADMIN}
+        with pytest.raises(HomeAssistantError):
+            await _service(env, "start_survey", user_id="u-user", max_spots=1, dwell=60)
+        assert not env.mgr.active
+        await _service(env, "start_survey", user_id="u-admin", max_spots=1, dwell=60)
+        assert env.mgr.active
+        await _service(env, "stop_survey", user_id="u-user")
+        await env.mgr.task
+        assert env.stored()["runs"][0]["ended"].startswith("stopped")
+    asyncio.run(main())
+
+
+def test_the_plans_settings_outlive_the_plan(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready(spacing=2.5, edge_margin=0.4)
+        assert env.stored()["plan_options"] == {"spacing": 2.5, "per_room": 1, "edge_margin": 0.4}
+        env.mgr.data["plan"] = None                  # dropped: a pin, a map switch
+        planned = []
+        real_plan = survey.SurveyManager._act_plan
+
+        async def spy(self, body, context):
+            planned.append(dict(body))
+            return await real_plan(self, body, context)
+        monkeypatch.setattr(survey.SurveyManager, "_act_plan", spy)
+        env.world.advance(5)
+        await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert planned == [{"spacing": 2.5, "per_room": 1, "edge_margin": 0.4, "new_spots": True}]
+        env.mgr.link.request_stop()
+        await env.mgr.task
+        assert survey._normalize_state({"plan_options": {"spacing": "x", "per_room": 2}})["plan_options"] \
+            == {"per_room": 2}
+    asyncio.run(main())
+
+
+def test_when_a_run_has_driven_the_plan(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        mgr = env.mgr
+        created = mgr.data["plan"]["created"]
+        run = {"started": created + 10, "counts": {"kept": 3}}
+        mgr.data["runs"] = [dict(run, counts={"kept": 0})]
+        assert not mgr._plan_driven()                 # kept nothing
+        mgr.data["runs"] = [dict(run, started=created - 10)]
+        assert not mgr._plan_driven()                 # older than the plan
+        mgr.data["runs"] = [run]
+        assert mgr._plan_driven()
+    asyncio.run(main())
+
+
+def test_a_moved_robot_lets_go_of_the_line_up_before_an_unattended_start(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.mgr.data["fit_for"] = {**env.mgr.data["fit_for"], "map_entity": "image.another_map"}
+        with pytest.raises(HomeAssistantError) as err:
+            await _service(env, "start_survey")
+        assert "Line the robot's map up" in str(err.value)
+        assert env.stored()["registration"] is None and env.stored()["plan"] is None
+    asyncio.run(main())
+
+
+def test_the_same_refusal_is_saved_once(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        now = [datetime.datetime.combine(datetime.date.today(), datetime.time(12, 0))]
+        env.mgr.schedule_options["now"] = lambda: now[0]
+        env.mgr.data["schedule"] = {**_sched(every_days=7), **_window_around(now[0])}
+        env.world.status = "idle"
+        env.world.publish_states()
+        saves = []
+        real_save = env.mgr._save
+
+        async def counting():
+            saves.append(1)
+            await real_save()
+        monkeypatch.setattr(env.mgr, "_save", counting)
+        first = await env.mgr.schedule_tick()
+        now[0] += datetime.timedelta(minutes=15)
+        second = await env.mgr.schedule_tick()
+        assert first["why"] == second["why"] and len(saves) == 1
+        assert env.mgr.status(True)["schedule"]["last"]["at"] == second["at"]   # the card's time
+    asyncio.run(main())
+
+
+def test_the_action_schemas_as_home_assistant_runs_them():
+    stub = sys.modules.pop("voluptuous")
+    try:
+        try:
+            real = importlib.import_module("voluptuous")
+        except ImportError:
+            pytest.skip("voluptuous not installed")
+    finally:
+        for name in [n for n in sys.modules if n == "voluptuous" or n.startswith("voluptuous.")]:
+            sys.modules.pop(name)
+        sys.modules["voluptuous"] = stub
+    start, stop = survey._service_schemas(real)
+    assert start({}) == {}
+    assert start({"dwell": "120", "max_spots": 12, "new_plan": False, "allow_night": True}) == \
+        {"dwell": 120.0, "max_spots": 12.0, "new_plan": False, "allow_night": True}
+    assert start({"max_spots": 2.5})["max_spots"] == 2.5        # _number refuses it, in its words
+    assert start({"max_spots": 10 ** 400})["max_spots"] == math.inf
+    for bad in ({"dwell": "x"}, {"max_spots": True}, {"new_plan": "yes"}, {"allow_night": 1},
+                {"tracker": "x"}):
+        with pytest.raises(real.Invalid):
+            start(bad)
+    assert stop({}) == {}
+    with pytest.raises(real.Invalid):
+        stop({"x": 1})
+
+
+def test_the_schedule_card(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = (_fn("surveyNum") + _fn("surveyScheduleText") + _fn("surveyScheduleWindowBody")
+          + _fn("renderSurveySchedule") + r"""
+const el = () => ({ value: "", disabled: false, checked: false, textContent: "", max: "" });
+const surveySchedOn = el(), surveySchedDays = el(), surveySchedStart = el(), surveySchedEnd = el(),
+      surveySchedStatus = el();
+const document = { activeElement: null };
+let surveyBusy = "";
+const surveyFmtTime = (t, d, tz) => `T${t}@${tz}`;
+const sc = { enabled: true, every_days: 7, start: "10:00", end: "16:00", look_min: 15, days_max: 30,
+             day: ["07:00", "22:00"], tz: "America/Toronto",
+             last: { at: 5, run: null, why: "Not starting: the robot isn't docked." } };
+const view = () => ({ on: surveySchedOn.checked, days: surveySchedDays.value, start: surveySchedStart.value,
+  end: surveySchedEnd.value, dis: [surveySchedOn, surveySchedDays, surveySchedStart, surveySchedEnd].map(e => e.disabled),
+  text: surveySchedStatus.textContent, max: surveySchedDays.max });
+const out = {};
+renderSurveySchedule({ is_admin: true, schedule: sc });
+out.admin = view();
+surveySchedStart.value = "11:3"; surveySchedEnd.value = "18:00"; surveySchedDays.value = "9";
+document.activeElement = surveySchedStart;          // typing From, Until already changed
+renderSurveySchedule({ is_admin: true, schedule: sc });
+out.typing = view();
+document.activeElement = null;
+surveyBusy = "schedule";
+renderSurveySchedule({ is_admin: true, schedule: sc });
+out.busy = view();
+surveyBusy = "";
+renderSurveySchedule({ is_admin: false, schedule: sc });
+out.viewer = view();
+renderSurveySchedule({ is_admin: true });
+out.old = view();
+out.night = surveyScheduleText(Object.assign({}, sc, { start: "05:00", last: null }), surveyFmtTime);
+out.bodies = [surveyScheduleWindowBody("10:00", "16:00", sc), surveyScheduleWindowBody("11:00", "18:00", sc),
+              surveyScheduleWindowBody("11:", "18:00", sc), surveyScheduleWindowBody("11:00", "18:00", null)];
+console.log(JSON.stringify(out));
+""")
+    out = _node(tmp_path, js)
+    admin = out["admin"]
+    assert admin["on"] is True and admin["days"] == "7" and (admin["start"], admin["end"]) == ("10:00", "16:00")
+    assert admin["dis"] == [False] * 4 and admin["max"] == "30"
+    assert admin["text"].endswith("Last try T5@America/Toronto: Not starting: the robot isn't docked.")
+    # Both ends of the window keep what's typed while either has focus.
+    assert (out["typing"]["start"], out["typing"]["end"]) == ("11:3", "18:00") and out["typing"]["days"] == "7"
+    assert out["busy"]["dis"] == [True] * 4 and out["viewer"]["dis"] == [True] * 4
+    assert out["old"]["dis"] == [True] * 4 and out["old"]["text"] == ""
+    assert "not before 07:00 or after 22:00 as runs don't start at night" in out["night"]
+    assert out["bodies"] == [None, {"action": "schedule", "start": "11:00", "end": "18:00"},
+                             {"error": "From and Until need a time of day each."}, None]

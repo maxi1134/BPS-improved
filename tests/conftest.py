@@ -154,17 +154,30 @@ def _install_homeassistant_stubs():
     helpers.storage = sys.modules["homeassistant.helpers.storage"]
     _module("homeassistant.helpers.event", async_track_state_change_event=lambda *a, **k: None)
 
-    def _register_admin_service(hass, domain, service, service_func, schema=None):
-        """Stand-in for helpers.service.async_register_admin_service: the
-        handlers land in hass.data["_admin_services"] for the tests to call
-        (with an admin check of their own, as HA does it)."""
-        hass.data.setdefault("_admin_services", {})[(domain, service)] = service_func
-    helpers.service = _module("homeassistant.helpers.service",
-                              async_register_admin_service=_register_admin_service)
-
     class _HomeAssistantError(Exception):
         pass
-    _module("homeassistant.exceptions", HomeAssistantError=_HomeAssistantError)
+
+    class _Unauthorized(_HomeAssistantError):
+        pass
+    _module("homeassistant.exceptions", HomeAssistantError=_HomeAssistantError,
+            Unauthorized=_Unauthorized)
+
+    def _register_admin_service(hass, domain, service, service_func, schema=None):
+        """Stand-in for helpers.service.async_register_admin_service: the
+        handler lands in hass.data["_admin_services"] for the tests to call,
+        behind HA's check: a call made for a user (call.context.user_id, a
+        key of hass.data["_users"]) must be an administrator's; one made for
+        no user (an automation's) goes through."""
+        async def admin_only(call):
+            user_id = getattr(call.context, "user_id", None)
+            if user_id is not None:
+                user = hass.data.get("_users", {}).get(user_id)
+                if user is None or not user.is_admin:
+                    raise _Unauthorized(f"{domain}.{service} is for administrators")
+            return await service_func(call)
+        hass.data.setdefault("_admin_services", {})[(domain, service)] = admin_only
+    helpers.service = _module("homeassistant.helpers.service",
+                              async_register_admin_service=_register_admin_service)
     _module("homeassistant.helpers.template", Template=object)
 
     class _Context:
@@ -235,6 +248,11 @@ def make_hass(config_dir=None):
         return func(*args)
 
     hass.async_add_executor_job = _executor
+
+    def _register_service(domain, service, service_func, schema=None):
+        """Stand-in for hass.services.async_register: anyone's service."""
+        hass.data.setdefault("_services", {})[(domain, service)] = service_func
+    hass.services = types.SimpleNamespace(async_register=_register_service)
     return hass
 
 
