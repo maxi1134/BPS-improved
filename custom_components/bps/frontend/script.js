@@ -7939,6 +7939,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         };
         surveySchedOut.push(entry);
         recount();
+        renderSurvey();                // the line under the fields says what they now say
         const send = async () => {
             try {
                 const data = await surveyRequest(body);
