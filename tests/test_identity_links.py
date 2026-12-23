@@ -474,6 +474,8 @@ def test_check_hedges_where_a_name_may_be_frozen_or_may_have_followed_a_move(fro
         assert ("is the right one" in said) is named
         assert ("may be reading another probe" in said) is (not named)
         assert "Settings > Entities" not in said
+        # Another tracker reads the same probe here: only "some" disagree.
+        assert said.startswith("bedroom: some of the other trackers' sensors")
         # Backed by the names: likely read right, a note; not: a warning.
         assert survey.check_lines([f]) == (([], [said]) if named else ([said], []))
 
@@ -527,7 +529,36 @@ def test_contested_weighs_the_probes_current_names_against_every_receiver():
          _s("sensor.phone_distance_to_salon_3", "kZ", "phonedev", _n("Salon 2"))]
     [f] = core.receiver_links("tag", ["salon_2"], s, also_placed=["salon_2", "salon"])
     assert f["kind"] == "contested" and f["named"] is False
+    # ... and 'Salon' isn't salon_2's either while a probe is 'Salon 2',
+    # whether or not salon is placed anywhere.
     [f] = core.receiver_links("tag", ["salon_2"], s)
+    assert f["kind"] == "contested" and f["named"] is False
+    # With no 'Salon 2' and no salon placed, 'Salon' is salon_2's name (Home
+    # Assistant's _2 for a second 'Salon'): the names back the tag's probe.
+    s = [_s("sensor.tag_distance_to_salon_2", "kX", "tagdev", _n("Salon")),
+         _s("sensor.phone_distance_to_salon_2", "kY", "phonedev", _n("Porch"))]
+    [f] = core.receiver_links("tag", ["salon_2"], s)
+    assert f["kind"] == "contested" and f["named"] is True
+
+
+def test_a_base_name_doesnt_back_a_probe_while_another_has_the_receivers_own():
+    # Labels follow names. k2 was 'Hall 2' when the tag and the keys met it,
+    # k1 'Office'. k2 moved to the main hall as 'Hall', k1 into the second
+    # hall as 'Hall 2'; the phone came later (right). The office stays placed.
+    s = []
+    for t in ("tag", "keys"):
+        s += [_s(f"sensor.{t}_distance_to_hall_2", "k2", f"{t}dev", _n("Hall")),
+              _s(f"sensor.{t}_distance_to_office", "k1", f"{t}dev", _n("Hall 2"))]
+    s += [_s("sensor.phone_distance_to_hall", "k2", "phonedev", _n("Hall")),
+          _s("sensor.phone_distance_to_hall_2", "k1", "phonedev", _n("Hall 2"))]
+    rx = ["hall_2", "office"]
+    for t in ("tag", "keys"):
+        [f] = [f for f in core.receiver_links(t, rx, s) if f["receiver"] == "hall_2"]
+        assert f["kind"] == "contested" and f["named"] is False, t
+        # Likely read from another probe: a warning, not a muted note.
+        warnings, notes = survey.check_lines([f])
+        assert len(warnings) == 1 and notes == [] and "is the right one" not in warnings[0]
+    [f] = [f for f in core.receiver_links("phone", rx, s) if f["receiver"] == "hall_2"]
     assert f["kind"] == "contested" and f["named"] is True
 
 
