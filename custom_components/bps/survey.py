@@ -455,10 +455,15 @@ def link_warning(link):
                 f"from a renamed or replaced probe), so this receiver never counts for the tag. "
                 f"{fix}")
     if link["kind"] == "contested":
-        return (f"{rx}: the other trackers' sensors named after this receiver are another "
-                f"probe's than {expected}. Bermuda's names for the probes say {expected} is the "
-                "right one, but Bermuda can keep a probe's old name after a rename, so check "
-                "which probe is at this receiver in the Debugging tab's Receiver linking.")
+        check = "check which probe is at this receiver in the Debugging tab's Receiver linking."
+        if link.get("named", True) is False:
+            return (f"{rx}: the other trackers' sensors named after this receiver read another "
+                    f"probe than {expected}, and Bermuda's names for the probes don't say "
+                    f"{expected} is this receiver's either, so BPS may be reading another probe "
+                    f"here: {check}")
+        return (f"{rx}: the other trackers' sensors named after this receiver read another "
+                f"probe than {expected}. Bermuda's names for the probes say {expected} is the "
+                f"right one, but Bermuda can keep a probe's old name after a rename, so {check}")
     if link["kind"] == "dead":
         swap = (f" If this probe's board was replaced instead, Bermuda's sensor for the new one "
                 f"is likely {sensor}: rename {expected} out of the way, then rename {sensor} to "
@@ -529,6 +534,18 @@ def relinked_note(tracker, receiver, sensor, taken=False, kind="other_name"):
     return (f"{receiver}: the tag's sensor for this probe goes by another name ({sensor}), "
             "so BPS reads that one, matched by the probe's identity, and the receiver counts. "
             f"Renaming it to {expected} in Settings > Entities makes the names agree.")
+
+
+def check_lines(links):
+    """receiver_links findings as the Check's (warnings, notes). A contested
+    receiver whose probe Bermuda's names call the receiver's is read, likely
+    from the right probe: a note. One whose probe they don't is likely read
+    from another probe: a warning, as a misread one is."""
+    warnings, notes = [], []
+    for f in links:
+        note = f.get("kind") == "contested" and f.get("named", True) is not False
+        (notes if note else warnings).append(link_warning(f))
+    return warnings, notes
 
 
 def _split_links(links):
@@ -1634,7 +1651,9 @@ class SurveyManager:
         """Everything start checks before the robot moves, shared with
         preflight. Returns (problems, warnings, notes, prepared run or None):
         problems refuse the run, warnings don't but matter to its results
-        (receivers BPS can't hear the tag through), notes are by the way."""
+        (receivers BPS can't hear the tag through, or likely reads from
+        another probe), notes are by the way (receivers it reads another way,
+        or that the trackers disagree on while Bermuda's names back the tag)."""
         max_spots = _number(body, "max_spots", None, 1, 1000, integer=True)
         dwell = _number(body, "dwell", core.SURVEY_DWELL_S, DWELL_MIN_S, DWELL_MAX_S)
         revisit = _flag(body, "revisit")
@@ -1713,11 +1732,12 @@ class SurveyManager:
         links_mod.refresh_identity_links(self.hass)
         relinked = dict(links_mod.linked_sensors(self.hass, tracker))
         links = [f for f in links if f.get("receiver") not in relinked]
-        warnings = [link_warning(finding) for finding in links]
+        warnings, hedged = check_lines(links)
         for rx, eid in sorted(relinked.items()):
             notes.append(relinked_note(
                 tracker, rx, eid, taken=f"sensor.{tracker}_distance_to_{rx}" in registered,
                 kind=core.identity_link_kind(rx, eid, entries)))
+        notes += hedged
         if targets:
             minutes = core.survey_estimate_minutes(len(targets), dwell)
             notes.append(f"{len(targets)} spot(s), about {_duration(minutes)}, then back to the "
