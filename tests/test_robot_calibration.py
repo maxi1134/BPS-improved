@@ -1187,6 +1187,9 @@ out.checking = view();
 renderSurveyCalibration(st({ enabled: true, checking: false, can_undo: true, stops: 30, runs: 2,
   last: Object.assign({}, last, { decision: "applied", chosen: "in_use" }) }));
 out.applied = view();
+renderSurveyCalibration(st({ enabled: true, checking: false, can_undo: false, stops: 30, runs: 2,
+  last: Object.assign({}, last, { decision: "postponed", chosen: "in_use" }) }));
+out.postponed = view();
 renderSurveyCalibration(st({ enabled: true, checking: false, can_undo: true, stops: 30, runs: 2, last }, { state: "running" }));
 out.running = view();
 renderSurveyCalibration(st({ enabled: true, checking: false, can_undo: true, stops: 30, runs: 2, last }, { is_admin: false }));
@@ -1208,6 +1211,7 @@ console.log(JSON.stringify(out));
     assert out["checking"]["onDis"] is True     # its outcome would land after the switch
     # Green only for a change that was applied.
     assert "bps-survey-ok" not in kept["html"] and "bps-survey-ok" in out["applied"]["html"]
+    assert "bps-survey-ok" not in out["postponed"]["html"]     # picked, but never applied
     assert out["running"]["checkDis"] is True and out["running"]["undoDis"] is True
     viewer = out["viewer"]
     assert viewer["onDis"] is True and viewer["check"] == "none" and viewer["undo"] == "none"
@@ -1756,3 +1760,27 @@ def test_the_card_follows_a_renamed_floor(tmp_path, monkeypatch):
         assert status == 200
         assert {s["floor"] for s in robot.data["evidence"]} == {"House"}
     asyncio.run(main())
+
+
+def test_a_deleted_run_stays_out_even_when_its_id_was_forgotten(tmp_path, monkeypatch):
+    hass, robot = _robot(tmp_path)
+    monkeypatch.setattr(rc, "evidence_from_payload",
+                        lambda payload, max_age=None: make_evidence(places=PLACES_M[:2], visits=1, run="r1"))
+
+    async def main():
+        await robot.async_add(make_evidence(places=PLACES_M[:2], visits=1, run="r1"), "r1")
+        robot.data["seen_runs"] = []                # dropped off the end of the list
+        await robot.async_forget_run("r1")
+        assert robot.data["seen_runs"] == ["r1"] and robot.data["evidence"] == []
+        robot.data["backfilled"] = False
+        assert await robot.async_backfill({"r1": lambda: {}}) == 0
+        assert robot.data["evidence"] == []
+    asyncio.run(main())
+
+
+def test_the_delete_confirm_says_the_stops_stop_counting():
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parents[1] / "custom_components" / "bps" / "frontend"
+           / "script.js").read_text(encoding="utf-8")
+    start = src.index('surveyDeleteBtn.addEventListener("click"')
+    assert "and its stops no longer calibrate BPS." in src[start:start + 800]
