@@ -1105,10 +1105,9 @@ SCHEDULE_DAYS_MAX = 30
 SCHEDULE_DAY_START_MIN = core.NIGHT_END_H * 60
 SCHEDULE_DAY_END_MIN = core.NIGHT_START_H * 60
 SCHEDULE_MIN_WINDOW_MIN = 2 * SCHEDULE_LOOK_S // 60
-# Since the last run, at least every_days days less this, and never twice in
-# one window: a weekly run that started at 10:40 may start at 10:00 a week
-# on. Never more than the day outside the window, so a long window doesn't
-# start a day early.
+# Since the last run, at least every_days days less this: a weekly run that
+# started at 10:40 may start at 10:00 a week on. Never more than the day
+# outside the window, so no window starts twice in a day, or a day early.
 SCHEDULE_SLACK_S = 12 * 3600
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 # Who starts a run when it isn't the panel, for its log.
@@ -1180,8 +1179,9 @@ def _day_window(schedule):
 
 def schedule_due(schedule, now_local, last_started):
     """Whether the schedule starts a run now: on, inside the day part of its
-    window, no run started since this window opened, and every_days since
-    the last run started (epoch seconds, or None), less the slack."""
+    window, and every_days since the last run started (epoch seconds, or
+    None), less the slack. A run that started in this window is never that
+    long ago: the slack leaves out no more than the day outside it."""
     if not schedule.get("enabled"):
         return False
     lo, hi = _day_window(schedule)
@@ -1190,9 +1190,6 @@ def schedule_due(schedule, now_local, last_started):
         return False
     if last_started is None:
         return True
-    opened = now_local.replace(hour=lo // 60, minute=lo % 60, second=0, microsecond=0)
-    if last_started >= opened.timestamp():
-        return False
     slack = min(SCHEDULE_SLACK_S, 86400 - (hi - lo) * 60)
     return now_local.timestamp() - last_started >= schedule["every_days"] * 86400 - slack
 
@@ -1777,12 +1774,10 @@ class SurveyManager:
                    and ((r.get("counts") or {}).get("kept") or 0) > 0 for r in self.data["runs"])
 
     def _last_started(self):
-        """When the newest run started (epoch seconds), or None. The
-        schedule's own last start counts too: a run deleted from the list
-        doesn't make it due again."""
+        """When the newest run started (epoch seconds), or None: a running
+        one is in the list from its launch. The schedule's own last start
+        counts too: a run deleted from the list doesn't make it due again."""
         times = [r["started"] for r in self.data["runs"] if _is_num(r.get("started"))]
-        if self.active and self.run is not None and _is_num(self.run.get("started")):
-            times.append(self.run["started"])
         last = self.data["schedule_last"] or {}
         if last.get("run") and _is_num(last.get("at")):
             times.append(last["at"])

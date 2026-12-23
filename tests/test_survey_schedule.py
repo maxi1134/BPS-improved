@@ -121,6 +121,8 @@ def test_the_panel_sets_the_schedule(tmp_path, monkeypatch):
                                             "end": "16:00"}
         status, res = await env.post("schedule", end="09:00")
         assert status == 400 and "before Until" in res["error"]
+        status, res = await env.post("schedule", start="17:00", end="12:00")
+        assert status == 400 and "before Until" in res["error"]
         status, res = await env.post("schedule", start="22:15", end="23:00")
         assert status == 400 and "night" in res["error"]
         assert env.stored()["schedule"]["start"] == "09:00"
@@ -285,8 +287,13 @@ def test_a_due_schedule_starts_a_run_and_retries_a_refusal(tmp_path, monkeypatch
         last = await env.mgr.schedule_tick()
         assert last["why"] is None and last["run"] == env.mgr.run["id"] and env.mgr.active
         assert any("started by the schedule" in m["msg"] for m in env.mgr.run["log"])
-        # Never while a run is on.
+        # Never while a run is on: it's in the list from its launch, and the
+        # look doesn't even ask.
+        assert env.mgr._last_started() == env.mgr.run["started"]
+        real_last = env.mgr._last_started
+        env.mgr._last_started = lambda: None
         assert await env.mgr.schedule_tick() is None
+        env.mgr._last_started = real_last
         env.mgr.run["stopping"] = True
         env.mgr.link.request_stop()
         await env.mgr.task
