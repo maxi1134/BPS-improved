@@ -1905,3 +1905,62 @@ def test_auto_calibration_matches_floor_names_before_its_solve(tmp_path, monkeyp
         await cal_mod._auto_solve_and_apply_locked(hass, cal)
         assert order[:2] == ["match", ("joint", "Home")], order
     asyncio.run(main())
+
+
+def test_everything_kept_under_a_spelling_follows_it(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await robot.async_ensure_loaded()
+        # Kept nowhere but as these: a joint entry, the tag's trim owner, an
+        # undo's trim owner.
+        robot.data["joint"] = {"Up": {"runs": ["r1"], "trim": True}}
+        robot.data["trim_owner"] = {TRACKER: "Attic"}
+        robot.data["previous"] = {"Home": {"at": 1.0, "trim_owner": {"device_tracker.phone": "Cellar"}}}
+        layout = make_layout()
+        for name in ("up", "attic", "cellar"):
+            layout["floor"].append({"name": name, "scale": SCALE, "zones": [], "receivers": []})
+        await robot.async_match_floor_names(layout)
+        assert robot.data["joint"] == {"up": {"runs": ["r1"], "trim": True}}
+        assert robot.data["trim_owner"] == {TRACKER: "attic"}
+        assert robot.data["previous"]["Home"]["trim_owner"] == {"device_tracker.phone": "cellar"}
+        saved = hass._store_backing["bps_robot_calibration"]          # saved, with nothing else saving
+        assert saved["joint"] == {"up": {"runs": ["r1"], "trim": True}} and saved["trim_owner"] == {TRACKER: "attic"}
+        # Two undo records: the newer stays.
+        robot.data["previous"] = {"Home": {"at": 9.0, "kind": "newer"}, "home ": {"at": 2.0, "kind": "older"}}
+        await robot.async_match_floor_names(_spelled_layout())
+        assert robot.data["previous"] == {"home ": {"at": 9.0, "kind": "newer"}}
+    asyncio.run(main())
+
+
+def test_an_undo_right_after_a_respelling_finds_its_record(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        assert (await robot.async_check("Home", "test"))["decision"] == "applied"
+        spelled = copy.deepcopy(bps.get_bps_data(hass))
+        spelled["floor"][0]["name"] = "home "
+        await bps.save_bps_data(hass, spelled)                # nothing has looked since
+        await robot.async_undo("home ")
+        assert robot.data["last"]["home "]["decision"] == "undone"
+        assert all("correction" not in r for r in bps.get_bps_data(hass)["floor"][0]["receivers"])
+    asyncio.run(main())
+
+
+def test_a_respelling_while_a_check_waits_its_turn_is_caught(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        await robot._check_lock.acquire()                     # another check is running
+        task = asyncio.ensure_future(robot.async_check("Home", "test"))
+        await asyncio.sleep(0)
+        await bps.save_bps_data(hass, _spelled_layout())
+        robot._check_lock.release()
+        report = await task
+        assert report["floor"] == "home " and report["decision"] == "applied"
+        assert set(robot.data["last"]) == {"home "}
+    asyncio.run(main())
