@@ -6392,6 +6392,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const surveySpacing = document.getElementById('surveySpacing');
     const surveyPerRoom = document.getElementById('surveyPerRoom');
     const surveyEdgeMargin = document.getElementById('surveyEdgeMargin');
+    const surveyNewSpots = document.getElementById('surveyNewSpots');
     const surveyPlanBtn = document.getElementById('surveyPlan');
     const surveyPlanStatus = document.getElementById('surveyPlanStatus');
     const surveyPlanSkipped = document.getElementById('surveyPlanSkipped');
@@ -6709,6 +6710,20 @@ document.addEventListener('DOMContentLoaded', async () => {
                 surveyText(`pin ${i + 1}`, x + s + 4 / z, y + 5 / z, "#1f4e9e", 13);
             });
         }
+
+        // Earlier runs' stops the plan kept away from: small grey dots under
+        // the plan, while setting up (a run draws its own stops).
+        const earlier = (onTab && !active && st.plan && Array.isArray(st.plan.earlier_px))
+            ? st.plan.earlier_px.filter(surveyPt) : [];
+        earlier.forEach(([x, y]) => {
+            ctx.beginPath();
+            ctx.arc(x, y, 5 / z, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(120, 120, 120, 0.75)";
+            ctx.fill();
+            ctx.lineWidth = 1.5 / z;
+            ctx.strokeStyle = "#ffffff";
+            ctx.stroke();
+        });
 
         // The plan: the tour from the dock (plan_svg's colours), then the
         // spots on top, numbered in driving order.
@@ -7410,10 +7425,39 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
+    // How many of the plan's spots are new, when it was planned away from
+    // earlier runs' stops (plan.earlier_px); "" for a plan without them. A
+    // room whose search finished has no set of as many spots with more new
+    // ones; one that ran out of budget (t.cut) may, and the line says so.
+    // Counted when it was planned: once a run has kept stops from it, those
+    // spots are not new any more, so with New spots ticked (wantNew) the line
+    // says to plan again instead, or says nothing while the plan drives again
+    // (the list holds the finished runs, never the one driving). During a run
+    // the earlier stops aren't drawn.
+    function surveyNewSpotsText(st, spots, wantNew) {
+        const plan = st.plan;
+        const earlier = Array.isArray(plan.earlier_px) ? plan.earlier_px.length : 0;
+        const active = surveyRunActive(st);
+        const driven = surveyNum(plan.created) && (Array.isArray(st.runs) ? st.runs : [])
+            .some(r => r && surveyNum(r.started) && r.started >= plan.created && r.kept > 0);
+        if (driven) return wantNew && !active ? " · a run has driven it since: press Plan spots for new ones" : "";
+        if (!earlier || !spots.length) return "";
+        const fresh = spots.filter(s => s.t.new !== false).length;
+        const near = spots.length - fresh;
+        const stops = `${earlier} earlier stop${earlier === 1 ? "" : "s"}${active ? "" : " (grey)"}`;
+        // Rooms whose search ran out of budget (t.cut) while more new spots
+        // could still fit there.
+        const cut = new Set(spots.filter(s => s.t.cut === true).map(s => s.t.zone)).size;
+        const rooms = `${cut} room${cut === 1 ? "" : "s"} whose search ran out of time (fewer spots per room searches deeper)`;
+        if (fresh === spots.length) return ` · all new, away from ${stops}` + (cut ? `; more may fit in ${rooms}` : "");
+        return ` · ${fresh} new, ${near} within a metre of the ${stops}, where no more new ones fit`
+            + (cut ? `, except maybe in ${rooms}` : "");
+    }
+
     function renderSurveyPlan(st, lock) {
         const reg = st.registration;
         const plan = st.plan;
-        [surveySpacing, surveyPerRoom, surveyEdgeMargin].forEach(el => { el.disabled = lock || !reg; });
+        [surveySpacing, surveyPerRoom, surveyEdgeMargin, surveyNewSpots].forEach(el => { el.disabled = lock || !reg; });
         // A fit that fails its own checks plans nothing (the backend refuses too).
         const unsound = !!reg && Array.isArray(reg.problems) && reg.problems.length > 0;
         surveyPlanBtn.disabled = lock || !reg || unsound;
@@ -7431,6 +7475,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             line = `${spots.length} spot${spots.length === 1 ? "" : "s"}`
                 + (off ? ` (${off} left out)` : "")
                 + (surveyNum(plan.tour_m) ? ` · tour ${surveyMetres(plan.tour_m)}` : "")
+                + surveyNewSpotsText(st, spots, surveyNewSpots.checked)
                 + (surveyRunActive(st)
                     ? ` · this run drives ${n}${n !== on ? ` of ${on}` : ""}.`
                     : ` · the next run drives ${n}${n !== on ? ` of ${on}` : ""}, about ${mins} min.`)
@@ -7979,6 +8024,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         ]);
         if (!body) return;
         if (body.per_room) body.per_room = Math.floor(body.per_room);
+        body.new_spots = surveyNewSpots.checked;
         if (!(await surveyFitSettle())) return;
         surveyAction(Object.assign({ action: "plan" }, body));
     });
@@ -7987,6 +8033,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         renderSurvey();
         surveyRepaint();   // the spots outside the first N are drawn apart
     }));
+    // The plan line's "plan again for new ones" follows the box.
+    surveyNewSpots.addEventListener("change", () => renderSurvey());
 
     function surveyDriveBody(forStart) {
         const body = surveyNumbers([

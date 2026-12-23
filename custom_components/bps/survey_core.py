@@ -1483,6 +1483,17 @@ SURVEY_SPACING_M = 1.5
 SURVEY_EDGE_MARGIN_M = 0.75    # from a zone's edges: walls, doorways, the next room
 SURVEY_BOX_MARGIN_MM = 300     # inside the robot's own box for the room
 SURVEY_PER_ROOM = 2
+# A planned spot this far from every earlier run's stop counts as new: in
+# the 2026-12 robot runs, a spot's readings largely repeated from visit to
+# visit (stops within about a metre shared half their error), so a spot
+# that close tells BPS little that it doesn't already know.
+SURVEY_NEW_SPOT_M = 1.0
+# How much searching one plan gets, shared by the rooms whose spread from
+# their deepest new spot came up short of spots or of new ones (_best_spots):
+# candidates x spots per first pick tried, and one unit a distance in the
+# search over sets. At most about a second of Python on a desktop, a few on
+# a Raspberry Pi; it runs in the executor.
+SURVEY_PLAN_BUDGET = 3_000_000
 SURVEY_DWELL_S = 90.0          # STOP_SETTLE_S of it settles, the rest counts
 SURVEY_MIN_BATTERY = 60
 SURVEY_HOME_BATTERY = 35
@@ -1582,7 +1593,7 @@ def _slug(name):
 
 def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SURVEY_PER_ROOM,
                  edge_margin_m=SURVEY_EDGE_MARGIN_M, box_margin_mm=SURVEY_BOX_MARGIN_MM,
-                 step_m=0.25):
+                 step_m=0.25, visited_px=()):
     """Pick go-to targets, room by room.
 
     For each room the registration matched, a candidate is a point inside the
@@ -1593,13 +1604,32 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
     about furniture: the plan is a proposal for a person to look at, and a
     stop's truth is always where the robot actually stopped.
 
-    Returns (targets, skipped): targets carry a stable label (zone-1, zone-2)
-    so a second run pairs with the first.
+    visited_px: where the robot stopped on earlier runs (floor-plan pixels).
+    A spot is new when it is at least SURVEY_NEW_SPOT_M from every one of
+    them. A room starts from its deepest new spot, then takes the one
+    farthest from the earlier stops and the spots already chosen, new ones
+    first (the spacing_m between this plan's spots holds as ever). When that
+    leaves it short of spots, or with spots that aren't new, it searches for
+    better ones (_best_spots, out of one SURVEY_PLAN_BUDGET for the plan):
+    never fewer spots than it gets without earlier stops, then as many new
+    ones as it can find, and the spots that still aren't new as far from the
+    earlier stops as the spacing lets.
+    Readings at one spot repeat from run to run, so new spots are what adds
+    evidence; with none given, the plan is the same spots every time, which
+    is what a before-and-after comparison wants.
+
+    Returns (targets, skipped). Targets carry a label per room (zone-1,
+    zone-2), near_m, how far the spot is from the nearest earlier stop (m,
+    rounded down; None with none given), new (near_m None or at least
+    SURVEY_NEW_SPOT_M) and cut (its room's search ran out of budget: that
+    room may have had more new spots); with earlier stops, zone-1 can be
+    somewhere else than last time.
     """
     scale = floor_info["scale"]
     zones = {z["name"]: z for z in floor_info.get("zones") or [] if not z.get("no_go")}
     boxes = {r["name"]: r["box"] for r in robot_rooms(rooms)}
-    targets, skipped = [], []
+    visited = [(float(p[0]), float(p[1])) for p in visited_px]
+    targets, skipped, planned = [], [], []
     for pair in reg.get("pairs", []):
         if "room" not in pair:
             continue  # a pin, not a room
@@ -1632,20 +1662,215 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
                                   "robot's room: mark it by hand"))
             continue
         cands.sort(key=lambda c: (-c[0], c[1]))
-        chosen = [cands[0]]
-        while len(chosen) < per_room:
-            best = max(cands, key=lambda c: min(math.hypot(c[1][0] - k[1][0], c[1][1] - k[1][1])
-                                                for k in chosen))
-            far = min(math.hypot(best[1][0] - k[1][0], best[1][1] - k[1][1]) for k in chosen) / scale
-            if far < spacing_m:
-                break
-            chosen.append(best)
-        for i, (edge, pt, mm) in enumerate(chosen, 1):
-            targets.append({"label": f"{_slug(name)}-{i}", "zone": name, "room": pair["room"],
+        # Per candidate, in pixels: to the nearest earlier stop, and whether
+        # that makes it new.
+        near = [min((math.hypot(c[1][0] - v[0], c[1][1] - v[1]) for v in visited),
+                    default=math.inf) for c in cands]
+        fresh = [d / scale >= SURVEY_NEW_SPOT_M for d in near]
+        # The first pick: the deepest new spot, else the one farthest from
+        # the earlier stops (the deepest of those that tie).
+        order = [i for i in range(len(cands)) if fresh[i]] + sorted(
+            (i for i in range(len(cands)) if not fresh[i]), key=lambda i: -near[i])
+        chosen = _spread_spots(cands, near, fresh, scale, spacing_m, per_room, order[0])
+        planned.append([name, pair["room"], cands, near, fresh, order, chosen, False])
+    # Rooms short of spots or of new ones look for better ones, sharing one
+    # budget (what a room doesn't spend goes to the rooms after it).
+    cap = max(per_room, 1)
+    hunt = [r for r in planned if visited and not (len(r[6]) >= cap and all(r[4][i] for i in r[6]))]
+    budget = [SURVEY_PLAN_BUDGET]
+    for k, r in enumerate(hunt):
+        share = [max(budget[0], 0) // (len(hunt) - k)]
+        budget[0] -= share[0]
+        r[6], r[7] = _best_spots(r[2], r[3], r[4], scale, spacing_m, per_room, r[5], r[6], share)
+        budget[0] += share[0]           # what it left, or less what it overran
+    for name, room, cands, near, fresh, _order, chosen, cut in planned:
+        for n, i in enumerate(chosen, 1):
+            edge, pt, mm = cands[i]
+            targets.append({"label": f"{_slug(name)}-{n}", "zone": name, "room": room,
                             "px": [round(pt[0], 1), round(pt[1], 1)],
                             "mm": [int(round(mm[0])), int(round(mm[1]))],
-                            "edge_m": round(edge, 2)})
+                            "edge_m": round(edge, 2),
+                            # Rounded down, so a spot short of the metre never reads 1.00.
+                            "near_m": math.floor(near[i] / scale * 100) / 100 if visited else None,
+                            "new": fresh[i], "cut": cut})
     return targets, skipped
+
+
+def _best_spots(cands, near, fresh, scale, spacing_m, per_room, order, chosen, budget):
+    """A room whose spread from its deepest new spot came up short of spots or
+    of new ones. Keep the plan that has, in this order of importance: at
+    least as many spots as the room gets without earlier stops, the most new
+    spots, the most spots, and the farthest from the earlier stops. Tried, out
+    of budget (a one-item list, spent in place): every other first pick with
+    up to half of it (ties: the earlier one), then a search over sets of spots
+    (_more_new_spots). Last, every spot that still isn't new moves to the
+    candidate farthest from the earlier stops that keeps the spacing.
+    Returns (spots, cut): cut when the search ran out of budget before it had
+    weighed every set and more new spots could fit than it found (_cells)."""
+    n = len(cands)
+    cap = max(per_room, 1)
+    standard = _spread_spots(cands, [math.inf] * n, [True] * n, scale, spacing_m, per_room, 0)
+    budget[0] -= n * cap
+    want = len(standard)
+    fits = min(cap, _cells(cands, range(n), scale, spacing_m))
+
+    def score(spots):
+        return (len(spots) >= want, sum(1 for i in spots if fresh[i]), len(spots),
+                min(near[i] for i in spots))
+
+    def unbeatable(spots):
+        # Every spot new, and no room for another: nothing left to gain.
+        return len(spots) >= max(want, fits) and all(fresh[i] for i in spots)
+
+    best, top = chosen, score(chosen)
+    starts = budget[0] // 2
+    for first in order[1:]:
+        if unbeatable(best) or starts < n * cap:
+            break
+        starts -= n * cap
+        budget[0] -= n * cap
+        alt = _spread_spots(cands, near, fresh, scale, spacing_m, per_room, first)
+        got = score(alt)
+        if got > top:
+            best, top = alt, got
+    if score(standard) > top:
+        best, top = standard, score(standard)
+    cut = False
+    if not unbeatable(best):
+        more, cut = _more_new_spots(cands, near, fresh, scale, spacing_m, cap, want, top[1:], budget)
+        if more is not None:
+            best = more
+    best = list(best)
+    moved = True
+    while moved:
+        moved = False
+        for k, i in enumerate(best):
+            if fresh[i]:
+                continue
+            others = [cands[j][1] for j in best if j != i]
+            pick = i
+            for c in range(n):
+                if near[c] > near[pick] and c not in best and all(
+                        not math.hypot(cands[c][1][0] - o[0], cands[c][1][1] - o[1]) / scale < spacing_m
+                        for o in others):
+                    pick = c
+            if pick != i:
+                best[k] = pick
+                moved = True
+    # Cut only if more new spots could fit than it found.
+    if cut:
+        cut = sum(1 for i in best if fresh[i]) < min(
+            cap, _cells(cands, [i for i in range(n) if fresh[i]], scale, spacing_m))
+    return best, cut
+
+
+def _cells(cands, idx, scale, spacing_m):
+    """At most how many of these candidates fit spacing_m apart: two in one
+    square of side spacing/sqrt(2) are closer than that (a hair smaller, so
+    rounding never lets two share one)."""
+    idx = list(idx)
+    side = spacing_m * scale / math.sqrt(2) * (1 - 1e-9)
+    if not side > 0:
+        return len(idx)
+    try:
+        return len({(math.floor(cands[i][1][0] / side), math.floor(cands[i][1][1] / side)) for i in idx})
+    except (OverflowError, ValueError):     # a spacing too small for a cell index
+        return len(idx)
+
+
+def _more_new_spots(cands, near, fresh, scale, spacing_m, cap, want, beat, budget):
+    """Depth first over sets of want to cap spots, each spacing_m from the
+    others, the new candidates first: the set that beats beat = (new spots,
+    spots, nearest earlier stop) on those, in that order, by the most it can,
+    out of budget (a one-item list, spent in place, one unit a distance);
+    None when it finds none. A branch that can't beat the best so far is cut
+    (what still fits is bounded by _cells, and the nearest earlier stop only
+    gets nearer as spots join), so in a small room this weighs every set
+    there is. Returns (spots, deepest first, or None; cut), cut when the
+    budget ran out with sets still to weigh."""
+    n = len(cands)
+    line = [i for i in range(n) if fresh[i]] + sorted(
+        (i for i in range(n) if not fresh[i]), key=lambda i: -near[i])
+    found = [None, tuple(beat)]
+    picked = []
+
+    def apart(a, b):
+        return not math.hypot(cands[a][1][0] - cands[b][1][0],
+                              cands[a][1][1] - cands[b][1][1]) / scale < spacing_m
+
+    def worth(new, closest, rest):
+        # Score the set picked so far; whether a branch from it can do better.
+        budget[0] -= 2 * len(rest) + 1
+        if len(picked) >= want and (new, len(picked), closest) > found[1]:
+            found[:] = [list(picked), (new, len(picked), closest)]
+        room = cap - len(picked)
+        if not room or len(picked) + len(rest) < want:
+            return False
+        fit = min(room, _cells(cands, rest, scale, spacing_m))
+        if len(picked) + fit < want:
+            return False                         # it can never reach want spots
+        bound = (new + min(fit, _cells(cands, [i for i in rest if fresh[i]], scale, spacing_m)),
+                 len(picked) + fit, closest)
+        return bound > found[1]
+
+    # An explicit stack (frames: rest, next index, new, closest), not
+    # recursion: the CLI takes any number of spots per room.
+    stack = [[line, 0, 0, math.inf]] if worth(0, math.inf, line) else []
+    cut = False
+    while stack:
+        frame = stack[-1]
+        rest, k, new, closest = frame
+        if k >= len(rest) or budget[0] <= 0:
+            cut = cut or k < len(rest)
+            stack.pop()
+            if stack:
+                picked.pop()
+            continue
+        frame[1] = k + 1
+        i = rest[k]
+        budget[0] -= len(rest) - k                   # its distance to each one after it
+        nxt = [j for j in rest[k + 1:] if apart(i, j)]
+        picked.append(i)
+        if worth(new + fresh[i], min(closest, near[i]), nxt):
+            stack.append([nxt, 0, new + fresh[i], min(closest, near[i])])
+        else:
+            picked.pop()
+    return (None if found[0] is None else sorted(found[0])), cut
+
+
+def _spread_spots(cands, near, fresh, scale, spacing_m, per_room, first):
+    """One room's spots: first, then over and over the candidate farthest from
+    the earlier stops (near, px) and the spots already chosen, among the new
+    ones (fresh) while any is left, while it is at least spacing_m from every
+    chosen spot. Returns candidate indexes. With no earlier stops (near all
+    inf) and first 0 these are the spots plan_targets always picked."""
+    own = [math.inf] * len(cands)
+    gap = list(near)
+    chosen, taken = [], set()
+    best = first
+    while True:
+        chosen.append(best)
+        taken.add(best)
+        if len(chosen) >= per_room:
+            break
+        bx, by = cands[best][1]
+        for i, c in enumerate(cands):
+            d = math.hypot(c[1][0] - bx, c[1][1] - by)
+            if d < own[i]:
+                own[i] = d
+                gap[i] = min(gap[i], d)
+        # Metres, as ever: comparing pixels rounds differently at exactly
+        # the spacing. "Not closer than", as 2.6.1 stopped (a NaN spacing
+        # never stops it).
+        pool = [i for i in range(len(cands)) if not own[i] / scale < spacing_m]
+        if not pool:
+            break
+        # New ones first, then any other, before one already chosen (a
+        # spacing of 0 or less keeps those in the pool; with every candidate
+        # chosen it repeats one, as 2.6.1 did).
+        best = max([i for i in pool if fresh[i] and i not in taken]
+                   or [i for i in pool if i not in taken] or pool, key=lambda i: gap[i])
+    return chosen
 
 
 def order_targets(targets, start_mm):
@@ -1676,12 +1901,14 @@ def order_targets(targets, start_mm):
     return route
 
 
-def plan_svg(floor_info, targets, dock_px=None):
+def plan_svg(floor_info, targets, dock_px=None, earlier_px=()):
     """A picture of the plan in floor-plan pixels, to look at before driving:
-    zones, receivers, the dock, and the numbered spots in driving order."""
+    zones, receivers, earlier runs' stops (small grey dots), the dock, and the
+    numbered spots in driving order."""
+    earlier = [tuple(p) for p in earlier_px]
     pts = [p for z in floor_info.get("zones") or [] for p in z.get("cords") or []]
     pts += [(r["x"], r["y"]) for r in (floor_info.get("receivers") or {}).values()]
-    pts += [tuple(t["px"]) for t in targets] + ([tuple(dock_px)] if dock_px else [])
+    pts += [tuple(t["px"]) for t in targets] + ([tuple(dock_px)] if dock_px else []) + earlier
     if not pts:
         return "<svg xmlns='http://www.w3.org/2000/svg'/>"
     pad = 40
@@ -1703,6 +1930,9 @@ def plan_svg(floor_info, targets, dock_px=None):
     for rid, rx in (floor_info.get("receivers") or {}).items():
         out.append(f"<rect x='{rx['x'] - r / 2:.1f}' y='{rx['y'] - r / 2:.1f}' width='{r:.1f}' "
                    f"height='{r:.1f}' fill='#334'><title>{_xml(rid)}</title></rect>")
+    for x, y in earlier:
+        out.append(f"<circle cx='{x:.1f}' cy='{y:.1f}' r='{r * 0.35:.1f}' fill='#9e9e9e'>"
+                   "<title>an earlier stop</title></circle>")
     route = ([tuple(dock_px)] if dock_px else []) + [tuple(t["px"]) for t in targets]
     if len(route) > 1:
         out.append("<polyline points='" + " ".join(f"{x:.1f},{y:.1f}" for x, y in route) +
@@ -1751,17 +1981,23 @@ def tour_length_m(start_mm, targets):
 
 
 def build_plan(reg, floor_info, rooms, *, dock_mm=None, spacing=SURVEY_SPACING_M,
-               per_room=SURVEY_PER_ROOM, edge_margin=SURVEY_EDGE_MARGIN_M, map_entity):
+               per_room=SURVEY_PER_ROOM, edge_margin=SURVEY_EDGE_MARGIN_M, map_entity,
+               visited_px=()):
     """The plan `survey plan` writes to plan.json: spots picked room by room
     (plan_targets), put in driving order from the dock - or, with no dock
     position, from the first spot - and tied to the registration they were
     picked with, so the plan can't be driven with another one.
 
+    visited_px: earlier runs' stops on this floor, for new spots (see
+    plan_targets); the plan keeps them as earlier_px, to draw.
+
     With no spot qualifying anywhere, targets is empty and skipped says why
     for every room; refusing that plan is the caller's call. So is checking
     first that the robot's map still matches the registration (frame_drift_m).
     """
-    targets, skipped = plan_targets(reg, floor_info, rooms, spacing, per_room, edge_margin)
+    earlier = [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in visited_px]
+    targets, skipped = plan_targets(reg, floor_info, rooms, spacing, per_room, edge_margin,
+                                    visited_px=earlier)
     start = dock_mm or (targets[0]["mm"] if targets else None)
     if targets:
         targets = order_targets(targets, start)
@@ -1769,7 +2005,8 @@ def build_plan(reg, floor_info, rooms, *, dock_mm=None, spacing=SURVEY_SPACING_M
             "registration": registration_fingerprint(reg), "map_entity": map_entity,
             "dock_mm": list(dock_mm) if dock_mm else None, "targets": targets,
             "skipped": [{"zone": z, "why": w} for z, w in skipped],
-            "tour_m": round(tour_length_m(start, targets), 1) if targets else 0.0}
+            "tour_m": round(tour_length_m(start, targets), 1) if targets else 0.0,
+            "earlier_px": earlier}
 
 
 def robot_entities(vacuum):

@@ -1586,6 +1586,7 @@ class SurveyManager:
         spacing = _number(body, "spacing", core.SURVEY_SPACING_M, 0.5, 10.0)
         per_room = _number(body, "per_room", core.SURVEY_PER_ROOM, 1, 20, integer=True)
         edge_margin = _number(body, "edge_margin", core.SURVEY_EDGE_MARGIN_M, 0.0, 5.0)
+        visited = self._earlier_stops(reg.get("floor")) if _flag(body, "new_spots") else []
         info = core.layout_snapshot(_layout(self.hass))["floors"].get(reg.get("floor"))
         if not info or not info.get("scale"):
             raise SurveyError(f"Floor '{reg.get('floor')}' is not in the BPS layout any more, or has "
@@ -1612,13 +1613,27 @@ class SurveyManager:
                                     "is ordered from the first spot", e)
         job = functools.partial(core.build_plan, reg, info, rooms, dock_mm=dock_mm, spacing=spacing,
                                 per_room=per_room, edge_margin=edge_margin,
-                                map_entity=reg.get("map_entity"))
+                                map_entity=reg.get("map_entity"), visited_px=visited)
         plan = _json_safe(await self.hass.async_add_executor_job(job))
         if not plan["targets"]:
             raise SurveyError("No spot in any room qualifies: try a smaller edge margin.",
                               skipped=plan["skipped"])
         self.data.update(plan=plan, disabled_spots=[])
         await self._save()
+
+    def _earlier_stops(self, floor):
+        """Where the robot stood at the kept stops of the runs the panel lists
+        (the last MAX_RUNS) on this floor, in floor-plan pixels: what a plan
+        with new spots keeps away from."""
+        out = []
+        for run in self.data["runs"]:
+            if run.get("floor") != floor:
+                continue
+            for stop in run.get("stops") or []:
+                xy = _xy(stop.get("truth_px")) if isinstance(stop, dict) else None
+                if xy is not None and stop.get("valid") is True:
+                    out.append(xy)
+        return out
 
     async def _act_spot(self, body, context):
         plan = self.data["plan"]

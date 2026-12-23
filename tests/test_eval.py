@@ -1119,6 +1119,593 @@ def test_plan_skips_a_room_too_narrow_for_the_margin():
     assert targets == [] and {z for z, _ in skipped} == {"Kitchen", "Salon"}
 
 
+def _old_plan_targets(reg, floor_info, rooms, spacing_m, per_room, edge_margin_m,
+                      box_margin_mm=ev.SURVEY_BOX_MARGIN_MM, step_m=0.25):
+    """plan_targets as 2.6.1 had it (8d2e08c), kept here to prove that a plan
+    with no earlier stops still picks exactly those spots."""
+    scale = floor_info["scale"]
+    zones = {z["name"]: z for z in floor_info.get("zones") or [] if not z.get("no_go")}
+    boxes = {r["name"]: r["box"] for r in ev.robot_rooms(rooms)}
+    targets = []
+    for pair in reg.get("pairs", []):
+        if "room" not in pair:
+            continue
+        name = pair["name"]
+        zone, box = zones.get(name), boxes.get(pair["room"])
+        if zone is None or box is None:
+            continue
+        poly = ev.zone_points(zone)
+        xs, ys = [p[0] for p in poly], [p[1] for p in poly]
+        step, m, cands = step_m * scale, box_margin_mm, []
+        x = min(xs) + step / 2
+        while x < max(xs):
+            y = min(ys) + step / 2
+            while y < max(ys):
+                pt = (x, y)
+                if ev._point_in_polygon(pt, poly):
+                    edge = ev._poly_edge_distance(pt, poly) / scale
+                    if edge >= edge_margin_m:
+                        mm = ev.robot_mm_for_px(reg, pt)
+                        if box[0] + m <= mm[0] <= box[2] - m and box[1] + m <= mm[1] <= box[3] - m:
+                            cands.append((edge, pt, mm))
+                y += step
+            x += step
+        if not cands:
+            continue
+        cands.sort(key=lambda c: (-c[0], c[1]))
+        chosen = [cands[0]]
+        while len(chosen) < per_room:
+            best = max(cands, key=lambda c: min(math.hypot(c[1][0] - k[1][0], c[1][1] - k[1][1])
+                                                for k in chosen))
+            far = min(math.hypot(best[1][0] - k[1][0], best[1][1] - k[1][1]) for k in chosen) / scale
+            if far < spacing_m:
+                break
+            chosen.append(best)
+        for i, (edge, pt, mm) in enumerate(chosen, 1):
+            targets.append({"label": f"{ev._slug(name)}-{i}", "zone": name, "room": pair["room"],
+                            "px": [round(pt[0], 1), round(pt[1], 1)],
+                            "mm": [int(round(mm[0])), int(round(mm[1]))],
+                            "edge_m": round(edge, 2)})
+    return targets
+
+
+def _l_floor():
+    # Kitchen as before, Salon an L (6 x 4 m with a 3 x 2 m bite out of a corner).
+    floor = _survey_floor()
+    floor["zones"][1] = {"name": "Salon", "poly": True,
+                         "cords": [(480, 0), (960, 0), (960, 160), (720, 160), (720, 320), (480, 320)]}
+    return floor
+
+
+@pytest.mark.parametrize("spacing,per_room,margin", [
+    (1.5, 2, 0.75), (1.0, 5, 0.5), (0.5, 20, 0.25), (3.0, 4, 0.75), (1.5, 1, 1.0), (2.0, 6, 0.0)])
+@pytest.mark.parametrize("floor", ["rooms", "l_shape"])
+def test_a_plan_with_no_earlier_stops_picks_the_spots_it_always_did(spacing, per_room, margin, floor):
+    reg, rooms = _survey_reg()
+    info = _survey_floor() if floor == "rooms" else _l_floor()
+    old = _old_plan_targets(reg, info, rooms, spacing, per_room, margin)
+    assert old, "the case must plan something"
+    for visited in ((), []):
+        new, _skipped = ev.plan_targets(reg, info, rooms, spacing_m=spacing, per_room=per_room,
+                                        edge_margin_m=margin, visited_px=visited)
+        assert [{k: v for k, v in t.items() if k not in ("near_m", "new", "cut")} for t in new] == old
+        assert all(t["near_m"] is None and t["new"] is True for t in new)
+
+
+def _rect_rooms(rects, scale):
+    """Rectangular rooms (px) on a floor at scale px/m, each with a robot room
+    box of its own: (reg, rooms, floor_info)."""
+    reg = {"a": [scale / 1000.0, 0.0], "b": [-1000.0, 2000.0], "flip": True, "floor": "F"}
+    boxes = {}
+    for name, (x0, y0, x1, y1) in rects.items():
+        a = ev.robot_mm_for_px(reg, (x0, y0))
+        b = ev.robot_mm_for_px(reg, (x1, y1))
+        boxes[name] = {"x0": min(a[0], b[0]), "y0": min(a[1], b[1]),
+                       "x1": max(a[0], b[0]), "y1": max(a[1], b[1]), "name": name}
+    reg["pairs"] = [{"name": n, "room": n, "mm": [(b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2],
+                     "px": [0, 0]} for n, b in boxes.items()]
+    info = {"scale": scale, "receivers": {},
+            "zones": [{"name": n, "poly": True, "cords": [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]}
+                      for n, (x0, y0, x1, y1) in rects.items()]}
+    return reg, boxes, info
+
+
+@pytest.mark.parametrize("scale,rect,spacing,per_room,margin", [
+    # A one-row room whose two ends are exactly the spacing apart: metres and
+    # pixels round differently there, and 2.6.1 compared metres.
+    (130.78, (66.69053153340366, 923.5108056376985, 491.7255315334037, 1152.3758056376985), 1.5, 2, 0.75),
+    (37.795, (492.389, 132.591, 492.389 + 3.0 * 37.795, 132.591 + 3.5 * 37.795), 1.25, 20, 0.75),
+    (106.93, (13.0, 7.0, 13.0 + 3.1 * 106.93, 7.0 + 4.4 * 106.93), 1.0, 8, 0.5),
+    # per_room below 1 still gave a room its deepest spot.
+    (80.0, (0.0, 0.0, 480.0, 320.0), 1.5, 0, 0.75),
+    (80.0, (0.0, 0.0, 480.0, 320.0), 1.5, -1, 0.75),
+])
+def test_no_earlier_stops_picks_the_same_spots_at_any_scale(scale, rect, spacing, per_room, margin):
+    reg, rooms, info = _rect_rooms({"Den": rect}, scale)
+    old = _old_plan_targets(reg, info, rooms, spacing, per_room, margin)
+    assert old, "the case must plan something"
+    new, _ = ev.plan_targets(reg, info, rooms, spacing_m=spacing, per_room=per_room,
+                             edge_margin_m=margin)
+    assert [{k: v for k, v in t.items() if k not in ("near_m", "new", "cut")} for t in new] == old
+
+
+def test_earlier_stops_never_cost_a_small_room_a_spot():
+    # A 3.5 m x 2 m bathroom fits two spots 1.5 m apart only near its ends:
+    # starting from its middle (the deepest new spot, or the one farthest from
+    # the earlier stops) would leave room for one.
+    rects = {"Bathroom": (480, 0, 760, 160), "Salon": (0, 0, 480, 320)}
+    reg, rooms, info = _rect_rooms(rects, FLOOR_SCALE)
+    kw = dict(spacing_m=1.5, per_room=2, edge_margin_m=0.75)
+    first, _ = ev.plan_targets(reg, info, rooms, **kw)
+    bath = [t["px"] for t in first if t["zone"] == "Bathroom"]
+    assert len(bath) == 2
+    for earlier in ([bath[0]], [bath[1]], bath, [t["px"] for t in first],
+                    [[p[0] + 13, p[1] - 9] for p in bath]):
+        visited = list(earlier)
+        for _run in range(4):
+            plan, skipped = ev.plan_targets(reg, info, rooms, visited_px=visited, **kw)
+            spots = [t for t in plan if t["zone"] == "Bathroom"]
+            assert len(spots) == 2 and not skipped, (earlier, _run, spots)
+            assert _gap_m(spots[0], [spots[1]["px"]]) >= 1.5
+            assert len([t for t in plan if t["zone"] == "Salon"]) == 2
+            visited += [t["px"] for t in plan]
+
+
+def test_a_room_tries_every_start_for_its_new_spots():
+    # 4.73 m x 4.18 m, five spots 1.5 m apart, the last run on its five
+    # standard spots: spreading from its deepest new spot fits only four, and
+    # four new of five is the most any five spots 1.5 m apart can have here.
+    scale = 78.7079926853119
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 371.91990603941696, 328.7545687876881)}, scale)
+    kw = dict(spacing_m=1.5, per_room=5, edge_margin_m=0.75)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=[t["px"] for t in standard], **kw)
+    assert len(plan) == len(standard) == 5
+    assert sum(t["new"] for t in plan) == 4
+    for i, a in enumerate(plan):
+        assert all(math.hypot(a["px"][0] - b["px"][0], a["px"][1] - b["px"][1]) / scale >= 1.5 - 1e-3
+                   for b in plan[i + 1:])
+
+
+def test_the_first_pick_search_alone_finds_them_too(monkeypatch):
+    # The same room with the search over sets out of the way (a big room runs
+    # out of budget for it): trying every first pick still finds four new.
+    monkeypatch.setattr(sys.modules["bps_survey_core"], "_more_new_spots", lambda *a, **k: (None, True))
+    scale = 78.7079926853119
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 371.91990603941696, 328.7545687876881)}, scale)
+    kw = dict(spacing_m=1.5, per_room=5, edge_margin_m=0.75)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=[t["px"] for t in standard], **kw)
+    assert len(plan) == 5 and sum(t["new"] for t in plan) == 4
+
+
+def test_a_full_room_still_looks_for_more_new_spots():
+    # 3 m x 4 m, two spots: after a first run that only drove spot 1 (the
+    # README's one-spot first run), spreading from the deepest new spot would
+    # put the second within a metre of it; another start makes both new.
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 240, 320)}, FLOOR_SCALE)
+    kw = dict(spacing_m=1.5, per_room=2, edge_margin_m=0.75)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=[standard[0]["px"]], **kw)
+    assert len(plan) == 2 and all(t["new"] for t in plan)
+    assert _gap_m(plan[0], [plan[1]["px"]]) >= 1.5
+
+
+@pytest.mark.parametrize("per_room,spots", [(2, 2), (3, 3), (5, 4)])
+def test_a_room_short_of_spots_fills_up_with_new_ones(per_room, spots):
+    # 3.8 m square: from its deepest spot nothing is 1.5 m away, so it plans
+    # one spot without earlier stops. With earlier stops elsewhere every
+    # candidate is new, and other starts fit more of them.
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 304, 304)}, FLOOR_SCALE)
+    kw = dict(spacing_m=1.5, per_room=per_room, edge_margin_m=0.75)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    assert len(standard) == 1
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=[(5000, 5000)], **kw)
+    assert len(plan) == spots and all(t["new"] for t in plan)
+    for i, a in enumerate(plan):
+        assert all(_gap_m(a, [b["px"]]) >= 1.5 for b in plan[i + 1:])
+    # Earlier stops every metre over it leave no candidate new, and it still
+    # fits as many.
+    grid = [(x, y) for x in range(0, 320, 80) for y in range(0, 320, 80)]
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=grid, **kw)
+    assert len(plan) == spots and not any(t["new"] for t in plan)
+
+
+def test_a_room_with_nothing_new_still_fits_all_the_spots_it_can():
+    # 2 m x 5 m at 1 m spacing, earlier stops every metre over it: no spot can
+    # be new, its standard plan has three, and four 1 m apart fit (which only
+    # a search over sets of spots finds).
+    reg, rooms, info = _rect_rooms({"Hall": (0, 0, 160, 400)}, FLOOR_SCALE)
+    kw = dict(spacing_m=1.0, per_room=5, edge_margin_m=0.75)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    grid = [(x, y) for x in range(0, 240, 80) for y in range(0, 480, 80)]
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=grid, **kw)
+    assert len(standard) == 3 and len(plan) == 4 and not any(t["new"] for t in plan)
+    for i, a in enumerate(plan):
+        assert all(_gap_m(a, [b["px"]]) >= 1.0 for b in plan[i + 1:])
+
+
+@pytest.mark.parametrize("rect,scale,earlier,new", [
+    # 4.05 m x 4.6 m, the last run on its five standard spots (None): no
+    # spread from a new spot fits five, and three new is the most any five
+    # spots 1.5 m apart have here.
+    ((0, 0, 324, 368), FLOOR_SCALE, None, 3),
+    # 4.6 m x 4.09 m at 60 px/m, the last run a few centimetres off its five.
+    ((0, 0, 275.94, 245.444), 60.0,
+     [[128.1, 131.2], [218.0, 56.5], [220.1, 188.9], [52.1, 50.2], [55.4, 191.5]], 2),
+])
+def test_a_packed_room_gets_the_most_new_spots_any_five_can_have(rect, scale, earlier, new):
+    reg, rooms, info = _rect_rooms({"Den": rect}, scale)
+    kw = dict(spacing_m=1.5, per_room=5, edge_margin_m=0.75)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    earlier = earlier or [t["px"] for t in standard]
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=earlier, **kw)
+    assert len(plan) == len(standard) == 5
+    assert sum(t["new"] for t in plan) == new
+    for i, a in enumerate(plan):
+        assert all(math.hypot(a["px"][0] - b["px"][0], a["px"][1] - b["px"][1]) / scale >= 1.5 - 1e-3
+                   for b in plan[i + 1:])
+    assert min(t["near_m"] for t in plan) >= 0.35          # none left sitting on an earlier stop
+    assert not any(t["cut"] for t in plan)                 # it weighed every set
+
+
+def test_with_no_search_left_the_standard_spots_still_move_away(monkeypatch):
+    # The search out of budget: the room still gets its five, each moved as
+    # far from the earlier stops as the spacing lets.
+    monkeypatch.setattr(sys.modules["bps_survey_core"], "SURVEY_PLAN_BUDGET", 1)
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 324, 368)}, FLOOR_SCALE)
+    kw = dict(spacing_m=1.5, per_room=5, edge_margin_m=0.75)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    earlier = [t["px"] for t in standard]
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=earlier, **kw)
+    assert len(plan) == 5
+    assert all(t["cut"] for t in plan)          # and the plan says it couldn't look
+    assert sum(t["near_m"] > 0 for t in plan) >= 4
+    for i, a in enumerate(plan):
+        assert all(_gap_m(a, [b["px"]]) >= 1.5 for b in plan[i + 1:])
+        assert a["near_m"] == pytest.approx(math.floor(_gap_m(a, earlier) * 100) / 100)
+
+
+def test_a_room_with_no_new_space_keeps_its_spots_off_the_earlier_ones():
+    # 3.5 m x 2.8 m at the defaults, three runs in: no candidate is a metre
+    # from every earlier stop, yet two spots 1.5 m apart can both stay 0.7 m
+    # from them, instead of one going back onto run 2's stop.
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 280, 224)}, FLOOR_SCALE)
+    kw = dict(spacing_m=1.5, per_room=2, edge_margin_m=0.75)
+    earlier = []
+    for _run in range(3):
+        plan, _ = ev.plan_targets(reg, info, rooms, visited_px=earlier, **kw)
+        if _run < 2:
+            earlier += [t["px"] for t in plan]
+    assert len(plan) == 2 and not any(t["new"] for t in plan)
+    assert min(_gap_m(t, earlier) for t in plan) >= 0.7
+    assert _gap_m(plan[0], [plan[1]["px"]]) >= 1.5
+
+
+def test_the_search_over_sets_needs_no_recursion(monkeypatch):
+    # The CLI takes any number of spots per room: a 4.25 m room at 0.25 m
+    # spacing, with an earlier stop in it, runs the search over sets (its
+    # first descent alone picks over 150 spots) with the interpreter allowed
+    # only 150 frames.
+    core = sys.modules["bps_survey_core"]
+    found, real = [], core._more_new_spots
+
+    def spy(*a):
+        out = real(*a)
+        found.append(out)
+        return out
+    monkeypatch.setattr(core, "_more_new_spots", spy)
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 340, 340)}, FLOOR_SCALE)
+    kw = dict(spacing_m=0.25, per_room=300, edge_margin_m=0.0)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(150)
+    try:
+        plan, _ = ev.plan_targets(reg, info, rooms, visited_px=[(170, 170)], **kw)
+    finally:
+        sys.setrecursionlimit(limit)
+    assert len(found) == 1
+    assert len(plan) >= len(standard) > 150
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_the_packing_bound_never_counts_too_few(seed):
+    # _cells bounds how many of a set of points fit spacing apart; the search
+    # cuts on it, so it must never count fewer than the best packing. Points
+    # on a jittered grid with pairs set exactly the spacing apart on the
+    # diagonal, the cases that sit on a cell's edge.
+    import random
+    core = sys.modules["bps_survey_core"]
+    rng = random.Random(seed)
+    scale = rng.choice([1.0, 37.795, 80.0, 1e4])
+    spacing = rng.choice([0.25, 0.75, 1.0, 1.5, 2.0])
+    pts = []
+    while len(pts) < 11:
+        x, y = rng.uniform(-3, 3) * scale, rng.uniform(-3, 3) * scale
+        pts.append((x, y))
+        if rng.random() < 0.5:
+            d = spacing * scale / math.sqrt(2)
+            pts.append((x + d, y + d))
+    cands = [(0.0, p, None) for p in pts]
+
+    def fits(chosen, k):
+        if k == len(pts):
+            return len(chosen)
+        best = fits(chosen, k + 1)
+        if all(math.hypot(pts[k][0] - pts[j][0], pts[k][1] - pts[j][1]) / scale >= spacing for j in chosen):
+            best = max(best, fits(chosen + [k], k + 1))
+        return best
+    assert core._cells(cands, range(len(pts)), scale, spacing) >= fits([], 0)
+
+
+def test_a_narrow_room_fits_its_spots_zigzag():
+    # 2 m x 4.2 m, three spots 2 m apart: only a zigzag fits three, and the
+    # packing bound must leave the search room to find it.
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 160, 336)}, FLOOR_SCALE)
+    kw = dict(spacing_m=2.0, per_room=3, edge_margin_m=0.25)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=[(5000, 5000)], **kw)
+    assert len(standard) == 2 and len(plan) == 3
+    for i, a in enumerate(plan):
+        assert all(_gap_m(a, [b["px"]]) >= 2.0 for b in plan[i + 1:])
+
+
+@pytest.mark.parametrize("spacing", [5e-324, 1e-310, float("nan")])
+def test_a_spacing_too_small_or_nan_still_plans(spacing):
+    # The CLI takes any float. Too small for a cell index, the packing bound
+    # falls back to counting every point; NaN keeps every spot up to
+    # per_room, as 2.6.1 did (it stopped on "closer than the spacing").
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 400, 320)}, FLOOR_SCALE)
+    kw = dict(spacing_m=spacing, per_room=3, edge_margin_m=0.5)
+    old = _old_plan_targets(reg, info, rooms, spacing, 3, 0.5)
+    new, _ = ev.plan_targets(reg, info, rooms, **kw)
+    assert [{k: v for k, v in t.items() if k not in ("near_m", "new", "cut")} for t in new] == old
+    # Earlier stops every half metre leave nothing new, so the room searches.
+    grid = [(x, y) for x in range(0, 440, 40) for y in range(0, 360, 40)]
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=grid, **kw)
+    assert len(plan) == 3 and not any(t["new"] for t in plan)
+
+
+def test_the_rooms_share_one_search_budget(monkeypatch):
+    # Every room of a floor short of new spots searches, out of one budget
+    # for the whole plan, split evenly over the rooms still to search: the
+    # small room first leaves most of its share to the rest, and the big ones
+    # spend it all. The work the searches really do (distances, and points
+    # put in cells for the packing bound) stays within the budget, plus at
+    # most a step past it a room and the room's own setup.
+    core = sys.modules["bps_survey_core"]
+    budget = 400_000
+    monkeypatch.setattr(core, "SURVEY_PLAN_BUDGET", budget)
+
+    class Counting:
+        n = 0
+
+        def __getattr__(self, name):
+            return getattr(math, name)
+
+        def hypot(self, *a):
+            Counting.n += 1
+            return math.hypot(*a)
+
+        def floor(self, x):              # the packing bound: two a point
+            Counting.n += 0.5
+            return math.floor(x)
+    real = {name: getattr(core, name) for name in ("_best_spots", "_spread_spots", "_more_new_spots")}
+
+    def counted(name):
+        def run(*a):
+            plain = core.math
+            monkeypatch.setattr(core, "math", Counting())
+            try:
+                return real[name](*a)
+            finally:
+                monkeypatch.setattr(core, "math", plain)
+        return run
+    rooms_seen = []
+
+    def spy(*a):
+        share, done = a[-1], Counting.n
+        given = share[0]
+        monkeypatch.setattr(core, "_spread_spots", counted("_spread_spots"))
+        monkeypatch.setattr(core, "_more_new_spots", counted("_more_new_spots"))
+        try:
+            out = real["_best_spots"](*a)
+        finally:
+            monkeypatch.setattr(core, "_spread_spots", real["_spread_spots"])
+            monkeypatch.setattr(core, "_more_new_spots", real["_more_new_spots"])
+        rooms_seen.append((given, given - share[0], Counting.n - done, len(a[0])))
+        return out
+    monkeypatch.setattr(core, "_best_spots", spy)
+    rects = {"Nook": (0, 400, 140, 540)}
+    rects.update({f"R{k}": (k * 400, 0, k * 400 + 330, 290) for k in range(6)})
+    reg, rooms, info = _rect_rooms(rects, FLOOR_SCALE)
+    kw = dict(spacing_m=1.0, per_room=10, edge_margin_m=0.5)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=[t["px"] for t in standard], **kw)
+    assert len(rooms_seen) == 7
+    left = budget
+    for k, (given, spent, _work, _n) in enumerate(rooms_seen):
+        assert given == max(left, 0) // (7 - k)          # an even split of what is left
+        left -= spent
+    nook_given, nook_spent = rooms_seen[0][:2]
+    assert nook_spent < nook_given // 10 and rooms_seen[1][0] > 1.1 * (budget // 7)
+    assert all(spent >= given for given, spent, _w, _n in rooms_seen[1:])
+    cap = kw["per_room"]
+    step = sum(n * cap + 8 * n + 2 for _g, _s, _w, n in rooms_seen)
+    assert sum(spent for _g, spent, _w, _n in rooms_seen) <= budget + step
+    assert sum(work for _g, _s, work, _n in rooms_seen) <= budget + step
+    by_room = {z: sum(1 for t in plan if t["zone"] == z) for z in rects}
+    assert all(by_room[z] >= sum(1 for t in standard if t["zone"] == z) for z in rects)
+
+
+def test_the_search_spends_nothing_on_sets_too_small_to_keep(monkeypatch):
+    # 4.2 m x 4.9 m, eight spots 1.5 m apart, the last run on its standard
+    # eight: five new is the best any eight have here (a full search proves
+    # it). On a tight budget, cutting every branch the packing bound says
+    # can't reach eight spots leaves enough of it to find four; spending it
+    # on those branches too finds two.
+    monkeypatch.setattr(sys.modules["bps_survey_core"], "SURVEY_PLAN_BUDGET", 200_000)
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 336, 392)}, FLOOR_SCALE)
+    kw = dict(spacing_m=1.5, per_room=8, edge_margin_m=0.25)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=[t["px"] for t in standard], **kw)
+    assert len(plan) == len(standard) == 8
+    assert sum(t["new"] for t in plan) >= 4 and all(t["cut"] for t in plan)
+
+
+@pytest.mark.parametrize("rect,spacing,new,cut", [
+    # 3.8 m x 5 m, eight spots 1.5 m apart: five new, found in budget only
+    # because the bound counts what fits of the new candidates still left.
+    ((0, 0, 304, 400), 1.5, 5, None),
+    # 5.9 m x 2.6 m at 1.25 m: the same bound lets the search finish, so the
+    # plan doesn't say it ran out.
+    ((0, 0, 472, 208), 1.25, 3, False),
+])
+def test_the_bound_counts_only_the_new_spots_that_still_fit(rect, spacing, new, cut):
+    reg, rooms, info = _rect_rooms({"Den": rect}, FLOOR_SCALE)
+    kw = dict(spacing_m=spacing, per_room=8, edge_margin_m=0.25)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=[t["px"] for t in standard], **kw)
+    assert len(plan) >= len(standard) and sum(t["new"] for t in plan) == new
+    if cut is not None:
+        assert not any(t["cut"] for t in plan)
+
+
+@pytest.mark.parametrize("spacing", [0.0, -1.0, float("nan")])
+def test_a_spacing_of_nothing_never_plans_a_spot_twice(spacing):
+    # The CLI takes a spacing of 0 or less, or NaN, which keeps the chosen
+    # spots in the pool: with earlier stops over all but one corner, the
+    # room must still get distinct spots, not that corner four times.
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 400, 320)}, FLOOR_SCALE)
+    kw = dict(spacing_m=spacing, per_room=4, edge_margin_m=0.75)
+    earlier = [(x, y) for x in range(0, 440, 40) for y in range(0, 360, 40) if x > 120 or y > 120]
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=earlier, **kw)
+    assert len(plan) == 4 and len({tuple(t["px"]) for t in plan}) == 4
+    # Nor once the new ones run out and every other candidate sits right on
+    # an earlier stop: a 1.75 m x 3.75 m nook has nine, in a column.
+    reg, rooms, info = _rect_rooms({"Nook": (0, 0, 140, 300)}, FLOOR_SCALE)
+    kw = dict(spacing_m=spacing, per_room=8, edge_margin_m=0.75)
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=[(70, 170), (70, 190), (70, 210), (70, 230)], **kw)
+    assert len(plan) == 8 and len({tuple(t["px"]) for t in plan}) == 8
+    assert sum(t["new"] for t in plan) == 2
+
+
+def test_a_room_with_nothing_new_never_reads_as_cut(monkeypatch):
+    # With earlier stops every metre over it no spot can be new, so a search
+    # out of budget can't have missed one: the plan doesn't say it ran out.
+    # Nor does a plan with no earlier stops, which never searches.
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 304, 304)}, FLOOR_SCALE)
+    kw = dict(spacing_m=1.5, per_room=5, edge_margin_m=0.75)
+    assert not any(t["cut"] for t in ev.plan_targets(reg, info, rooms, **kw)[0])
+    monkeypatch.setattr(sys.modules["bps_survey_core"], "SURVEY_PLAN_BUDGET", 1)
+    grid = [(x, y) for x in range(0, 320, 80) for y in range(0, 320, 80)]
+    plan, _ = ev.plan_targets(reg, info, rooms, visited_px=grid, **kw)
+    assert plan and not any(t["new"] or t["cut"] for t in plan)
+
+
+@pytest.mark.parametrize("away,near_m,new", [(0.996, 0.99, False), (1.0, 1.0, True), (1.004, 1.0, True)])
+def test_near_m_never_rounds_a_spot_up_to_new(away, near_m, new):
+    # A 1.75 m square room has one spot, in its middle: 0.875 m from the
+    # walls, the only candidate past the 0.75 m margin.
+    reg, rooms, info = _rect_rooms({"Nook": (0, 0, 140, 140)}, FLOOR_SCALE)
+    plan, _ = ev.plan_targets(reg, info, rooms, spacing_m=1.5, per_room=2, edge_margin_m=0.75,
+                              visited_px=[(70 + away * FLOOR_SCALE, 70)])
+    assert [t["px"] for t in plan] == [[70.0, 70.0]]
+    assert plan[0]["near_m"] == near_m and plan[0]["new"] is new
+
+
+def _gap_m(t, pts):
+    return min(math.hypot(t["px"][0] - p[0], t["px"][1] - p[1]) for p in pts) / FLOOR_SCALE
+
+
+def test_new_spots_keep_a_metre_from_earlier_stops():
+    reg, rooms = _survey_reg()
+    info = _survey_floor()
+    first, _ = ev.plan_targets(reg, info, rooms, spacing_m=1.5, per_room=2, edge_margin_m=0.75)
+    earlier = [t["px"] for t in first]
+    second, skipped = ev.plan_targets(reg, info, rooms, spacing_m=1.5, per_room=2, edge_margin_m=0.75,
+                                      visited_px=earlier)
+    assert not skipped and len(second) == len(first) == 4
+    assert [t["label"] for t in second] == [t["label"] for t in first]   # labels per room, as ever
+    for t in second:
+        assert t["new"] is True and t["near_m"] >= ev.SURVEY_NEW_SPOT_M == 1.0
+        assert t["near_m"] == pytest.approx(_gap_m(t, earlier), abs=0.006)
+        assert ev.zone_for_point(info["zones"], t["px"]) == t["zone"] and t["edge_m"] >= 0.75
+    for zone in ("Kitchen", "Salon"):
+        a, b = [t for t in second if t["zone"] == zone]
+        assert _gap_m(a, [b["px"]]) >= 1.5
+    # Earlier stops in the Salon move the Salon's spots; the Kitchen keeps its
+    # deepest spot (its second only leans away from the Salon's stops, as
+    # distance on the plan doesn't stop at walls).
+    salon_only = [p for p, t in zip(earlier, first) if t["zone"] == "Salon"]
+    third, _ = ev.plan_targets(reg, info, rooms, spacing_m=1.5, per_room=2, edge_margin_m=0.75,
+                               visited_px=salon_only)
+    assert [t for t in third if t["zone"] == "Kitchen"][0]["px"] == \
+        [t for t in first if t["zone"] == "Kitchen"][0]["px"]
+    assert all(t["new"] and _gap_m(t, salon_only) >= 1.0 for t in third)
+
+
+def test_runs_that_each_plan_new_spots_cover_the_room_before_any_repeats():
+    reg, rooms = _survey_reg()
+    info = _survey_floor()
+    earlier, rounds = [], []
+    while True:
+        plan, _ = ev.plan_targets(reg, info, rooms, spacing_m=1.5, per_room=2, edge_margin_m=0.75,
+                                  visited_px=earlier)
+        if not all(t["new"] for t in plan):
+            break
+        rounds.append(plan)
+        earlier += [t["px"] for t in plan]
+        assert len(rounds) < 20
+    # Every spot of every round is a metre from every other one, and the
+    # spacing from the others of its own round.
+    assert len(rounds) >= 2
+    for i, p in enumerate(earlier):
+        others = earlier[:i] + earlier[i + 1:]
+        assert min(math.hypot(p[0] - q[0], p[1] - q[1]) for q in others) / FLOOR_SCALE >= 1.0
+    for plan in rounds:
+        for zone in ("Kitchen", "Salon"):
+            a, b = [t for t in plan if t["zone"] == zone]
+            assert _gap_m(a, [b["px"]]) >= 1.5
+    # The same rooms always got planned: a fourth repeat of the old plan
+    # would have put 4 runs on 4 spots.
+    assert len(earlier) == 4 * len(rounds)
+
+
+def test_a_room_with_no_new_spot_left_still_gets_its_spots():
+    reg, rooms = _survey_reg()
+    info = _survey_floor()
+    # Earlier stops every metre over the Kitchen: no spot there is a metre from all of them.
+    earlier = [(40 + 80 * i, 40 + 80 * j) for i in range(6) for j in range(4)]
+    plan, _ = ev.plan_targets(reg, info, rooms, spacing_m=1.5, per_room=2, edge_margin_m=0.75,
+                              visited_px=earlier)
+    kitchen = [t for t in plan if t["zone"] == "Kitchen"]
+    salon = [t for t in plan if t["zone"] == "Salon"]
+    assert len(kitchen) == 2 and len(salon) == 2
+    assert all(t["new"] is False and t["near_m"] < 1.0 for t in kitchen)
+    assert all(t["new"] is True for t in salon)
+    a, b = kitchen
+    assert _gap_m(a, [b["px"]]) >= 1.5                   # still apart from each other
+    # The first is the candidate farthest from every earlier stop. Candidates
+    # sit on the 0.25 m grid (10 px in), at least 0.75 m (60 px) from the walls.
+    grid = [(10 + 20 * i, 10 + 20 * j) for i in range(24) for j in range(16)]
+    inside = [p for p in grid if 60 <= p[0] <= 420 and 60 <= p[1] <= 260]
+    best = max(min(math.hypot(p[0] - q[0], p[1] - q[1]) for q in earlier) for p in inside)
+    assert a["near_m"] == pytest.approx(best / FLOOR_SCALE, abs=0.006)
+    assert _gap_m(a, earlier) == pytest.approx(best / FLOOR_SCALE)
+
+
+def test_plan_svg_draws_the_earlier_stops():
+    import xml.dom.minidom
+    info = _survey_floor()
+    svg = ev.plan_svg(info, [{"label": "x-1", "px": [100, 100]}], dock_px=(50, 50),
+                      earlier_px=[(200, 200), [300.5, 100]])
+    doc = xml.dom.minidom.parseString(svg)
+    grey = [c for c in doc.getElementsByTagName("circle") if c.getAttribute("fill") == "#9e9e9e"]
+    assert [(c.getAttribute("cx"), c.getAttribute("cy")) for c in grey] == [("200.0", "200.0"),
+                                                                            ("300.5", "100.0")]
+
+
 def test_tour_order_untangles_a_crossing():
     import itertools
     pts = [(3500, 4500), (1500, 6000), (7500, 2000), (1000, 1000), (0, 6000), (8500, 4500)]
@@ -2860,7 +3447,8 @@ def test_build_plan_is_what_survey_plan_writes(tmp_path, monkeypatch):
     info = ev.layout_snapshot(layout)["floors"]["F"]
     plan = ev.build_plan(reg, info, rooms, dock_mm=dock, map_entity="image.map")
     assert list(plan) == ["version", "created", "floor", "registration", "map_entity", "dock_mm",
-                          "targets", "skipped", "tour_m"]
+                          "targets", "skipped", "tour_m", "earlier_px"]
+    assert plan["earlier_px"] == []
     assert json.loads(json.dumps(plan)) == {**written, "created": plan["created"]}
     # Today's assembly: the room-by-room spots, toured from the dock.
     targets, _skipped = ev.plan_targets(reg, info, rooms)
@@ -2872,6 +3460,94 @@ def test_build_plan_is_what_survey_plan_writes(tmp_path, monkeypatch):
     empty = ev.build_plan(reg, info, rooms, edge_margin=2.5, map_entity="image.map")
     assert empty["targets"] == [] and empty["tour_m"] == 0.0 and empty["dock_mm"] is None
     assert {s["zone"] for s in empty["skipped"]} == {"Kitchen", "Salon"}
+
+
+def test_survey_plan_avoid_takes_stops_files_and_run_files(tmp_path, monkeypatch, capsys):
+    reg, rooms = _survey_reg()
+    floor = _survey_floor()
+    layout = {"floor": [{"name": "F", "scale": FLOOR_SCALE, "receivers": [], "zones": [
+        {"entity_id": z["name"], "poly": True, "cords": [{"x": x, "y": y} for x, y in z["cords"]]}
+        for z in floor["zones"]]}]}
+    (tmp_path / "reg.json").write_text(json.dumps(reg), encoding="utf-8")
+
+    def fake_get(url, token, timeout=10):
+        if url.endswith("/api/bps/read_text"):
+            return {"coordinates": json.dumps(layout)}
+        if url.endswith("/api/states/image.map"):
+            return {"attributes": {"rooms": rooms}}
+        raise AssertionError(url)
+    monkeypatch.setattr(ev, "_get", fake_get)
+    info = ev.layout_snapshot(layout)["floors"]["F"]
+    first, _ = ev.plan_targets(reg, info, rooms)
+    k1, s1 = first[0]["px"], first[1]["px"]
+    stops = tmp_path / "stops.jsonl"
+    stops.write_text("\n".join(json.dumps(r) for r in [
+        {"type": "stop", "label": "a", "floor": "F", "valid": True, "truth_px": k1},
+        {"type": "stop", "label": "b", "floor": "F", "valid": False, "truth_px": [1, 1]},
+        {"type": "fix", "truth_px": [2, 2]}]) + "\n", encoding="utf-8")
+    run = tmp_path / "run.json"
+    run.write_text(json.dumps({"version": 1, "header": {}, "stops": [
+        {"label": "c", "floor": "F", "valid": True, "truth_px": s1},
+        {"label": "d", "floor": "G", "valid": True, "truth_px": [3, 3]},
+        {"label": "e", "floor": "F", "valid": True, "truth_px": [float("nan"), 4]},
+        None, "junk", 3]}), encoding="utf-8")
+    out = tmp_path / "plan.json"
+    args = ["survey", "plan", "--url", "http://ha", "--token", "t", "--reg", str(tmp_path / "reg.json"),
+            "--map-entity", "image.map", "--out", str(out)]
+    assert ev.main(args + ["--avoid", str(stops), "--avoid", str(run)]) == 0
+    plan = json.loads(out.read_text(encoding="utf-8"))
+    assert plan["earlier_px"] == [k1, s1]
+    assert all(t["new"] and t["near_m"] >= 1.0 for t in plan["targets"])
+    got = capsys.readouterr()
+    assert f"{len(plan['targets'])} of {len(plan['targets'])} spots are new" in got.out
+    assert "warning" not in got.err
+    assert ev.main(args + ["--avoid", str(tmp_path / "missing.jsonl")]) == 2
+    # A file with nothing to keep away from says so, instead of quietly
+    # planning the same spots as ever.
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({"stops": [{"floor": "G", "valid": True, "truth_px": [3, 3]}]}),
+                     encoding="utf-8")
+    cut = tmp_path / "cut.json"
+    cut.write_text(run.read_text(encoding="utf-8")[:40], encoding="utf-8")
+    capsys.readouterr()
+    assert ev.main(args + ["--avoid", str(other), "--avoid", str(cut), "--avoid", str(stops)]) == 0
+    err = capsys.readouterr().err
+    assert f"no kept stop on floor F in {other}" in err and f"no kept stop on floor F in {cut}" in err
+    assert str(stops) not in err
+    assert json.loads(out.read_text(encoding="utf-8"))["earlier_px"] == [k1]
+    # A room with no new space left, whose search finished, isn't listed as
+    # running out.
+    grid = tmp_path / "grid.jsonl"
+    grid.write_text("\n".join(json.dumps({"type": "stop", "floor": "F", "valid": True,
+                                          "truth_px": [40 + 80 * i, 40 + 80 * j]})
+                              for i in range(6) for j in range(4)) + "\n", encoding="utf-8")
+    capsys.readouterr()
+    assert ev.main(args + ["--avoid", str(grid)]) == 0
+    got = capsys.readouterr().out
+    plan = json.loads(out.read_text(encoding="utf-8"))
+    assert not all(t["new"] for t in plan["targets"]) and not any(t["cut"] for t in plan["targets"])
+    assert "ran out of time" not in got
+    # Rooms whose search ran out say so, new spots or not, instead of
+    # claiming no more fit; the others aren't listed.
+    real_build = ev.build_plan
+    marks = {}
+
+    def cut_plan(*a, **k):
+        plan = real_build(*a, **k)
+        for t in plan["targets"]:
+            t.update(marks.get(t["zone"], {"new": False, "cut": False}))
+        return plan
+    monkeypatch.setattr(ev, "build_plan", cut_plan)
+    zones = sorted({t["zone"] for t in plan["targets"]})
+    assert len(zones) == 2
+    for mark, listed in (({"new": False, "cut": True}, zones[0]), ({"new": True, "cut": True}, zones[0])):
+        marks.clear()
+        marks[zones[0]] = mark
+        capsys.readouterr()
+        assert ev.main(args + ["--avoid", str(stops)]) == 0
+        got = capsys.readouterr().out
+        assert f"the search ran out of time in {listed}: more new spots may fit there" in got
+        assert zones[1] not in got.split("ran out of time in", 1)[1].split(":", 1)[0]
 
 
 def test_a_stop_reports_where_bps_put_the_tag():

@@ -744,6 +744,29 @@ tour from the dock. They show up on the map, numbered.
 Zones know nothing about furniture, so click any spot that sits under a bed,
 a table or a sofa to leave it out. Rooms too narrow for a spot are listed.
 
+**New spots** is on by default. It keeps the new plan at least a metre away
+from the stops your earlier runs kept (the runs in the list, on this floor),
+wherever a room has the space, and shows those stops as grey dots. I learned
+this one from my own runs: four runs and 72 stops only covered about 20
+different spots, because the plan picked the same ones every time. A spot
+gives nearly the same readings on every visit, so going back mostly tells BPS
+what it already knows. The plan line tells you how many of its spots are new.
+Once no more new spots fit in a room, it still gets its spots, as far from the
+earlier stops as it can find, and never fewer than it would get without them.
+My house runs out after about one extra run at the default spacing. With lots
+of spots per room in big rooms, the search can run out of time before it's
+sure no more new ones fit; the plan line then says in how many rooms, and
+fewer spots per room lets it search deeper.
+
+A plan stays until you plan again, so press **Plan spots** before each run to
+get new ones. Once a run has driven the current plan, the plan line reminds
+you.
+
+For a before-and-after comparison, don't plan again: start the same plan, and
+the robot goes back to the same spots. Turning **New spots** off gives you the
+standard spots instead: the same ones every time for the same settings, the
+ones your very first plan picked.
+
 #### 5: Drive, one spot first
 
 The very first run only drives **1 spot**. Press **Check**, then **Start
@@ -1022,6 +1045,11 @@ them into a short tour from the dock. Nothing moves. Open `plan.svg` and
 look at it: room boxes and zones know nothing about furniture, so delete any
 spot that sits under a bed, a table or a sofa from `plan.json`. Rooms too
 narrow for a spot are listed; do those by hand with `mark`.
+
+Add `--avoid stops1.jsonl` (once per file) to keep the plan a metre away from
+the stops your earlier runs kept, like the panel's **New spots**. It takes a
+stops file or a run file from the panel's **Download**, and warns about a file
+with no kept stop on this floor.
 
 #### 2: Drive, one spot first
 

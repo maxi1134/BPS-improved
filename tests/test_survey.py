@@ -2932,6 +2932,46 @@ def test_the_run_stops_at_the_limit_worked_out_for_its_plan(tmp_path, monkeypatc
     asyncio.run(main())
 
 
+def test_new_spots_keep_away_from_the_listed_runs_stops(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        body = await env.ready()                         # new_spots not sent: as before
+        same = {t["label"]: t["px"] for t in body["plan"]["targets"]}
+        assert body["plan"]["earlier_px"] == []
+        assert all(t["near_m"] is None and t["new"] is True for t in body["plan"]["targets"])
+        kitchen = same["kitchen-1"]
+        env.mgr.data["runs"] = [
+            {"id": "20261222-134956", "floor": "F", "stops": [
+                {"label": "kitchen-1", "valid": True, "truth_px": [kitchen[0] + 4, kitchen[1]]},
+                {"label": "salon-1", "valid": False, "truth_px": same["salon-1"]},   # not kept
+                {"label": "hall-1", "valid": True, "truth_px": None},                 # never read
+                {"label": "hall-1", "valid": "yes", "truth_px": same["hall-1"]},      # malformed
+                "junk"]},
+            {"id": "20261221-001129", "floor": "G", "stops": [               # another floor
+                {"label": "hall-1", "valid": True, "truth_px": same["hall-1"]}]},
+        ]
+        status, body = await env.post("plan", per_room=1, new_spots=True)
+        assert status == 200, body
+        plan = body["plan"]
+        assert plan["earlier_px"] == [[kitchen[0] + 4, kitchen[1]]]
+        by = {t["label"]: t for t in plan["targets"]}
+        assert set(by) == set(same)
+        k = by["kitchen-1"]
+        assert k["new"] is True and k["near_m"] >= core.SURVEY_NEW_SPOT_M
+        assert math.hypot(k["px"][0] - kitchen[0] - 4, k["px"][1] - kitchen[1]) / SCALE >= 1.0
+        # The rooms with no earlier stop keep their spots.
+        assert by["salon-1"]["px"] == same["salon-1"] and by["hall-1"]["px"] == same["hall-1"]
+        assert env.stored()["plan"]["earlier_px"] == plan["earlier_px"]
+        # Off again: the same spots as before, whatever the earlier runs.
+        status, body = await env.post("plan", per_room=1, new_spots=False)
+        assert status == 200 and body["plan"]["earlier_px"] == []
+        assert {t["label"]: t["px"] for t in body["plan"]["targets"]} == same
+        status, body = await env.post("plan", per_room=1, new_spots="yes")
+        assert status == 400 and "new_spots" in body["error"]
+    asyncio.run(main())
+
+
 def test_the_panel_says_when_the_cap_cuts_a_plan_short():
     assert survey._limit_note(21.0, 2, 60) == (
         "If it's still going after 21 minutes, it's sent home after the spot it's on.")

@@ -167,7 +167,8 @@ from bps_survey_core import (  # noqa: E402 - loaded by path just above
     SURVEY_ARRIVE_HOLD_S, SURVEY_BOX_MARGIN_MM, SURVEY_DEPART_S, SURVEY_DWELL_S,
     SURVEY_EDGE_MARGIN_M, SURVEY_FRAME_TOL_M, SURVEY_HOME_BATTERY, SURVEY_LIMIT_CAP_MIN,
     SURVEY_LIMIT_SLACK_MIN, SURVEY_STOP_ALLOW_S, SURVEY_STOP_OVERHEAD_S,
-    SURVEY_MIN_BATTERY, SURVEY_MIN_FIXES, SURVEY_PER_ROOM, SURVEY_POLL_S, SURVEY_READ_BUDGET_S,
+    SURVEY_MIN_BATTERY, SURVEY_MIN_FIXES, SURVEY_NEW_SPOT_M, SURVEY_PER_ROOM, SURVEY_POLL_S,
+    SURVEY_READ_BUDGET_S,
     SURVEY_READ_GAP_S, SURVEY_READ_RETRY_S,
     SURVEY_SPACING_M, ZONE_EDGE_MARGIN_M, _LENGTH_TO_M, HeldRotationError, RegistrationError,
     PositionUnread, SurveyAbort, _bbox_centre, _check_robot, _classify, _mode, _norm_name, _pin_pairs,
@@ -1296,6 +1297,31 @@ def _map_rooms(base, token, map_entity):
     return (state.get("attributes") or {}).get("rooms")
 
 
+def _earlier_stops(path, floor):
+    """Kept stops' truth (floor-plan px) on this floor, from a stops file
+    (`mark` / `survey drive` JSONL) or a run file the panel's Download gives."""
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError:
+        doc = None
+    if isinstance(doc, dict) and isinstance(doc.get("stops"), list):
+        stops = doc["stops"]
+    else:
+        stops = load_stops(path)
+    out = []
+    for s in stops:
+        if not isinstance(s, dict):
+            continue
+        xy = s.get("truth_px")
+        if (s.get("valid", True) is True and s.get("floor", floor) == floor
+                and isinstance(xy, (list, tuple)) and len(xy) >= 2
+                and all(isinstance(v, (int, float)) and math.isfinite(v) for v in xy[:2])):
+            out.append([float(xy[0]), float(xy[1])])
+    return out
+
+
 def cmd_survey_plan(args):
     token = _token(args)
     if not token:
@@ -1326,9 +1352,22 @@ def cmd_survey_plan(args):
         except Exception as e:  # noqa: BLE001
             print(f"warning: couldn't read the docked robot ({e}); ordering from the first room",
                   file=sys.stderr)
+    visited = []
+    for path in args.avoid or []:
+        try:
+            got = _earlier_stops(path, reg["floor"])
+        except (OSError, ValueError) as e:
+            print(f"error: can't read the stops in {path}: {e}", file=sys.stderr)
+            return 2
+        if not got:
+            # A recording instead of its stops file, another floor, a cut-off
+            # download: say so, or the plan quietly avoids nothing.
+            print(f"warning: no kept stop on floor {reg['floor']} in {path}: nothing to keep away from",
+                  file=sys.stderr)
+        visited += got
     plan = build_plan(reg, info, rooms, dock_mm=dock_mm, spacing=args.spacing,
                       per_room=args.per_room, edge_margin=args.edge_margin,
-                      map_entity=args.map_entity)
+                      map_entity=args.map_entity, visited_px=visited)
     targets = plan["targets"]
     skipped = [(s["zone"], s["why"]) for s in plan["skipped"]]
     if not targets:
@@ -1339,10 +1378,21 @@ def cmd_survey_plan(args):
     dock_px = apply_registration(reg, dock_mm) if dock_mm else None
     if args.svg:
         with open(args.svg, "w", encoding="utf-8") as fh:
-            fh.write(plan_svg(info, targets, dock_px))
+            fh.write(plan_svg(info, targets, dock_px, plan["earlier_px"]))
     print(f"{len(targets)} spots on '{reg['floor']}', in driving order:")
     for i, t in enumerate(targets, 1):
-        print(f"  {i:>2}. {t['label']:<20} {t['zone']:<16} {t['edge_m']:.2f} m from the zone's edges")
+        near = (f", {t['near_m']:.2f} m from an earlier stop" + ("" if t["new"] else " (not new)")
+                if t.get("near_m") is not None else "")
+        print(f"  {i:>2}. {t['label']:<20} {t['zone']:<16} {t['edge_m']:.2f} m from the zone's edges"
+              + near)
+    if visited:
+        fresh = sum(1 for t in targets if t["new"])
+        print(f"  {fresh} of {len(targets)} spots are new: at least {SURVEY_NEW_SPOT_M:g} m from "
+              f"the {len(visited)} earlier stops")
+        cut = sorted({t["zone"] for t in targets if t.get("cut")})
+        if cut:
+            print(f"  the search ran out of time in {', '.join(cut)}: more new spots may fit there "
+                  "(a smaller --per-room or bigger --spacing searches deeper)")
     for z, w in skipped:
         print(f"  skipped {z}: {w}")
     print(f"\nplan written to {args.out}" + (f", picture in {args.svg}" if args.svg else ""))
@@ -1695,6 +1745,9 @@ def build_parser():
     sp.add_argument("--edge-margin", type=float, default=SURVEY_EDGE_MARGIN_M,
                     help="m from a zone's edges (walls, doorways)")
     sp.add_argument("--position-service", default=DEFAULT_POSITION_SERVICE)
+    sp.add_argument("--avoid", action="append", metavar="STOPS",
+                    help="pick new spots, away from the stops in this file (a stops JSONL or a run "
+                         "file from the panel's Download); repeatable")
     sp.set_defaults(func=cmd_survey_plan)
 
     sd = svs.add_parser("drive", help="drive the robot through a plan (COMMANDS THE VACUUM)")

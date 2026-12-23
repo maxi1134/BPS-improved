@@ -419,7 +419,7 @@
                         <div class="bps-section-head">
                             <h3>Plan</h3>
                             <span class="tooltip">❓
-                                <span class="tooltip-text">Picks spots room by room, away from walls and doorways, inside the robot's own box for the room, and orders them into a short tour from the dock. Rooms and zones know nothing about furniture: look at the spots on the map and click any the robot can't reach to leave it out.</span>
+                                <span class="tooltip-text">Picks spots room by room, away from walls and doorways, inside the robot's own box for the room, and orders them into a short tour from the dock. With "New spots" on, it also keeps at least a metre from the stops your earlier runs kept (the grey dots) wherever a room has the space and the search has the time (the plan line says when it ran out), because a spot gives nearly the same readings every visit: new spots are what tells BPS something new. Plan again before each run for new ones. To compare before and after a change, don't plan again: run the same plan. Turned off, it plans the standard spots, the same ones every time for the same settings. Rooms and zones know nothing about furniture: look at the spots on the map and click any the robot can't reach to leave it out.</span>
                             </span>
                         </div>
                         <div class="bps-field-row bps-survey-nums">
@@ -435,6 +435,13 @@
                                 <label class="bps-label" for="surveyEdgeMargin">Edge margin (m)</label>
                                 <input type="number" id="surveyEdgeMargin" class="bps-input" min="0" max="3" step="0.05" placeholder="0.75">
                             </div>
+                        </div>
+                        <div class="bps-survey-checks">
+                            <label class="bps-switch">
+                                <input type="checkbox" id="surveyNewSpots" checked>
+                                <span class="bps-slider"></span>
+                                <span>New spots, away from the stops earlier runs kept</span>
+                            </label>
                         </div>
                         <div class="bps-btnrow">
                             <button type="button" id="surveyPlan" class="bps-btn bps-btn-primary">Plan spots</button>
