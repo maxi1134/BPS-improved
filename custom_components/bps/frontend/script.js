@@ -6483,7 +6483,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     let surveyStatus = null;       // last status from GET or any POST
     let surveySchedChain = Promise.resolve();   // the schedule card's sends, in turn
-    let surveySchedSending = null;     // the From/Until pair on its way
+    let surveySchedPending = null;     // what its sends still out set: shown until the last answers
+    let surveySchedSeq = 0;
     let surveyError = "";          // why the last poll failed (shown in the notice)
     let surveySeq = 0;             // bumped per poll AND per applied POST: drops stale polls
     let surveyTimer = null;
@@ -7898,27 +7899,47 @@ document.addEventListener('DOMContentLoaded', async () => {
         return next !== startEl && next !== endEl;
     }
 
-    // The card's own sends go one after another, and its fields stay open
-    // while one is out: a click that blurs From or Until, and so sends them,
-    // isn't lost on a field disabled under it.
+    // The schedule as the card shows it: the server's, with what the card's
+    // sends still out set on top.
+    function surveyScheduleShown(sc, pending) {
+        return sc ? Object.assign({}, sc, pending || {}) : null;
+    }
+
+    // The card's own sends go one after another, outside surveyBusy: no other
+    // action drops one, none waits on them, and the fields stay open, so a
+    // click that blurs From or Until (and so sends them) isn't lost on a
+    // field disabled under it. The server takes them in turn too.
     function surveyScheduleSend(body) {
-        surveySchedChain = surveySchedChain.then(() => surveyAction(body), () => surveyAction(body));
+        const fields = Object.assign({}, body);
+        delete fields.action;
+        surveySchedPending = Object.assign({}, surveySchedPending || {}, fields);
+        const seq = ++surveySchedSeq;
+        const send = async () => {
+            try {
+                const data = await surveyRequest(body);
+                if (data && typeof data === "object" && "state" in data) surveyApply(data);
+            } catch (e) {
+                bpsToast(e.message);
+            }
+            if (seq === surveySchedSeq) surveySchedPending = null;
+            renderSurvey();
+        };
+        surveySchedChain = surveySchedChain.catch(() => {}).then(send);
         return surveySchedChain;
     }
 
     function renderSurveySchedule(st) {
         const sc = st.schedule || null;
-        const can = !!st.is_admin && (!surveyBusy || surveyBusy === "schedule") && !!sc;
-        surveySchedOn.checked = !!(sc && sc.enabled);
+        const shown = surveyScheduleShown(sc, surveySchedPending);
+        const can = !!st.is_admin && !!sc;
+        surveySchedOn.checked = !!(shown && shown.enabled);
         // A field being typed in keeps what's typed until it's sent; From and
         // Until are sent as a pair, so both keep theirs while either has focus.
         const inPair = document.activeElement === surveySchedStart || document.activeElement === surveySchedEnd;
         const put = (el, value, keep) => { if (!keep && document.activeElement !== el) el.value = value; };
-        put(surveySchedDays, sc ? String(sc.every_days) : "");
-        // While a pair is on its way, the fields show it, not the old one.
-        const pair = surveySchedSending || (sc ? { start: sc.start, end: sc.end } : { start: "", end: "" });
-        put(surveySchedStart, pair.start, inPair);
-        put(surveySchedEnd, pair.end, inPair);
+        put(surveySchedDays, shown ? String(shown.every_days) : "");
+        put(surveySchedStart, shown ? shown.start : "", inPair);
+        put(surveySchedEnd, shown ? shown.end : "", inPair);
         if (sc && surveyNum(sc.days_max)) surveySchedDays.max = String(sc.days_max);
         [surveySchedOn, surveySchedDays, surveySchedStart, surveySchedEnd].forEach(el => { el.disabled = !can; });
         surveySchedStatus.textContent = surveyScheduleText(sc, surveyFmtTime);
@@ -8321,13 +8342,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!Number.isInteger(days)) { bpsToast("Every (days) must be a whole number."); renderSurvey(); return; }
         surveyScheduleSend({ action: "schedule", every_days: days });
     });
+    // Against what the card shows: a pair still on its way counts as there.
+    const surveyScheduleWindowCheck = () => surveyScheduleWindowBody(surveySchedStart.value,
+        surveySchedEnd.value, surveyScheduleShown(surveyStatus && surveyStatus.schedule, surveySchedPending));
     const surveyScheduleWindowSend = () => {
-        const body = surveyScheduleWindowBody(surveySchedStart.value, surveySchedEnd.value,
-                                              surveyStatus && surveyStatus.schedule);
+        const body = surveyScheduleWindowCheck();
         if (!body) return;
         if (body.error) { bpsToast(body.error); renderSurvey(); return; }
-        surveySchedSending = { start: body.start, end: body.end };
-        surveyScheduleSend(body).finally(() => { surveySchedSending = null; renderSurvey(); });
+        surveyScheduleSend(body);
     };
     [surveySchedStart, surveySchedEnd].forEach(el => {
         el.addEventListener("blur", (ev) => {
@@ -8335,8 +8357,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                 surveyScheduleWindowSend();
             }
         });
-        // Enter leaves the field, and leaving sends: once, either way.
-        el.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); el.blur(); } });
+        // Enter leaves the field, and leaving sends: once, either way. A pair
+        // that isn't whole yet stays as typed, with the field, to finish.
+        el.addEventListener("keydown", (ev) => {
+            if (ev.key !== "Enter") return;
+            ev.preventDefault();
+            const body = surveyScheduleWindowCheck();
+            if (body && body.error) { bpsToast(body.error); return; }
+            el.blur();
+        });
     });
     surveyCalibUndoBtn.addEventListener("click", async () => {
         const ok = await bpsConfirm("Put back the receivers' corrections and the tag's trim from "

@@ -212,9 +212,9 @@ def test_an_automation_plans_new_spots_once_a_run_drove_the_plan(tmp_path, monke
         planned = []
         real_plan = survey.SurveyManager._act_plan
 
-        async def spy(self, body, context):
+        async def spy(self, body, context, **kw):
             planned.append(dict(body))
-            return await real_plan(self, body, context)
+            return await real_plan(self, body, context, **kw)
         monkeypatch.setattr(survey.SurveyManager, "_act_plan", spy)
         await _service(env, "start_survey", max_spots=1, dwell=60)
         assert planned == [{"spacing": 2.0, "per_room": 1, "edge_margin": first["options"]["edge_margin"],
@@ -405,8 +405,8 @@ def test_a_stop_during_the_new_plan_calls_the_start_off(tmp_path, monkeypatch):
         real_plan = survey.SurveyManager._act_plan
         for call_off in ("stop", "reload"):
             env.mgr.data["runs"][0]["started"] = env.mgr.data["plan"]["created"] + 1    # driven again
-            async def plan_then(self, body, context):
-                await real_plan(self, body, context)
+            async def plan_then(self, body, context, **kw):
+                await real_plan(self, body, context, **kw)
                 if call_off == "stop":
                     await _service(env, "stop_survey")
                 else:
@@ -424,7 +424,7 @@ def test_a_stop_during_the_new_plan_calls_the_start_off(tmp_path, monkeypatch):
     asyncio.run(main())
 
 
-def test_a_refused_start_leaves_the_plan_as_it_was(tmp_path, monkeypatch):
+def test_a_refused_start_keeps_the_plan_it_made_from_the_dock(tmp_path, monkeypatch):
     async def main():
         env = Env(tmp_path, monkeypatch)
         await env.setup()
@@ -436,9 +436,9 @@ def test_a_refused_start_leaves_the_plan_as_it_was(tmp_path, monkeypatch):
         planned = []
         real_plan = survey.SurveyManager._act_plan
 
-        async def spy(self, body, context):
+        async def spy(self, body, context, **kw):
             planned.append(body)
-            return await real_plan(self, body, context)
+            return await real_plan(self, body, context, **kw)
         monkeypatch.setattr(survey.SurveyManager, "_act_plan", spy)
         # A bad value: nothing is planned at all.
         for bad, words in (({"dwell": 30}, "dwell must be between"),
@@ -467,6 +467,12 @@ def test_a_refused_start_leaves_the_plan_as_it_was(tmp_path, monkeypatch):
             assert "Not starting" in str(err.value)
         assert len(planned) == 1 and env.mgr.data["plan"]["dock_mm"] is not None
         assert env.mgr.data["plan"]["created"] != before[0]["created"]
+        # The place switched off stays off: a new spot within a metre of it.
+        old = next(t for t in before[0]["targets"] if t["label"] == label)
+        scale = bps.get_bps_data(env.hass)["floor"][0]["scale"]
+        near = sorted(t["label"] for t in env.mgr.data["plan"]["targets"]
+                      if math.hypot(t["px"][0] - old["px"][0], t["px"][1] - old["px"][1]) / scale <= 1.0)
+        assert near and sorted(env.mgr.data["disabled_spots"]) == near, (near, env.mgr.data["disabled_spots"])
         env.world.battery = 90.0
         env.world.publish_states()
         env.world.advance(5)
@@ -537,9 +543,9 @@ def test_the_plans_settings_outlive_the_plan(tmp_path, monkeypatch):
         planned = []
         real_plan = survey.SurveyManager._act_plan
 
-        async def spy(self, body, context):
+        async def spy(self, body, context, **kw):
             planned.append(dict(body))
-            return await real_plan(self, body, context)
+            return await real_plan(self, body, context, **kw)
         monkeypatch.setattr(survey.SurveyManager, "_act_plan", spy)
         env.world.advance(5)
         await _service(env, "start_survey", max_spots=1, dwell=60)
@@ -637,12 +643,12 @@ def test_the_schedule_card(tmp_path):
     if NODE is None:
         pytest.skip("node not installed")
     js = (_fn("surveyNum") + _fn("surveyScheduleText") + _fn("surveyScheduleWindowBody")
-          + _fn("surveyScheduleLeavesPair") + _fn("renderSurveySchedule") + r"""
+          + _fn("surveyScheduleLeavesPair") + _fn("surveyScheduleShown") + _fn("renderSurveySchedule") + r"""
 const el = () => ({ value: "", disabled: false, checked: false, textContent: "", max: "" });
 const surveySchedOn = el(), surveySchedDays = el(), surveySchedStart = el(), surveySchedEnd = el(),
       surveySchedStatus = el();
 const document = { activeElement: null };
-let surveyBusy = "", surveySchedSending = null;
+let surveyBusy = "", surveySchedPending = null;
 const surveyFmtTime = (t, d, tz) => `T${t}@${tz}`;
 const sc = { enabled: true, every_days: 7, start: "10:00", end: "16:00", look_min: 15, days_max: 30,
              day: ["07:00", "22:00"], tz: "America/Toronto",
@@ -658,14 +664,13 @@ document.activeElement = surveySchedStart;          // typing From, Until alread
 renderSurveySchedule({ is_admin: true, schedule: sc });
 out.typing = view();
 document.activeElement = null;
-surveyBusy = "plan";
+surveyBusy = "plan";                             // another action: the card stays open
 renderSurveySchedule({ is_admin: true, schedule: sc });
 out.busy = view();
-surveyBusy = "schedule";                         // its own send: open, showing the pair on its way
-surveySchedSending = { start: "08:00", end: "12:00" };
+surveySchedPending = { start: "08:00", end: "12:00", enabled: false, every_days: 3 };   // still on their way
 renderSurveySchedule({ is_admin: true, schedule: sc });
 out.sending = view();
-surveySchedSending = null;
+surveySchedPending = null;
 surveyBusy = "";
 renderSurveySchedule({ is_admin: false, schedule: sc });
 out.viewer = view();
@@ -688,34 +693,58 @@ console.log(JSON.stringify(out));
     assert admin["text"].endswith("Last try T5@America/Toronto: Not starting: the robot isn't docked.")
     # Both ends of the window keep what's typed while either has focus.
     assert (out["typing"]["start"], out["typing"]["end"]) == ("11:3", "18:00") and out["typing"]["days"] == "7"
-    assert out["busy"]["dis"] == [True] * 4 and out["viewer"]["dis"] == [True] * 4
-    assert out["sending"]["dis"] == [False] * 4
-    assert (out["sending"]["start"], out["sending"]["end"]) == ("08:00", "12:00")
+    assert out["busy"]["dis"] == [False] * 4 and out["viewer"]["dis"] == [True] * 4
+    sending = out["sending"]
+    assert sending["dis"] == [False] * 4 and (sending["start"], sending["end"]) == ("08:00", "12:00")
+    assert sending["on"] is False and sending["days"] == "3"
     assert out["old"]["dis"] == [True] * 4 and out["old"]["text"] == ""
     assert "not before 07:00 or after 22:00 as runs don't start at night" in out["night"]
     assert out["bodies"] == [None, {"action": "schedule", "start": "11:00", "end": "18:00"},
                              {"error": "From and Until need a time of day each."}, None]
 
 
-def test_a_plan_with_no_dock_goes_back_however_the_start_ends(tmp_path, monkeypatch):
+def test_a_docked_robot_that_cant_be_read_plans_nothing(tmp_path, monkeypatch):
     async def main():
         env = Env(tmp_path, monkeypatch)
         await env.setup()
         await _driven(env)
-        real_plan = survey.SurveyManager._act_plan
+        before = copy.deepcopy(env.mgr.data["plan"])
+        planned, saves = [], []
+        real_plan, real_save = survey.SurveyManager._act_plan, env.mgr._save
 
-        async def no_dock(self, body, context):
-            await real_plan(self, body, context)
-            self.data["plan"]["dock_mm"] = None          # its position read failed
-        monkeypatch.setattr(survey.SurveyManager, "_act_plan", no_dock)
-        for ending in (survey.SurveyError("Not starting: x"), asyncio.CancelledError()):
-            async def start(self, body, context, unattended=False):
-                raise ending
-            monkeypatch.setattr(survey.SurveyManager, "_act_start", start)
-            before = copy.deepcopy(env.mgr.data["plan"])
-            with pytest.raises((HomeAssistantError, asyncio.CancelledError)):
+        async def spy(self, body, context, **kw):
+            planned.append(body)
+            return await real_plan(self, body, context, **kw)
+
+        async def counting():
+            saves.append(1)
+            await real_save()
+
+        async def unread(link, when, **kw):
+            raise survey.core.PositionUnread("Something went wrong creating the map")
+        monkeypatch.setattr(survey.SurveyManager, "_act_plan", spy)
+        monkeypatch.setattr(env.mgr, "_save", counting)
+        monkeypatch.setattr(survey.core, "_read_position", unread)
+        for _ in range(3):          # look after look, through the outage
+            with pytest.raises(HomeAssistantError) as err:
                 await _service(env, "start_survey", max_spots=1, dwell=60)
-            assert env.mgr.data["plan"] == before and env.stored()["plan"]["created"] == before["created"]
+            assert "Not starting: couldn't read where the docked robot is: Something went wrong" \
+                in str(err.value)
+        assert planned == [] and saves == [] and env.mgr.data["plan"] == before
+    asyncio.run(main())
+
+
+def test_a_robot_with_no_status_is_refused_in_preflights_words(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        status_entity = env.mgr._make_link(env.mgr.effective_settings()["vacuum"], None).entities["status"]
+        env.hass.states._states.pop(status_entity)          # renamed away, or disabled
+        with pytest.raises(HomeAssistantError) as err:
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert f"{status_entity} doesn't exist: is this a Roborock" in str(err.value)
+        assert "None" not in str(err.value)
     asyncio.run(main())
 
 
@@ -732,8 +761,8 @@ def test_a_stop_while_the_schedule_starts_holds_it_until_its_next_turn(tmp_path,
         real_plan = survey.SurveyManager._act_plan
         calls = []
 
-        async def plan_then_stop(self, body, context):
-            await real_plan(self, body, context)
+        async def plan_then_stop(self, body, context, **kw):
+            await real_plan(self, body, context, **kw)
             calls.append(1)
             await self._act_stop({}, None, by="an automation (bps.stop_survey)")
         monkeypatch.setattr(survey.SurveyManager, "_act_plan", plan_then_stop)
@@ -767,3 +796,64 @@ def test_the_week_the_clocks_go_back_is_no_day_early():
     last = datetime.datetime(2026, 10, 31, 7, 0, tzinfo=tz).timestamp()
     assert not survey.schedule_due(every2, datetime.datetime(2026, 11, 1, 21, 0, tzinfo=tz), last)
     assert survey.schedule_due(every2, datetime.datetime(2026, 11, 2, 7, 0, tzinfo=tz), last)
+
+
+
+def test_the_schedule_cards_sends_go_in_turn_and_show_till_the_last(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = (_fn("surveyNum") + _fn("surveyScheduleText") + _fn("surveyScheduleWindowBody")
+          + _fn("surveyScheduleShown") + _fn("surveyScheduleSend") + _fn("renderSurveySchedule") + r"""
+const el = () => ({ value: "", disabled: false, checked: false, textContent: "", max: "" });
+const surveySchedOn = el(), surveySchedDays = el(), surveySchedStart = el(), surveySchedEnd = el(),
+      surveySchedStatus = el();
+const document = { activeElement: null };
+let surveyBusy = "plan";                    // another action out: no send of the card's is dropped
+let surveySchedChain = Promise.resolve(), surveySchedPending = null, surveySchedSeq = 0;
+const surveyFmtTime = () => "";
+let server = { enabled: true, every_days: 7, start: "10:00", end: "16:00", look_min: 15, days_max: 30 };
+let surveyStatus = { is_admin: true, schedule: server };
+const sent = [], answers = [], toasts = [];
+const surveyRequest = (body) => { sent.push(body); return new Promise((ok, no) => answers.push({ body, ok, no })); };
+const surveyApply = (st) => { surveyStatus = st; };
+const bpsToast = (m) => toasts.push(m);
+const renderSurvey = () => renderSurveySchedule(surveyStatus);
+const view = () => ({ on: surveySchedOn.checked, start: surveySchedStart.value, end: surveySchedEnd.value });
+const answer = async (i, fail) => {
+  const a = answers[i];
+  if (fail) a.no(new Error("Robot survey: refused"));
+  else { server = Object.assign({}, server, a.body); delete server.action;
+         a.ok({ state: "idle", is_admin: true, schedule: server }); }
+  for (let k = 0; k < 5; k++) await Promise.resolve();
+  await new Promise(r => setTimeout(r, 0));
+};
+(async () => {
+  const out = {};
+  surveyScheduleSend({ action: "schedule", start: "08:00", end: "16:00" });
+  surveyScheduleSend({ action: "schedule", enabled: false });
+  await new Promise(r => setTimeout(r, 0));
+  renderSurvey();
+  out.firstOut = { sent: sent.length, view: view() };          // one out, one waiting
+  // Typed back to the server's own pair while the first is out: that's a change.
+  out.back = surveyScheduleWindowBody("10:00", "16:00", surveyScheduleShown(surveyStatus.schedule, surveySchedPending));
+  out.same = surveyScheduleWindowBody("08:00", "16:00", surveyScheduleShown(surveyStatus.schedule, surveySchedPending));
+  await answer(0);
+  out.firstAnswered = { sent: sent.length, view: view(), pending: surveySchedPending };
+  await answer(1, true);                                        // the last one refused
+  out.lastAnswered = { view: view(), pending: surveySchedPending, toasts };
+  console.log(JSON.stringify(out));
+})();
+""")
+    out = _node(tmp_path, js)
+    assert out["firstOut"]["sent"] == 1
+    assert out["firstOut"]["view"] == {"on": False, "start": "08:00", "end": "16:00"}
+    assert out["back"] == {"action": "schedule", "start": "10:00", "end": "16:00"} and out["same"] is None
+    # The first answered: the second goes, and both still show.
+    assert out["firstAnswered"]["sent"] == 2
+    assert out["firstAnswered"]["view"] == {"on": False, "start": "08:00", "end": "16:00"}
+    assert out["firstAnswered"]["pending"] is not None
+    # The last answered (refused): the server's own values, and why.
+    assert out["lastAnswered"]["pending"] is None
+    assert out["lastAnswered"]["view"] == {"on": True, "start": "08:00", "end": "16:00"}
+    assert out["lastAnswered"]["toasts"] == ["Robot survey: refused"]

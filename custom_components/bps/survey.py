@@ -1720,7 +1720,11 @@ class SurveyManager:
         await self._reregister()
         return None
 
-    async def _act_plan(self, body, context):
+    async def _act_plan(self, body, context, dock_mm=None, keep_off_px=()):
+        """A new plan. dock_mm: the docked robot's position, read by the
+        caller (else read here, when it's docked). keep_off_px: places
+        switched off in the plan before (floor-plan pixels): a spot within
+        SURVEY_NEW_SPOT_M of one starts switched off."""
         self._refuse_while_running()
         reg = self.data["registration"]
         if not reg:
@@ -1744,9 +1748,8 @@ class SurveyManager:
             raise SurveyError("The robot's map doesn't match the lined-up map any more ("
                               + ("no rooms in common" if drift is None else f"rooms moved {drift:.2f} m")
                               + "): line it up again.")
-        dock_mm = None
         vacuum = self.effective_settings()["vacuum"]
-        if vacuum:
+        if dock_mm is None and vacuum:
             # The tour starts at the dock when the robot is on it; otherwise
             # it is ordered from the first spot, as the CLI does without --robot.
             link = self._make_link(vacuum, context)
@@ -1767,8 +1770,11 @@ class SurveyManager:
         # plans again with them (new spots on) once a run has driven this one.
         plan["options"] = {"spacing": spacing, "per_room": per_room, "edge_margin": edge_margin,
                            "new_spots": _flag(body, "new_spots")}
+        off = [t["label"] for t in plan["targets"]
+               if any(math.hypot(t["px"][0] - x, t["px"][1] - y) / info["scale"] <= core.SURVEY_NEW_SPOT_M
+                      for x, y in keep_off_px)]
         # Also kept apart: they outlive the plan (a pin or a map switch drops it).
-        self.data.update(plan=plan, disabled_spots=[], plan_options=_plan_options(plan["options"]))
+        self.data.update(plan=plan, disabled_spots=off, plan_options=_plan_options(plan["options"]))
         await self._save()
 
     def _plan_driven(self):
@@ -1796,9 +1802,11 @@ class SurveyManager:
         """A run nobody started from the panel: an automation's
         bps.start_survey or the schedule. Plans again first (with the last
         plan's settings and new spots) when there is no plan or a run has
-        driven it, unless body's new_plan is false; then starts as the panel's
-        Start does, with every check it makes. A start that's refused leaves
-        the plan as it was. Raises SurveyError with why not."""
+        driven it, unless body's new_plan is false: from the dock only, and
+        with the places switched off before still off. Then starts as the
+        panel's Start does, with every check it makes. A start refused after
+        that keeps the new plan, so the next one doesn't plan again. Raises
+        SurveyError with why not."""
         new_plan = body.get("new_plan", True)
         if not isinstance(new_plan, bool):
             raise SurveyError("new_plan must be true or false")
@@ -1821,42 +1829,38 @@ class SurveyManager:
             if self._moved(self.effective_settings()):
                 self._clear_line_up()
                 await self._save()
-            before = None
-            try:
-                if new_plan and self.data["registration"] and (not self.data["plan"] or self._plan_driven()):
-                    # Planned from the dock or not at all: a plan made with the
-                    # robot away has no dock to start from, and a robot out
-                    # cleaning would be planned for at every look.
-                    await self._refuse_off_dock(context, unattended=True)
-                    before = copy.deepcopy((self.data["plan"], self.data["disabled_spots"]))
-                    options = _plan_options((self.data["plan"] or {}).get("options")) \
-                        or self.data["plan_options"] or {}
-                    await self._act_plan({**options, "new_spots": True}, context)
-                # Nothing between this and the Start's own look takes a turn.
-                self._refuse_if_called_off(epoch)
-                await self._act_start(start_body, context, unattended=True)
-            except BaseException:
-                if before is not None and not self.active and not (self.data["plan"] or {}).get("dock_mm"):
-                    # Its new plan has no dock after all (the position read
-                    # failed): the old one comes back, and the next start plans again.
-                    self.data["plan"], self.data["disabled_spots"] = before
-                    try:
-                        await asyncio.shield(self._save())
-                    except Exception:  # noqa: BLE001 - best effort, as the run's own undo
-                        pass
-                raise
+            vacuum = self.effective_settings()["vacuum"]
+            if new_plan and vacuum and self.data["registration"] \
+                    and (not self.data["plan"] or self._plan_driven()):
+                # Planned from the dock or not at all, and nothing planned
+                # until its position is read: a robot out cleaning, or a map
+                # fetch that fails for an hour, costs each look a read, not a
+                # planner run and a save.
+                dock_mm = await self._dock_for_plan(vacuum, context)
+                plan = self.data["plan"] or {}
+                off = set(self.data["disabled_spots"])
+                keep_off = [t["px"] for t in plan.get("targets") or []
+                            if t.get("label") in off and _xy(t.get("px"))]
+                options = _plan_options(plan.get("options")) or self.data["plan_options"] or {}
+                await self._act_plan({**options, "new_spots": True}, context, dock_mm=dock_mm,
+                                     keep_off_px=keep_off)
+            # Nothing between this and the Start's own look takes a turn.
+            self._refuse_if_called_off(epoch)
+            await self._act_start(start_body, context, unattended=True)
             if self.run is not None:
                 self._say(self.run, f"started by {started_by}")
 
-    async def _refuse_off_dock(self, context, unattended=False):
-        """Not starting with the robot off its dock, in preflight's words."""
-        vacuum = self.effective_settings()["vacuum"]
-        if not vacuum:
-            return
-        status = await self._make_link(vacuum, context).state("status")
-        if status not in core.ROBOT_DOCKED:
-            problem = core.robot_not_docked(status)
+    async def _dock_for_plan(self, vacuum, context):
+        """Where the docked robot is, in its millimetres, or SurveyError in
+        preflight's words when it isn't on its dock or can't be read."""
+        link = self._make_link(vacuum, context)
+        problem = core.robot_dock_problem(await link.state("status"), link.entities["status"])
+        if problem:
             raise SurveyError(f"Not starting: {problem}", problems=[problem])
+        try:
+            return list(await core._read_position(link, "planning", budget_s=START_READ_BUDGET_S))
+        except Exception as e:  # noqa: BLE001
+            raise SurveyError(f"Not starting: couldn't read where the docked robot is: {e}") from e
 
     def _earlier_stops(self, floor):
         """Where the robot stood at the kept stops of the runs the panel lists
