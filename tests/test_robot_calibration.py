@@ -1819,7 +1819,7 @@ def test_a_respelled_floor_with_nothing_kept_gets_its_first_run(tmp_path):
         await robot.async_match_floor_names(bps.get_bps_data(hass))      # and looks again
         await robot.async_add(make_evidence(), "r1")                     # the run ends: its stops say "Home"
         task = robot.spawn_check("Home", "after run r1")
-        assert robot.is_checking("home ") and not robot.is_checking("Home")
+        assert robot.is_checking("home ") and robot.is_checking("Home")      # one floor
         await task
         assert set(robot.data["last"]) == {"home "}
         assert robot.data["last"]["home "]["reason"] == "after run r1"
@@ -1842,7 +1842,7 @@ def test_a_check_asked_for_by_another_spelling_counts_as_the_layouts(tmp_path, m
             return await real(floor_name, reason, apply)
         monkeypatch.setattr(robot, "_check_locked", spy)
         report = await robot.async_check("Home", "test")
-        assert seen == [("home ", True, False)] and not robot.is_checking()
+        assert seen == [("Home", True, True)] and not robot.is_checking()     # resolved inside
         assert report["floor"] == "home " and report["decision"] == "applied"
     asyncio.run(main())
 
@@ -1959,8 +1959,11 @@ def test_a_respelling_while_a_check_waits_its_turn_is_caught(tmp_path):
         task = asyncio.ensure_future(robot.async_check("Home", "test"))
         await asyncio.sleep(0)
         await bps.save_bps_data(hass, _spelled_layout())
+        await robot.async_match_floor_names(bps.get_bps_data(hass))     # the panel looks
+        assert robot.view("home ")["checking"] is True and robot.is_checking("HOME")
         robot._check_lock.release()
         report = await task
         assert report["floor"] == "home " and report["decision"] == "applied"
         assert set(robot.data["last"]) == {"home "}
+        assert not robot.is_checking() and robot._pending == {}
     asyncio.run(main())

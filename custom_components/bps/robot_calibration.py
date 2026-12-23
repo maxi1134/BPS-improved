@@ -855,7 +855,8 @@ def _layout_floor_names(layout):
 
 def _spelled(names, floor_name):
     """A floor name as the layout spells it: BPS tells floors apart by name,
-    case and spaces aside (the panel never makes two that differ only so).
+    ignoring case and spaces at either end (the panel never makes two that
+    differ only so).
     The name itself when the layout has it, or has no one floor it could be."""
     if not isinstance(floor_name, str) or floor_name in names:
         return floor_name
@@ -876,17 +877,20 @@ class RobotCalibration:
         self.tasks = set()
 
     def is_checking(self, floor_name=None):
-        """A check is asked for or running (on this floor, or on any)."""
+        """A check is asked for or running (on this floor, or on any). Kept
+        by the name as BPS compares it, so a floor spelled another way while
+        its check waits still says so."""
         if floor_name is None:
             return any(self._pending.values())
-        return self._pending.get(floor_name, 0) > 0
+        return self._pending.get(_normalize(floor_name), 0) > 0
 
     def _mark(self, floor_name, step):
-        left = self._pending.get(floor_name, 0) + step
+        key = _normalize(floor_name)
+        left = self._pending.get(key, 0) + step
         if left > 0:
-            self._pending[floor_name] = left
+            self._pending[key] = left
         else:
-            self._pending.pop(floor_name, None)
+            self._pending.pop(key, None)
 
     async def async_ensure_loaded(self):
         if self.data is not None:
@@ -1036,7 +1040,6 @@ class RobotCalibration:
         """A check in the background (after a run, after auto-calibration's
         first solve): nothing waits on it, and it never raises. It counts as
         checking from now, so the status answering the request already says so."""
-        floor_name = self.resolve_floor(floor_name)
         self._mark(floor_name, 1)
         task = self.hass.async_create_background_task(
             self._safe_check(floor_name, reason), "bps robot calibration check")
@@ -1055,7 +1058,6 @@ class RobotCalibration:
             self._mark(floor_name, -1)
 
     async def async_check(self, floor_name, reason, apply=True):
-        floor_name = self.resolve_floor(floor_name)
         self._mark(floor_name, 1)
         try:
             await self.async_ensure_loaded()
