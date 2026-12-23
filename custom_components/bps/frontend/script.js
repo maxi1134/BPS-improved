@@ -6482,6 +6482,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     const SURVEY_ERROR_RED_M = 2;
 
     let surveyStatus = null;       // last status from GET or any POST
+    let surveySchedChain = Promise.resolve();   // the schedule card's sends, in turn
+    let surveySchedSending = null;     // the From/Until pair on its way
     let surveyError = "";          // why the last poll failed (shown in the notice)
     let surveySeq = 0;             // bumped per poll AND per applied POST: drops stale polls
     let surveyTimer = null;
@@ -7896,17 +7898,27 @@ document.addEventListener('DOMContentLoaded', async () => {
         return next !== startEl && next !== endEl;
     }
 
+    // The card's own sends go one after another, and its fields stay open
+    // while one is out: a click that blurs From or Until, and so sends them,
+    // isn't lost on a field disabled under it.
+    function surveyScheduleSend(body) {
+        surveySchedChain = surveySchedChain.then(() => surveyAction(body), () => surveyAction(body));
+        return surveySchedChain;
+    }
+
     function renderSurveySchedule(st) {
         const sc = st.schedule || null;
-        const can = !!st.is_admin && !surveyBusy && !!sc;
+        const can = !!st.is_admin && (!surveyBusy || surveyBusy === "schedule") && !!sc;
         surveySchedOn.checked = !!(sc && sc.enabled);
         // A field being typed in keeps what's typed until it's sent; From and
         // Until are sent as a pair, so both keep theirs while either has focus.
         const inPair = document.activeElement === surveySchedStart || document.activeElement === surveySchedEnd;
         const put = (el, value, keep) => { if (!keep && document.activeElement !== el) el.value = value; };
         put(surveySchedDays, sc ? String(sc.every_days) : "");
-        put(surveySchedStart, sc ? sc.start : "", inPair);
-        put(surveySchedEnd, sc ? sc.end : "", inPair);
+        // While a pair is on its way, the fields show it, not the old one.
+        const pair = surveySchedSending || (sc ? { start: sc.start, end: sc.end } : { start: "", end: "" });
+        put(surveySchedStart, pair.start, inPair);
+        put(surveySchedEnd, pair.end, inPair);
         if (sc && surveyNum(sc.days_max)) surveySchedDays.max = String(sc.days_max);
         [surveySchedOn, surveySchedDays, surveySchedStart, surveySchedEnd].forEach(el => { el.disabled = !can; });
         surveySchedStatus.textContent = surveyScheduleText(sc, surveyFmtTime);
@@ -8302,19 +8314,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
     surveyCalibCheckBtn.addEventListener("click", () => surveyAction({ action: "calibrate_check" }));
     surveySchedOn.addEventListener("change", () => {
-        surveyAction({ action: "schedule", enabled: surveySchedOn.checked });
+        surveyScheduleSend({ action: "schedule", enabled: surveySchedOn.checked });
     });
     surveySchedDays.addEventListener("change", () => {
         const days = Number(surveySchedDays.value);
         if (!Number.isInteger(days)) { bpsToast("Every (days) must be a whole number."); renderSurvey(); return; }
-        surveyAction({ action: "schedule", every_days: days });
+        surveyScheduleSend({ action: "schedule", every_days: days });
     });
     const surveyScheduleWindowSend = () => {
         const body = surveyScheduleWindowBody(surveySchedStart.value, surveySchedEnd.value,
                                               surveyStatus && surveyStatus.schedule);
         if (!body) return;
         if (body.error) { bpsToast(body.error); renderSurvey(); return; }
-        surveyAction(body);
+        surveySchedSending = { start: body.start, end: body.end };
+        surveyScheduleSend(body).finally(() => { surveySchedSending = null; renderSurvey(); });
     };
     [surveySchedStart, surveySchedEnd].forEach(el => {
         el.addEventListener("blur", (ev) => {
@@ -8322,7 +8335,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 surveyScheduleWindowSend();
             }
         });
-        el.addEventListener("keydown", (ev) => { if (ev.key === "Enter") surveyScheduleWindowSend(); });
+        // Enter leaves the field, and leaving sends: once, either way.
+        el.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); el.blur(); } });
     });
     surveyCalibUndoBtn.addEventListener("click", async () => {
         const ok = await bpsConfirm("Put back the receivers' corrections and the tag's trim from "

@@ -1575,6 +1575,11 @@ class PositionUnread(Exception):
     SURVEY_READ_BUDGET_S. Costs the spot it happened at, not the survey."""
 
 
+def robot_not_docked(status):
+    """Preflight's words for a robot that isn't on its dock."""
+    return f"the robot must start on its dock, charging (it's '{status}')"
+
+
 def registration_fingerprint(reg):
     """Identifies a registration, so a plan can't be driven with another."""
     return hashlib.sha1(json.dumps([reg.get("floor"), reg.get("a"), reg.get("b"),
@@ -2570,7 +2575,7 @@ async def survey_preflight(link, opts, layout, reg, rooms, plan, now_local):
         problems.append(f"{link.entities['status']} doesn't exist: is this a Roborock on "
                         "Home Assistant's own Roborock integration?")
     elif status not in ROBOT_DOCKED:
-        problems.append(f"the robot must start on its dock, charging (it's '{status}')")
+        problems.append(robot_not_docked(status))
     err = await link.state("error")
     if err is None:
         problems.append(f"{link.entities['error']} doesn't exist; can't tell if the robot is in error")

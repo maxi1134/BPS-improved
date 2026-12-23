@@ -1107,13 +1107,20 @@ SCHEDULE_DAY_END_MIN = core.NIGHT_START_H * 60
 SCHEDULE_MIN_WINDOW_MIN = 2 * SCHEDULE_LOOK_S // 60
 # Since the last run, at least every_days days less this: a weekly run that
 # started at 10:40 may start at 10:00 a week on. Never more than the day
-# outside the window, so no window starts twice in a day, or a day early.
+# outside the window less an hour (the night the clocks go back is an hour
+# longer), so no window starts twice in a day, or a day early.
 SCHEDULE_SLACK_S = 12 * 3600
+SCHEDULE_DST_S = 3600
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 # Who starts a run when it isn't the panel, for its log.
-STARTED_BY_ACTION = "an automation (bps.start_survey)"
 STARTED_BY_SCHEDULE = "the schedule"
-STOPPED_BY_ACTION = "an automation (bps.stop_survey)"
+
+
+def _by_action(context, service):
+    """Who called one of BPS's actions, for a run's log: a call made for a
+    user (a dashboard button, a script) or an automation's (no user)."""
+    who = "a user" if getattr(context, "user_id", None) else "an automation"
+    return f"{who} ({service})"
 
 
 def _default_schedule():
@@ -1190,7 +1197,7 @@ def schedule_due(schedule, now_local, last_started):
         return False
     if last_started is None:
         return True
-    slack = min(SCHEDULE_SLACK_S, 86400 - (hi - lo) * 60)
+    slack = min(SCHEDULE_SLACK_S, 86400 - (hi - lo) * 60 - SCHEDULE_DST_S)
     return now_local.timestamp() - last_started >= schedule["every_days"] * 86400 - slack
 
 
@@ -1779,7 +1786,9 @@ class SurveyManager:
         counts too: a run deleted from the list doesn't make it due again."""
         times = [r["started"] for r in self.data["runs"] if _is_num(r.get("started"))]
         last = self.data["schedule_last"] or {}
-        if last.get("run") and _is_num(last.get("at")):
+        # A scheduled start a Stop called off counts as one: the schedule
+        # doesn't try again with the robot told not to.
+        if (last.get("run") or last.get("stopped")) and _is_num(last.get("at")):
             times.append(last["at"])
         return max(times) if times else None
 
@@ -1813,24 +1822,40 @@ class SurveyManager:
                 self._clear_line_up()
                 await self._save()
             before = None
-            if new_plan and self.data["registration"] and (not self.data["plan"] or self._plan_driven()):
-                before = copy.deepcopy((self.data["plan"], self.data["disabled_spots"]))
-                options = _plan_options((self.data["plan"] or {}).get("options")) \
-                    or self.data["plan_options"] or {}
-                await self._act_plan({**options, "new_spots": True}, context)
             try:
+                if new_plan and self.data["registration"] and (not self.data["plan"] or self._plan_driven()):
+                    # Planned from the dock or not at all: a plan made with the
+                    # robot away has no dock to start from, and a robot out
+                    # cleaning would be planned for at every look.
+                    await self._refuse_off_dock(context, unattended=True)
+                    before = copy.deepcopy((self.data["plan"], self.data["disabled_spots"]))
+                    options = _plan_options((self.data["plan"] or {}).get("options")) \
+                        or self.data["plan_options"] or {}
+                    await self._act_plan({**options, "new_spots": True}, context)
                 self._refuse_if_called_off(epoch)
                 await self._act_start(start_body, context, epoch=epoch, unattended=True)
-            except SurveyError:
-                if before is not None and not self.active:
-                    # Planned for a start that didn't happen (the robot off
-                    # its dock, say: a plan made then has no dock to start
-                    # from): the next one plans again.
+            except BaseException:
+                if before is not None and not self.active and not (self.data["plan"] or {}).get("dock_mm"):
+                    # Its new plan has no dock after all (the position read
+                    # failed): the old one comes back, and the next start plans again.
                     self.data["plan"], self.data["disabled_spots"] = before
-                    await self._save()
+                    try:
+                        await asyncio.shield(self._save())
+                    except Exception:  # noqa: BLE001 - best effort, as the run's own undo
+                        pass
                 raise
             if self.run is not None:
                 self._say(self.run, f"started by {started_by}")
+
+    async def _refuse_off_dock(self, context, unattended=False):
+        """Not starting with the robot off its dock, in preflight's words."""
+        vacuum = self.effective_settings()["vacuum"]
+        if not vacuum:
+            return
+        status = await self._make_link(vacuum, context).state("status")
+        if status not in core.ROBOT_DOCKED:
+            problem = core.robot_not_docked(status)
+            raise SurveyError(f"Not starting: {problem}", problems=[problem])
 
     def _earlier_stops(self, floor):
         """Where the robot stood at the kept stops of the runs the panel lists
@@ -1920,7 +1945,11 @@ class SurveyManager:
             await self.async_start_unattended({}, None, STARTED_BY_SCHEDULE)
         except SurveyError as e:
             last = {"at": now.timestamp(), "run": None, "why": str(e)}
-            _LOGGER.info("Robot survey schedule: not starting now: %s", e)
+            if self._stop_pending:
+                # Stopped while starting: as a run stopped once it had
+                # started, it waits for its next turn.
+                last.update(stopped=True, why="Stopped while starting: it waits for its next turn.")
+            _LOGGER.info("Robot survey schedule: not starting now: %s", last["why"])
         else:
             last = {"at": now.timestamp(), "run": (self.run or {}).get("id"), "why": None}
         before = self.data["schedule_last"] or {}
@@ -2653,14 +2682,15 @@ def _register_services(hass):
         manager = get_survey_manager(hass)
         await manager.async_ensure_loaded()
         try:
-            await manager.async_start_unattended(dict(call.data), call.context, STARTED_BY_ACTION)
+            await manager.async_start_unattended(dict(call.data), call.context,
+                                                 _by_action(call.context, "bps.start_survey"))
         except SurveyError as e:
             raise HomeAssistantError(f"Robot survey: {e}") from e
 
     async def stop(call):
         manager = get_survey_manager(hass)
         await manager.async_ensure_loaded()
-        await manager._act_stop({}, call.context, by=STOPPED_BY_ACTION)
+        await manager._act_stop({}, call.context, by=_by_action(call.context, "bps.stop_survey"))
 
     start_schema, stop_schema = _service_schemas()
     async_register_admin_service(hass, DOMAIN, "start_survey", start, schema=start_schema)

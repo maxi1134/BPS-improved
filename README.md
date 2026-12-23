@@ -1023,9 +1023,12 @@ Assistant starts.
 If a run has already driven the plan, BPS plans again first, with the
 [new spots](#4-plan-the-spots) planner and the last plan's settings (spacing,
 per room, edge margin; the planner's defaults until you've planned once in
-2.8.0). That way every run adds places the calibration hasn't seen. A start
-that's refused leaves the plan as it was. Then it drives every spot, and step 7
-takes it from there.
+2.8.0). That way every run adds places the calibration hasn't seen. It only
+plans with the robot on its dock, so a robot out cleaning isn't planned for at
+every look. Then it drives every spot, and step 7 takes it from there.
+
+A **Stop** while it's starting counts as a run it made: it waits for its next
+turn, same as a run you stop halfway.
 
 Prefer your own rules (only when nobody's home, say)? There are two actions
 for automations, schedule on or off:

@@ -74,7 +74,7 @@ def test_a_long_window_starts_once_a_day_and_never_a_day_early():
     assert not survey.schedule_due(daily, _at(20, 0), _at(7, 5).timestamp())
     assert survey.schedule_due(daily, _at(7, 0, day=24), _at(7, 5).timestamp())
     # Started late in the window: the next day still gets its run.
-    assert survey.schedule_due(daily, _at(13, 0, day=24), _at(21, 50).timestamp())
+    assert survey.schedule_due(daily, _at(14, 0, day=24), _at(21, 50).timestamp())
     # Weekly: never on the sixth day.
     weekly = _sched(every_days=7, start="07:00", end="22:00")
     last = _at(7, 0, day=16).timestamp()
@@ -404,6 +404,7 @@ def test_a_stop_during_the_new_plan_calls_the_start_off(tmp_path, monkeypatch):
         await _driven(env)
         real_plan = survey.SurveyManager._act_plan
         for call_off in ("stop", "reload"):
+            env.mgr.data["runs"][0]["started"] = env.mgr.data["plan"]["created"] + 1    # driven again
             async def plan_then(self, body, context):
                 await real_plan(self, body, context)
                 if call_off == "stop":
@@ -418,7 +419,8 @@ def test_a_stop_during_the_new_plan_calls_the_start_off(tmp_path, monkeypatch):
             assert "stopped while starting" in str(err.value), call_off
             sent = [c[1] for c in env.hass.services.calls[calls:]]
             assert not env.mgr.active and "set_vacuum_goto_position" not in sent, sent
-            assert env.mgr.data["plan"] == before        # and the plan it made is gone
+            # The plan it made stays: made from the dock, it's as good as any.
+            assert env.mgr.data["plan"]["created"] != before["created"] and env.mgr.data["plan"]["dock_mm"]
     asyncio.run(main())
 
 
@@ -446,20 +448,30 @@ def test_a_refused_start_leaves_the_plan_as_it_was(tmp_path, monkeypatch):
                 await _service(env, "start_survey", **bad)
             assert words in str(err.value)
         assert planned == []
-        # Off its dock: planned, refused, and the plan put back.
+        # Off its dock: refused before any plan, look after look.
         env.world.status = "idle"
         env.world.publish_states()
-        with pytest.raises(HomeAssistantError) as err:
-            await _service(env, "start_survey", max_spots=1, dwell=60)
-        assert "Not starting" in str(err.value) and len(planned) == 1
-        assert (env.mgr.data["plan"], env.mgr.data["disabled_spots"]) == before
-        assert env.stored()["plan"]["created"] == before[0]["created"]
-        # Docked again: it plans again, from the dock.
+        for _ in range(2):
+            with pytest.raises(HomeAssistantError) as err:
+                await _service(env, "start_survey", max_spots=1, dwell=60)
+            assert "Not starting: the robot must start on its dock" in str(err.value)
+        assert planned == [] and (env.mgr.data["plan"], env.mgr.data["disabled_spots"]) == before
+        # Docked, not charged enough: planned from the dock, refused, and the
+        # new plan stays; the next try doesn't plan again.
         env.world.status = "charging"
+        env.world.battery = 20.0
+        env.world.publish_states()
+        for _ in range(2):
+            with pytest.raises(HomeAssistantError) as err:
+                await _service(env, "start_survey", max_spots=1, dwell=60)
+            assert "Not starting" in str(err.value)
+        assert len(planned) == 1 and env.mgr.data["plan"]["dock_mm"] is not None
+        assert env.mgr.data["plan"]["created"] != before[0]["created"]
+        env.world.battery = 90.0
         env.world.publish_states()
         env.world.advance(5)
         await _service(env, "start_survey", max_spots=1, dwell=60)
-        assert len(planned) == 2 and env.mgr.active and env.mgr.data["plan"]["dock_mm"] is not None
+        assert len(planned) == 1 and env.mgr.active
         env.mgr.link.request_stop()
         await env.mgr.task
     asyncio.run(main())
@@ -501,9 +513,12 @@ def test_anyone_may_stop_but_only_an_admin_start(tmp_path, monkeypatch):
         assert not env.mgr.active
         await _service(env, "start_survey", user_id="u-admin", max_spots=1, dwell=60)
         assert env.mgr.active
+        run = env.mgr.run
         await _service(env, "stop_survey", user_id="u-user")
         await env.mgr.task
         assert env.stored()["runs"][0]["ended"].startswith("stopped")
+        said = [m["msg"] for m in run["log"]]
+        assert "started by a user (bps.start_survey)" in said and "stop asked for by a user (bps.stop_survey)" in said
     asyncio.run(main())
 
 
@@ -622,7 +637,7 @@ const el = () => ({ value: "", disabled: false, checked: false, textContent: "",
 const surveySchedOn = el(), surveySchedDays = el(), surveySchedStart = el(), surveySchedEnd = el(),
       surveySchedStatus = el();
 const document = { activeElement: null };
-let surveyBusy = "";
+let surveyBusy = "", surveySchedSending = null;
 const surveyFmtTime = (t, d, tz) => `T${t}@${tz}`;
 const sc = { enabled: true, every_days: 7, start: "10:00", end: "16:00", look_min: 15, days_max: 30,
              day: ["07:00", "22:00"], tz: "America/Toronto",
@@ -638,9 +653,14 @@ document.activeElement = surveySchedStart;          // typing From, Until alread
 renderSurveySchedule({ is_admin: true, schedule: sc });
 out.typing = view();
 document.activeElement = null;
-surveyBusy = "schedule";
+surveyBusy = "plan";
 renderSurveySchedule({ is_admin: true, schedule: sc });
 out.busy = view();
+surveyBusy = "schedule";                         // its own send: open, showing the pair on its way
+surveySchedSending = { start: "08:00", end: "12:00" };
+renderSurveySchedule({ is_admin: true, schedule: sc });
+out.sending = view();
+surveySchedSending = null;
 surveyBusy = "";
 renderSurveySchedule({ is_admin: false, schedule: sc });
 out.viewer = view();
@@ -664,7 +684,81 @@ console.log(JSON.stringify(out));
     # Both ends of the window keep what's typed while either has focus.
     assert (out["typing"]["start"], out["typing"]["end"]) == ("11:3", "18:00") and out["typing"]["days"] == "7"
     assert out["busy"]["dis"] == [True] * 4 and out["viewer"]["dis"] == [True] * 4
+    assert out["sending"]["dis"] == [False] * 4
+    assert (out["sending"]["start"], out["sending"]["end"]) == ("08:00", "12:00")
     assert out["old"]["dis"] == [True] * 4 and out["old"]["text"] == ""
     assert "not before 07:00 or after 22:00 as runs don't start at night" in out["night"]
     assert out["bodies"] == [None, {"action": "schedule", "start": "11:00", "end": "18:00"},
                              {"error": "From and Until need a time of day each."}, None]
+
+
+def test_a_plan_with_no_dock_goes_back_however_the_start_ends(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        real_plan = survey.SurveyManager._act_plan
+
+        async def no_dock(self, body, context):
+            await real_plan(self, body, context)
+            self.data["plan"]["dock_mm"] = None          # its position read failed
+        monkeypatch.setattr(survey.SurveyManager, "_act_plan", no_dock)
+        for ending in (survey.SurveyError("Not starting: x"), asyncio.CancelledError()):
+            async def start(self, body, context, epoch=None, unattended=False):
+                raise ending
+            monkeypatch.setattr(survey.SurveyManager, "_act_start", start)
+            before = copy.deepcopy(env.mgr.data["plan"])
+            with pytest.raises((HomeAssistantError, asyncio.CancelledError)):
+                await _service(env, "start_survey", max_spots=1, dwell=60)
+            assert env.mgr.data["plan"] == before and env.stored()["plan"]["created"] == before["created"]
+    asyncio.run(main())
+
+
+def test_a_stop_while_the_schedule_starts_holds_it_until_its_next_turn(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        now = [datetime.datetime.combine(datetime.date.today(), datetime.time(12, 0))]
+        env.mgr.schedule_options["now"] = lambda: now[0]
+        env.mgr.data["schedule"] = {**_sched(every_days=7), **_window_around(now[0])}
+        env.mgr.data["runs"] = []          # due: nothing ran yet
+        env.mgr.data["plan"]["created"] = 0.0
+        real_plan = survey.SurveyManager._act_plan
+        calls = []
+
+        async def plan_then_stop(self, body, context):
+            await real_plan(self, body, context)
+            calls.append(1)
+            await self._act_stop({}, None, by="an automation (bps.stop_survey)")
+        monkeypatch.setattr(survey.SurveyManager, "_act_plan", plan_then_stop)
+        monkeypatch.setattr(survey.SurveyManager, "_plan_driven", lambda self: True)
+        last = await env.mgr.schedule_tick()
+        assert calls == [1] and last["stopped"] is True and last["run"] is None and not env.mgr.active
+        assert "next turn" in last["why"]
+        now[0] += datetime.timedelta(minutes=15)
+        assert await env.mgr.schedule_tick() is None and not env.mgr.active
+        assert env.mgr._last_started() == last["at"]
+    asyncio.run(main())
+
+
+def test_the_log_says_who_called_the_action():
+    ctx = survey.Context
+    assert survey._by_action(ctx(), "bps.stop_survey") == "an automation (bps.stop_survey)"
+    assert survey._by_action(ctx(user_id="u-1"), "bps.start_survey") == "a user (bps.start_survey)"
+
+
+def test_the_week_the_clocks_go_back_is_no_day_early():
+    zoneinfo = pytest.importorskip("zoneinfo")
+    try:
+        tz = zoneinfo.ZoneInfo("America/Toronto")
+    except Exception:  # noqa: BLE001 - no time zone data here
+        pytest.skip("no time zone data")
+    weekly = _sched(every_days=7, start="07:00", end="22:00")
+    last = datetime.datetime(2026, 10, 27, 7, 0, tzinfo=tz).timestamp()       # EDT
+    assert not survey.schedule_due(weekly, datetime.datetime(2026, 11, 2, 21, 0, tzinfo=tz), last)   # EST
+    assert survey.schedule_due(weekly, datetime.datetime(2026, 11, 3, 7, 0, tzinfo=tz), last)
+    every2 = _sched(every_days=2, start="07:00", end="22:00")
+    last = datetime.datetime(2026, 10, 31, 7, 0, tzinfo=tz).timestamp()
+    assert not survey.schedule_due(every2, datetime.datetime(2026, 11, 1, 21, 0, tzinfo=tz), last)
+    assert survey.schedule_due(every2, datetime.datetime(2026, 11, 2, 7, 0, tzinfo=tz), last)

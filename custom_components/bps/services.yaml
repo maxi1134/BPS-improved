@@ -5,9 +5,8 @@ start_survey:
     Robot survey tab does, with every check it makes first (docked, charged,
     no error, not at night). The map has to be lined up in the panel. Plans
     new spots first, with the last plan's settings, when a run has already
-    driven the current plan; a start that's refused leaves the plan as it
-    was. Fails, saying why, when the run can't start. Administrators only;
-    automations may.
+    driven the current plan (only with the robot on its dock). Fails, saying
+    why, when the run can't start. Administrators only; automations may.
   fields:
     dwell:
       name: Listen at each spot
