@@ -6035,6 +6035,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     const calibHold = document.getElementById('calibHold');
     let calibTimer = null;
     let calibLastResults = {};
+    // {floor: {receiver: correction}} the backend tracks with right now; null
+    // until it has said so.
+    let calibInUse = null;
 
     // Calibration-tab callers key off the Floor-name box (mapname.value); the
     // map overlay passes SelMapName instead, so mid-rename typing can't detach
@@ -6082,6 +6085,18 @@ document.addEventListener('DOMContentLoaded', async () => {
         return { missUnmatched, missNoData, placedSince };
     }
 
+    // The report is a snapshot of the last solve and outlives a reset, so on
+    // its own it can't tell whether its corrections are the ones in use.
+    function calibCorrectionsInUse(result) {
+        return calibInUse ? selectedFloorResult(calibInUse, result.floor) : null;
+    }
+
+    function calibNotInUseNote(result) {
+        const inUse = calibCorrectionsInUse(result);
+        return inUse && !Object.keys(inUse).length
+            ? "No corrections in use on this floor: the table is the last solve's report." : "";
+    }
+
     function renderCalibrationResult(result) {
         const miss = calibMissingNow(result);
         const missingCount = miss.missUnmatched.length + miss.missNoData.length;
@@ -6089,6 +6104,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             `Floor ${result.floor}: ${result.pairs_used} pairs (${result.bidirectional_pairs} bidirectional), ` +
             `typical error ×${result.error_factor_before} → ×${result.error_factor_after} predicted after correction.` +
             (missingCount ? ` ${missingCount} placed receiver${missingCount > 1 ? "s" : ""} missing — see below.` : "");
+        const notInUse = calibNotInUseNote(result);
+        if (notInUse) calibStatus.textContent += ` ${notInUse}`;
 
         const slugs = Object.keys(result.receivers).sort();
         const cells = {};
@@ -6100,7 +6117,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         slugs.forEach(s => {
             html += `<th class="bps-calib-colhead"><div><span>${escHtml(s)}</span></div></th>`;
         });
-        html += '<th class="bps-calib-colhead"><div><span>correction</span></div></th></tr>';
+        const inUse = calibCorrectionsInUse(result);
+        html += '<th class="bps-calib-colhead"><div><span>solved correction</span></div></th>'
+            + (inUse ? '<th class="bps-calib-colhead"><div><span>in use now</span></div></th>' : '') + '</tr>';
         slugs.forEach(tx => {
             html += `<tr><td style="padding:2px 6px; white-space:nowrap">${escHtml(tx)}${lowConfidence.includes(tx) ? ' ⚠' : ''}</td>`;
             slugs.forEach(rx => {
@@ -6116,7 +6135,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                     + `style="background:hsl(${hue},55%,55%); color:#fff; text-align:center; padding:2px 4px">`
                     + `${m.error_pct > 0 ? '+' : ''}${Math.round(m.error_pct)}%</td>`;
             });
-            html += `<td style="text-align:center; padding:2px 6px">×${result.receivers[tx]}</td></tr>`;
+            html += `<td style="text-align:center; padding:2px 6px">×${escHtml(String(result.receivers[tx]))}</td>`;
+            if (inUse) {
+                html += `<td style="text-align:center; padding:2px 6px">${inUse[tx] ? `×${escHtml(String(inUse[tx]))}` : 'none'}</td>`;
+            }
+            html += '</tr>';
         });
         html += '</table>';
         if (lowConfidence.length) {
@@ -6160,6 +6183,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const auto = status.mode === 'auto';
         const manualSampling = status.mode === 'manual' && status.state === 'sampling';
         calibLastResults = status.results || {};
+        calibInUse = status.in_use || null;
         calibAuto.checked = auto;
         calibManualControls.style.display = auto ? 'none' : '';
         calibStart.style.display = manualSampling ? 'none' : '';
@@ -6214,6 +6238,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const m = calibMissingNow(result);
                 const missing = m.missUnmatched.length + m.missNoData.length;
                 if (missing) line += ` · ${missing} placed receiver${missing > 1 ? "s" : ""} missing — see below`;
+                const notInUse = calibNotInUseNote(result);
+                if (notInUse) line += ` · ${notInUse}`;
             }
             calibStatus.textContent = line;
             return;
@@ -6326,6 +6352,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             // The backend edited bpsdata.txt; reload so a later panel save
             // does not overwrite the corrections with stale data.
             await fetchBPSData();
+            renderCalibration(data);
         } catch (e) {
             bpsToast(e.message);
         }
@@ -6347,8 +6374,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!(await bpsConfirm(warning, { confirmText: "Remove", danger: true }))) return;
         try {
             const data = await calibRequest({ action: 'reset', floor: mapname.value });
-            bpsToast(`Corrections removed from ${data.reset} receiver(s).`);
+            bpsToast(data.reset
+                ? `Corrections removed from ${data.reset} receiver(s).`
+                : 'No corrections to remove: none are in use on this floor.');
             await fetchBPSData();
+            renderCalibration(data);
         } catch (e) {
             bpsToast(e.message);
         }
