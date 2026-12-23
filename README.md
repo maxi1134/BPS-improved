@@ -980,6 +980,12 @@ The runs you made before 2.7.0 count too: BPS reads their files once, the first
 time it starts with this version (the last 10 runs, as kept). From then on it
 keeps every run's stops itself, up to 2,000 per floor and tag.
 
+The stops go by the floor's name, the way BPS compares floor names: case and
+spaces aside. Floors have no id, so if you delete a floor, or make it again
+under another name, its stops don't follow it; make it again under the same
+name and they count again (the ones whose receivers moved more than 0.3 m
+still don't).
+
 After a change, the next checks measure what's in use on the same stops it was
 fitted on, which flatters it a little: the bar for the next change ends up a
 bit higher than 0.03 m, never lower.

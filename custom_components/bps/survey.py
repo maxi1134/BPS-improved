@@ -2398,8 +2398,8 @@ class BPSSurveyAPI(HomeAssistantView):
             return web.json_response({"error": "BPS is not running"}, status=503)
         manager = get_survey_manager(hass)
         await manager.async_ensure_loaded()
-        # A floor renamed since: the card finds its stops and its Undo.
-        await robot_cal.get_robot_calibration(hass).async_follow_renames(get_bps_data(hass))
+        # A floor spelled another way since: the card finds its stops and its Undo.
+        await robot_cal.get_robot_calibration(hass).async_match_floor_names(get_bps_data(hass))
         run_id = request.query.get("run")
         if run_id:
             # The id names a file below: only ids this code made get near one.

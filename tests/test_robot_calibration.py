@@ -1701,67 +1701,6 @@ def test_a_robot_change_takes_the_robot_out_of_auto_calibrations_solve(tmp_path)
     asyncio.run(main())
 
 
-def test_a_renamed_floor_keeps_its_stops(tmp_path):
-    hass, robot = _robot(tmp_path)
-
-    async def main():
-        await bps.save_bps_data(hass, make_layout())
-        await robot.async_add(make_evidence(), "r1")
-        assert (await robot.async_check("Home", "test"))["decision"] == "applied"
-        robot.data["trim_owner"][TRACKER] = "Home"
-        renamed = copy.deepcopy(bps.get_bps_data(hass))
-        renamed["floor"][0]["name"] = "House"
-        await bps.save_bps_data(hass, renamed)
-        # Undo follows it by its receivers...
-        assert robot.view("House")["can_undo"] is False      # not before something looks
-        await robot.async_follow_renames(bps.get_bps_data(hass))
-        assert robot.view("House")["can_undo"] is True and robot.view("House")["stops"] == 48
-        await robot.async_undo("House")
-        assert all("correction" not in r for r in bps.get_bps_data(hass)["floor"][0]["receivers"])
-        assert {s["floor"] for s in robot.data["evidence"]} == {"House"}
-        assert "Home" not in robot.data["last"] and robot.data["last"]["House"]["decision"] == "undone"
-        assert robot.data["trim_owner"] == {}       # the undo gave the trim back to no one
-        # ...and so does the next check.
-        assert (await robot.async_check("House", "test"))["stops"] == 48
-        assert hass._store_backing["bps_robot_calibration"]["evidence"][0]["floor"] == "House"
-    asyncio.run(main())
-
-
-def test_a_deleted_floor_moves_nothing(tmp_path):
-    hass, robot = _robot(tmp_path)
-
-    async def main():
-        await robot.async_ensure_loaded()
-        robot.data["evidence"] = make_evidence(places=PLACES_M[:2], visits=1)
-        await robot.async_follow_renames({"floor": [{"name": "Up", "receivers": [{"entity_id": "x"}]}]})
-        assert {s["floor"] for s in robot.data["evidence"]} == {"Home"}
-        # Two floors that could be it: neither.
-        layout = make_layout()
-        twin = copy.deepcopy(layout["floor"][0])
-        twin["name"] = "Twin"
-        layout["floor"][0]["name"] = "House"
-        layout["floor"].append(twin)
-        await robot.async_follow_renames(layout)
-        assert {s["floor"] for s in robot.data["evidence"]} == {"Home"}
-    asyncio.run(main())
-
-
-def test_the_card_follows_a_renamed_floor(tmp_path, monkeypatch):
-    async def main():
-        env = _survey_env(tmp_path, monkeypatch)
-        await env.setup()
-        renamed = make_layout()
-        renamed["floor"][0]["name"] = "House"          # the robot's stops say "Home"
-        await bps.save_bps_data(env.hass, renamed)
-        robot = rc.get_robot_calibration(env.hass)
-        await robot.async_ensure_loaded()
-        robot.data["evidence"] = make_evidence(places=PLACES_M[:2], visits=1)
-        status, _st = await env.get()
-        assert status == 200
-        assert {s["floor"] for s in robot.data["evidence"]} == {"House"}
-    asyncio.run(main())
-
-
 def test_a_deleted_run_stays_out_even_when_its_id_was_forgotten(tmp_path, monkeypatch):
     hass, robot = _robot(tmp_path)
     monkeypatch.setattr(rc, "evidence_from_payload",
@@ -1786,90 +1725,166 @@ def test_the_delete_confirm_says_the_stops_stop_counting():
     assert "and its stops no longer calibrate BPS." in src[start:start + 800]
 
 
-def test_a_floor_renamed_by_case_alone_is_followed(tmp_path):
+
+def _spelled_layout(name="home "):
+    layout = make_layout()
+    layout["floor"][0]["name"] = name
+    return layout
+
+
+def test_a_floor_spelled_another_way_keeps_its_stops_and_its_undo(tmp_path):
     hass, robot = _robot(tmp_path)
 
     async def main():
         await bps.save_bps_data(hass, make_layout())
         await robot.async_add(make_evidence(), "r1")
         assert (await robot.async_check("Home", "test"))["decision"] == "applied"
-        renamed = copy.deepcopy(bps.get_bps_data(hass))
-        renamed["floor"][0]["name"] = "home "
-        await bps.save_bps_data(hass, renamed)
-        await robot.async_follow_renames(bps.get_bps_data(hass))
-        view = robot.view("home ")
-        assert view["stops"] == 48 and view["can_undo"] is True
-        assert robot.view("Home")["stops"] == 48            # the old name says the same
+        robot.data["trim_owner"][TRACKER] = "Home"
+        robot.data["previous"]["Home"]["trim_owner"] = {"device_tracker.phone": "Home"}   # a 2nd apply's
+        spelled = copy.deepcopy(bps.get_bps_data(hass))
+        spelled["floor"][0]["name"] = "home "
+        await bps.save_bps_data(hass, spelled)
+        await robot.async_match_floor_names(bps.get_bps_data(hass))
+        assert {s["floor"] for s in robot.data["evidence"]} == {"home "}
+        assert set(robot.data["last"]) == set(robot.data["previous"]) == {"home "}
+        assert robot.data["trim_owner"] == {TRACKER: "home "}
+        assert robot.data["previous"]["home "]["trim_owner"] == {"device_tracker.phone": "home "}
+        assert robot.view("home ")["can_undo"] is True and robot.view("Home")["stops"] == 48
+        await robot.async_undo("Home")                      # the old spelling still works
+        assert robot.data["last"]["home "]["decision"] == "undone"
+        assert hass._store_backing["bps_robot_calibration"]["evidence"][0]["floor"] == "home "
+        saves = len(hass._store_saves)
+        await robot.async_match_floor_names(bps.get_bps_data(hass))
+        assert len(hass._store_saves) == saves              # nothing to move: no write
     asyncio.run(main())
 
 
-def test_a_deleted_floor_moves_nothing_onto_one_that_was_there(tmp_path):
+def test_a_floor_renamed_keeps_nothing_until_its_name_comes_back(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        assert (await robot.async_check("Home", "test"))["decision"] == "applied"
+        applied = copy.deepcopy(bps.get_bps_data(hass))
+        house = copy.deepcopy(applied)
+        house["floor"][0]["name"] = "House"
+        twin = copy.deepcopy(house["floor"][0])
+        twin["name"] = "Twin"
+        house["floor"].append(twin)
+        await bps.save_bps_data(hass, house)
+        await robot.async_match_floor_names(house)
+        # Another name, even with every one of its receivers: nothing moves.
+        assert {s["floor"] for s in robot.data["evidence"]} == {"Home"}
+        assert robot.view("House")["stops"] == 0 and robot.view("House")["can_undo"] is False
+        assert (await robot.async_check("House", "test"))["decision"] == "not_enough"
+        assert set(robot.data["last"]) == {"Home", "House"}
+        # Its name back: all of it is there again.
+        await bps.save_bps_data(hass, applied)
+        assert robot.view("Home")["stops"] == 48 and robot.view("Home")["can_undo"] is True
+    asyncio.run(main())
+
+
+def test_a_hand_swap_of_two_names_applies_nothing_to_the_wrong_floor(tmp_path):
     hass, robot = _robot(tmp_path)
 
     async def main():
         layout = make_layout()
-        up = {"name": "Up", "scale": SCALE, "zones": [],
-              "receivers": copy.deepcopy(layout["floor"][0]["receivers"][:3])}
+        up = {"name": "Up", "scale": SCALE, "zones": copy.deepcopy(layout["floor"][0]["zones"]),
+              "receivers": [{"entity_id": f"up_{i}", "cords": {"x": (1 + 3 * i) * SCALE, "y": SCALE},
+                             "height": RX_H} for i in range(4)]}
         layout["floor"].append(up)
         await bps.save_bps_data(hass, layout)
         await robot.async_add(make_evidence(), "r1")
         assert (await robot.async_check("Home", "test"))["decision"] == "applied"
-        assert robot.data["known_floors"] == ["Home", "Up"]
-        gone = copy.deepcopy(bps.get_bps_data(hass))
-        gone["floor"] = [f for f in gone["floor"] if f["name"] == "Up"]
-        await bps.save_bps_data(hass, gone)
-        await robot.async_follow_renames(bps.get_bps_data(hass))
-        assert {s["floor"] for s in robot.data["evidence"]} == {"Home"}
-        assert robot.view("Up")["stops"] == 0 and robot.view("Up")["last"] is None
-        assert "Up" not in robot.data["joint"] and robot.data["renamed"] == {}
+        swapped = copy.deepcopy(bps.get_bps_data(hass))
+        swapped["floor"][0]["name"], swapped["floor"][1]["name"] = "Up", "Home"
+        await bps.save_bps_data(hass, swapped)
+        before = copy.deepcopy(swapped["floor"][1]["receivers"])
+        report = await robot.async_check("Home", "test")       # the stops' receivers aren't on it
+        assert report["decision"] == "not_enough"
+        assert bps.get_bps_data(hass)["floor"][1]["receivers"] == before
+        assert robot.view("Home")["can_undo"] is False
     asyncio.run(main())
 
 
-def test_a_check_under_the_old_name_lands_on_the_new_one(tmp_path):
+def test_a_respelled_floor_with_nothing_kept_gets_its_first_run(tmp_path):
     hass, robot = _robot(tmp_path)
 
     async def main():
         await bps.save_bps_data(hass, make_layout())
-        await robot.async_add(make_evidence(), "r1")
-        await robot.async_check("Home", "test")
-        renamed = copy.deepcopy(bps.get_bps_data(hass))
-        renamed["floor"][0]["name"] = "House"
-        await bps.save_bps_data(hass, renamed)
-        await robot.async_follow_renames(bps.get_bps_data(hass))
-        # A run that started on "Home" ends now: its stops and its check.
-        await robot.async_add(make_evidence(places=PLACES_M[:2], visits=1, run="r2"), "r2")
-        task = robot.spawn_check("Home", "after run r2")
-        assert robot.is_checking("House") and not robot.is_checking("Home")
+        await robot.async_ensure_loaded()
+        await robot.async_match_floor_names(bps.get_bps_data(hass))      # the panel looks, at the start
+        await bps.save_bps_data(hass, _spelled_layout())                 # respelled mid-run
+        await robot.async_match_floor_names(bps.get_bps_data(hass))      # and looks again
+        await robot.async_add(make_evidence(), "r1")                     # the run ends: its stops say "Home"
+        task = robot.spawn_check("Home", "after run r1")
+        assert robot.is_checking("home ") and not robot.is_checking("Home")
         await task
-        assert set(robot.data["last"]) == {"House"} and robot.data["last"]["House"]["reason"] == "after run r2"
-        assert {s["floor"] for s in robot.data["evidence"]} == {"House"}
-        # A check that ended under the old name after the move: the newer stays.
-        late = dict(robot.data["last"]["House"], checked_at=time.time() + 5, reason="late")
-        robot.data["last"]["Home"] = late
-        await robot.async_follow_renames(bps.get_bps_data(hass))
-        assert set(robot.data["last"]) == {"House"} and robot.data["last"]["House"]["reason"] == "late"
+        assert set(robot.data["last"]) == {"home "}
+        assert robot.data["last"]["home "]["reason"] == "after run r1"
+        assert robot.data["last"]["home "]["decision"] == "applied"
+        assert {s["floor"] for s in robot.data["evidence"]} == {"home "}
     asyncio.run(main())
 
 
-def test_an_undo_after_a_rename_gives_the_trim_to_the_new_name(tmp_path):
+def test_a_check_asked_for_by_another_spelling_counts_as_the_layouts(tmp_path, monkeypatch):
     hass, robot = _robot(tmp_path)
 
     async def main():
-        await bps.save_bps_data(hass, make_layout())
+        await bps.save_bps_data(hass, _spelled_layout())
         await robot.async_add(make_evidence(), "r1")
-        assert (await robot.async_check("Home", "test"))["chosen"] == "robot"
-        robot.data["trim_owner"][TRACKER] = "Home"
-        robot.data["previous"]["Home"]["trim_owner"] = {TRACKER: "Home"}    # a second apply's record
-        renamed = copy.deepcopy(bps.get_bps_data(hass))
-        renamed["floor"][0]["name"] = "House"
-        await bps.save_bps_data(hass, renamed)
-        await robot.async_undo("Home")                    # the old name still works
-        assert robot.data["trim_owner"] == {TRACKER: "House"}
-        assert robot.data["last"]["House"]["decision"] == "undone"
+        seen = []
+        real = robot._check_locked
+
+        async def spy(floor_name, reason, apply):
+            seen.append((floor_name, robot.is_checking("home "), robot.is_checking("Home")))
+            return await real(floor_name, reason, apply)
+        monkeypatch.setattr(robot, "_check_locked", spy)
+        report = await robot.async_check("Home", "test")
+        assert seen == [("home ", True, False)] and not robot.is_checking()
+        assert report["floor"] == "home " and report["decision"] == "applied"
     asyncio.run(main())
 
 
-def test_auto_calibration_follows_a_rename_before_its_solve(tmp_path, monkeypatch):
+def test_two_spellings_kept_merge_and_the_newer_report_stays(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await robot.async_ensure_loaded()
+        robot.data["evidence"] = make_evidence(places=PLACES_M[:2], visits=1)
+        robot.data["last"] = {"Home": {"checked_at": 5.0, "reason": "older"},
+                              "HOME": {"checked_at": 9.0, "reason": "newer"},
+                              "home ": {"checked_at": 7.0, "reason": "kept as spelled"}}
+        robot.data["previous"] = {"Home": {"at": 3.0, "kind": "robot"}}
+        await robot.async_match_floor_names(_spelled_layout())
+        assert set(robot.data["last"]) == {"home "} and robot.data["last"]["home "]["reason"] == "newer"
+        assert robot.data["previous"]["home "]["kind"] == "robot"
+        assert {s["floor"] for s in robot.data["evidence"]} == {"home "}
+        # Two floors it could be (hand-made): neither.
+        robot.data["evidence"][0]["floor"] = "Home"
+        both = _spelled_layout("home ")
+        both["floor"].append(dict(copy.deepcopy(both["floor"][0]), name="HOME"))
+        await robot.async_match_floor_names(both)
+        assert robot.data["evidence"][0]["floor"] == "Home" and robot.resolve_floor("Home", both) == "Home"
+    asyncio.run(main())
+
+
+def test_the_card_finds_a_respelled_floor(tmp_path, monkeypatch):
+    async def main():
+        env = _survey_env(tmp_path, monkeypatch)
+        await env.setup()
+        await bps.save_bps_data(env.hass, _spelled_layout())       # the robot's stops say "Home"
+        robot = rc.get_robot_calibration(env.hass)
+        await robot.async_ensure_loaded()
+        robot.data["evidence"] = make_evidence(places=PLACES_M[:2], visits=1)
+        status, _st = await env.get()
+        assert status == 200
+        assert {s["floor"] for s in robot.data["evidence"]} == {"home "}
+    asyncio.run(main())
+
+
+def test_auto_calibration_matches_floor_names_before_its_solve(tmp_path, monkeypatch):
     hass, robot = _robot(tmp_path)
 
     async def main():
@@ -1877,16 +1892,16 @@ def test_auto_calibration_follows_a_rename_before_its_solve(tmp_path, monkeypatc
         await bps.save_bps_data(hass, layout)
         await robot.async_ensure_loaded()
         order = []
-        real_follow = robot.async_follow_renames
+        real = robot.async_match_floor_names
 
-        async def follow(coords):
-            order.append("follow")
-            await real_follow(coords)
-        monkeypatch.setattr(robot, "async_follow_renames", follow)
+        async def match(coords):
+            order.append("match")
+            await real(coords)
+        monkeypatch.setattr(robot, "async_match_floor_names", match)
         monkeypatch.setattr(robot, "joint_active", lambda floor: order.append(("joint", floor)) or False)
         cal = cal_mod.get_calibration_state(hass)
         cal.update(mode="auto", started_at=time.time() - cal_mod.AUTO_MIN_WINDOW - 1,
                    receivers=cal_mod._build_receiver_map(layout))
         await cal_mod._auto_solve_and_apply_locked(hass, cal)
-        assert order[:2] == ["follow", ("joint", "Home")], order
+        assert order[:2] == ["match", ("joint", "Home")], order
     asyncio.run(main())
