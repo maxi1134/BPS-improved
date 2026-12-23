@@ -102,6 +102,7 @@ TRIM_MAX_DB = 20.0         # TRACKER_REF_OFFSET_MAX_DB
 DB_PER_DECADE = 30.0       # BPS's trim: factor 10^(dB/30) (attenuation 3)
 TRIM_EPSILON_DB = 0.05     # a trim change below this isn't worth a save
 SEEN_RUNS_MAX = 500
+RENAMED_MAX = 50                    # old floor names kept as aliases
 
 CANDIDATE_LABELS = {
     "in_use": "what's in use now",
@@ -812,8 +813,11 @@ def _empty_state():
     # joint: {floor: {"runs": [the runs the check that picked it saw],
     #                 "trim": whether its re-solves set the tag's trim}}
     # trim_owner: {tracker: the floor whose check last set its trim}
+    # known_floors: the layout's floor names when async_follow_renames last
+    # looked; renamed: {old floor name: the name it was renamed to}
     return {"version": 1, "enabled": True, "evidence": [], "seen_runs": [], "backfilled": False,
-            "joint": {}, "last": {}, "previous": {}, "trim_owner": {}, "autocal_checked": True}
+            "joint": {}, "last": {}, "previous": {}, "trim_owner": {}, "autocal_checked": True,
+            "known_floors": [], "renamed": {}}
 
 
 def _joint_entry(value):
@@ -839,7 +843,27 @@ def _normalize_state(raw):
     state["joint"] = {k: e for k, e in ((k, _joint_entry(v)) for k, v in state["joint"].items()) if e}
     state["trim_owner"] = {k: v for k, v in state["trim_owner"].items() if isinstance(v, str)}
     state["autocal_checked"] = raw.get("autocal_checked") is not False
+    state["known_floors"] = sorted({n for n in raw.get("known_floors") or [] if isinstance(n, str)})
+    if isinstance(raw.get("renamed"), dict):
+        state["renamed"] = {k: v for k, v in raw["renamed"].items()
+                            if isinstance(k, str) and isinstance(v, str) and k != v}
     return state
+
+
+def _when(entry):
+    """When a kept entry was made (a check's checked_at, an undo's at), or 0."""
+    value = entry.get("checked_at", entry.get("at")) if isinstance(entry, dict) else None
+    return value if _num(value) else 0.0
+
+
+def _layout_floors(layout):
+    """{floor name: its receivers' ids} in a layout."""
+    out = {}
+    for floor in (layout.get("floor") or []) if isinstance(layout, dict) else []:
+        if isinstance(floor, dict) and isinstance(floor.get("name"), str):
+            out[floor["name"]] = {str(r.get("entity_id")) for r in floor.get("receivers") or []
+                                  if isinstance(r, dict)}
+    return out
 
 
 class RobotCalibration:
@@ -920,42 +944,91 @@ class RobotCalibration:
         return [s for s in (self.data or {}).get("evidence") or [] if s.get("floor") == floor_name]
 
     async def async_follow_renames(self, layout):
-        """A floor renamed in the layout (floors have no id of their own):
-        what's kept under a name that's gone moves to the one floor that now
-        holds at least 3 of its receivers. Saved when anything moved."""
+        """Floors have no id of their own, so what's kept under a floor's
+        name would stay behind when it's renamed. A name that's gone moves to
+        the floor that took its place: one that wasn't in the layout the last
+        time this looked, with the same name but for case and spaces, or else
+        the one such floor holding at least 3 of its receivers. A floor
+        deleted moves nothing. The old name stays an alias (resolve_floor) for
+        a run or a panel that still says it. Saved when anything changed."""
         if self.data is None:
             return
-        floors = {}
-        for floor in (layout.get("floor") or []) if isinstance(layout, dict) else []:
-            if isinstance(floor, dict) and isinstance(floor.get("name"), str):
-                floors[floor["name"]] = {str(r.get("entity_id")) for r in floor.get("receivers") or []
-                                         if isinstance(r, dict)}
+        floors = _layout_floors(layout)
         if not floors:
             return
-        known = {_normalize(n) for n in floors}
-        moved = False
-        for old in sorted({s.get("floor") for s in self.data["evidence"] if isinstance(s.get("floor"), str)}):
-            if _normalize(old) in known:
-                continue
-            heard = {rid for s in self.data["evidence"] if s.get("floor") == old for rid in s.get("rx") or {}}
-            matches = [name for name, rids in floors.items() if len(heard & rids) >= 3]
-            if len(matches) != 1:
-                continue
-            new = matches[0]
-            for stop in self.data["evidence"]:
-                if stop.get("floor") == old:
-                    stop["floor"] = new
-            for key in ("last", "previous", "joint"):
-                entry = self.data[key].pop(old, None)
-                if entry is not None and new not in self.data[key]:
-                    self.data[key][new] = entry
-            for tracker, owner in list(self.data["trim_owner"].items()):
-                if owner == old:
-                    self.data["trim_owner"][tracker] = new
-            _LOGGER.info("Robot calibration: floor '%s' is now '%s'; its stops follow", old, new)
-            moved = True
-        if moved:
+        data = self.data
+        fresh = [n for n in sorted(floors) if n not in set(data["known_floors"])]
+        if not data["known_floors"]:
+            # Kept before the floors were (or never looked yet): a floor with
+            # something of its own kept is no new name.
+            fresh = [n for n in fresh if n not in self._kept_names()]
+        changed = sorted(floors) != data["known_floors"]
+        data["known_floors"] = sorted(floors)
+        for old in sorted(self._kept_names() - set(floors)):
+            new = self.resolve_floor(old, layout)
+            if new not in floors:
+                same = [n for n in fresh if _normalize(n) == _normalize(old)]
+                heard = self._receivers_under(old)
+                pick = same or [n for n in fresh if len(heard & floors[n]) >= 3]
+                if len(pick) != 1:
+                    continue
+                new = pick[0]
+                fresh.remove(new)
+            self._move_floor(old, new)
+            changed = True
+        if changed:
             await self._save()
+
+    def resolve_floor(self, floor_name, layout=None):
+        """The name a floor has now, for a name from before it was renamed
+        (a run that ends after the rename, a panel that still says it). A
+        floor of that name in the layout is that floor."""
+        if self.data is None or not isinstance(floor_name, str):
+            return floor_name
+        names = set(_layout_floors(get_bps_data(self.hass) if layout is None else layout))
+        seen = set()
+        while floor_name not in names and floor_name in self.data["renamed"] and floor_name not in seen:
+            seen.add(floor_name)
+            floor_name = self.data["renamed"][floor_name]
+        return floor_name
+
+    def _kept_names(self):
+        data = self.data
+        names = {s.get("floor") for s in data["evidence"]} | set(data["last"]) | set(data["previous"]) \
+            | set(data["joint"]) | set(data["trim_owner"].values())
+        for prev in data["previous"].values():
+            if isinstance(prev, dict) and isinstance(prev.get("trim_owner"), dict):
+                names |= set(prev["trim_owner"].values())
+        return {n for n in names if isinstance(n, str)}
+
+    def _receivers_under(self, floor_name):
+        heard = {rid for s in self.data["evidence"] if s.get("floor") == floor_name for rid in s.get("rx") or {}}
+        prev = self.data["previous"].get(floor_name)
+        if isinstance(prev, dict) and isinstance(prev.get("corrections"), dict):
+            heard |= set(prev["corrections"])
+        return heard
+
+    def _move_floor(self, old, new):
+        data = self.data
+        for stop in data["evidence"]:
+            if stop.get("floor") == old:
+                stop["floor"] = new
+        for key in ("last", "previous", "joint"):
+            entry = data[key].pop(old, None)
+            # Both there (a check that ended under the old name after the
+            # move): the newer stays.
+            if entry is not None and (new not in data[key] or _when(entry) > _when(data[key][new])):
+                data[key][new] = entry
+        owners = [data["trim_owner"]] + [p["trim_owner"] for p in data["previous"].values()
+                                         if isinstance(p, dict) and isinstance(p.get("trim_owner"), dict)]
+        for table in owners:
+            for tracker, owner in list(table.items()):
+                if owner == old:
+                    table[tracker] = new
+        renamed = {k: (new if v == old else v) for k, v in data["renamed"].items() if k != new}
+        renamed[old] = new
+        data["renamed"] = dict(list(renamed.items())[-RENAMED_MAX:])
+        _LOGGER.info("Robot calibration: floor '%s' is now '%s'; its stops follow", old, new)
 
     async def async_forget_run(self, run_id):
         """A run deleted from the survey: its stops stop counting. Its id
@@ -1001,6 +1074,7 @@ class RobotCalibration:
         """A check in the background (after a run, after auto-calibration's
         first solve): nothing waits on it, and it never raises. It counts as
         checking from now, so the status answering the request already says so."""
+        floor_name = self.resolve_floor(floor_name)
         self._mark(floor_name, 1)
         task = self.hass.async_create_background_task(
             self._safe_check(floor_name, reason), "bps robot calibration check")
@@ -1019,6 +1093,7 @@ class RobotCalibration:
             self._mark(floor_name, -1)
 
     async def async_check(self, floor_name, reason, apply=True):
+        floor_name = self.resolve_floor(floor_name)
         self._mark(floor_name, 1)
         try:
             await self.async_ensure_loaded()
@@ -1034,6 +1109,7 @@ class RobotCalibration:
         hass = self.hass
         layout = copy.deepcopy(get_bps_data(hass))
         await self.async_follow_renames(layout)
+        floor_name = self.resolve_floor(floor_name, layout)
         cal = get_calibration_state(hass)
         probe = None
         if isinstance(layout, dict) and layout.get("auto_calibration"):
@@ -1181,6 +1257,7 @@ class RobotCalibration:
         since stays."""
         await self.async_ensure_loaded()
         await self.async_follow_renames(get_bps_data(self.hass))
+        floor_name = self.resolve_floor(floor_name)
         previous = self.data["previous"].get(floor_name)
         if not previous:
             raise ValueError("Nothing to undo on this floor.")
@@ -1245,6 +1322,7 @@ class RobotCalibration:
         await self._save()
 
     def view(self, floor_name):
+        floor_name = self.resolve_floor(floor_name)
         data = self.data or _empty_state()
         stops = self.evidence_for(floor_name) if floor_name else []
         layout = get_bps_data(self.hass)
@@ -1270,7 +1348,6 @@ class RobotCalibration:
         """joint_auto_result for auto-calibration's loop, off the event loop."""
         snap = solve_snapshot(cal)
         layout = copy.deepcopy(get_bps_data(self.hass))
-        await self.async_follow_renames(layout)
         stops = copy.deepcopy(self.joint_stops(floor_name))
         result = await self.hass.async_add_executor_job(joint_auto_result, snap, floor_name, stops,
                                                         layout)

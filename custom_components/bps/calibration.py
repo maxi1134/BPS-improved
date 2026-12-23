@@ -802,6 +802,9 @@ async def _auto_solve_and_apply_locked(hass, cal: dict) -> None:
 
     changed = False
     robot = _robot_calibration(hass)
+    if robot is not None:
+        # A floor renamed since: its joint entry follows before it's asked for.
+        await robot.async_follow_renames(coords)
     for floor in coords.get("floor", []):
         floor_name = floor.get("name")
         on_floor = [s for s, r in cal["receivers"].items() if _normalize(r["floor"]) == _normalize(floor_name)]

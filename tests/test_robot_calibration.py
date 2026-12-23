@@ -1784,3 +1784,109 @@ def test_the_delete_confirm_says_the_stops_stop_counting():
            / "script.js").read_text(encoding="utf-8")
     start = src.index('surveyDeleteBtn.addEventListener("click"')
     assert "and its stops no longer calibrate BPS." in src[start:start + 800]
+
+
+def test_a_floor_renamed_by_case_alone_is_followed(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        assert (await robot.async_check("Home", "test"))["decision"] == "applied"
+        renamed = copy.deepcopy(bps.get_bps_data(hass))
+        renamed["floor"][0]["name"] = "home "
+        await bps.save_bps_data(hass, renamed)
+        await robot.async_follow_renames(bps.get_bps_data(hass))
+        view = robot.view("home ")
+        assert view["stops"] == 48 and view["can_undo"] is True
+        assert robot.view("Home")["stops"] == 48            # the old name says the same
+    asyncio.run(main())
+
+
+def test_a_deleted_floor_moves_nothing_onto_one_that_was_there(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        layout = make_layout()
+        up = {"name": "Up", "scale": SCALE, "zones": [],
+              "receivers": copy.deepcopy(layout["floor"][0]["receivers"][:3])}
+        layout["floor"].append(up)
+        await bps.save_bps_data(hass, layout)
+        await robot.async_add(make_evidence(), "r1")
+        assert (await robot.async_check("Home", "test"))["decision"] == "applied"
+        assert robot.data["known_floors"] == ["Home", "Up"]
+        gone = copy.deepcopy(bps.get_bps_data(hass))
+        gone["floor"] = [f for f in gone["floor"] if f["name"] == "Up"]
+        await bps.save_bps_data(hass, gone)
+        await robot.async_follow_renames(bps.get_bps_data(hass))
+        assert {s["floor"] for s in robot.data["evidence"]} == {"Home"}
+        assert robot.view("Up")["stops"] == 0 and robot.view("Up")["last"] is None
+        assert "Up" not in robot.data["joint"] and robot.data["renamed"] == {}
+    asyncio.run(main())
+
+
+def test_a_check_under_the_old_name_lands_on_the_new_one(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        await robot.async_check("Home", "test")
+        renamed = copy.deepcopy(bps.get_bps_data(hass))
+        renamed["floor"][0]["name"] = "House"
+        await bps.save_bps_data(hass, renamed)
+        await robot.async_follow_renames(bps.get_bps_data(hass))
+        # A run that started on "Home" ends now: its stops and its check.
+        await robot.async_add(make_evidence(places=PLACES_M[:2], visits=1, run="r2"), "r2")
+        task = robot.spawn_check("Home", "after run r2")
+        assert robot.is_checking("House") and not robot.is_checking("Home")
+        await task
+        assert set(robot.data["last"]) == {"House"} and robot.data["last"]["House"]["reason"] == "after run r2"
+        assert {s["floor"] for s in robot.data["evidence"]} == {"House"}
+        # A check that ended under the old name after the move: the newer stays.
+        late = dict(robot.data["last"]["House"], checked_at=time.time() + 5, reason="late")
+        robot.data["last"]["Home"] = late
+        await robot.async_follow_renames(bps.get_bps_data(hass))
+        assert set(robot.data["last"]) == {"House"} and robot.data["last"]["House"]["reason"] == "late"
+    asyncio.run(main())
+
+
+def test_an_undo_after_a_rename_gives_the_trim_to_the_new_name(tmp_path):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        await bps.save_bps_data(hass, make_layout())
+        await robot.async_add(make_evidence(), "r1")
+        assert (await robot.async_check("Home", "test"))["chosen"] == "robot"
+        robot.data["trim_owner"][TRACKER] = "Home"
+        robot.data["previous"]["Home"]["trim_owner"] = {TRACKER: "Home"}    # a second apply's record
+        renamed = copy.deepcopy(bps.get_bps_data(hass))
+        renamed["floor"][0]["name"] = "House"
+        await bps.save_bps_data(hass, renamed)
+        await robot.async_undo("Home")                    # the old name still works
+        assert robot.data["trim_owner"] == {TRACKER: "House"}
+        assert robot.data["last"]["House"]["decision"] == "undone"
+    asyncio.run(main())
+
+
+def test_auto_calibration_follows_a_rename_before_its_solve(tmp_path, monkeypatch):
+    hass, robot = _robot(tmp_path)
+
+    async def main():
+        layout = make_layout(auto=True)
+        await bps.save_bps_data(hass, layout)
+        await robot.async_ensure_loaded()
+        order = []
+        real_follow = robot.async_follow_renames
+
+        async def follow(coords):
+            order.append("follow")
+            await real_follow(coords)
+        monkeypatch.setattr(robot, "async_follow_renames", follow)
+        monkeypatch.setattr(robot, "joint_active", lambda floor: order.append(("joint", floor)) or False)
+        cal = cal_mod.get_calibration_state(hass)
+        cal.update(mode="auto", started_at=time.time() - cal_mod.AUTO_MIN_WINDOW - 1,
+                   receivers=cal_mod._build_receiver_map(layout))
+        await cal_mod._auto_solve_and_apply_locked(hass, cal)
+        assert order[:2] == ["follow", ("joint", "Home")], order
+    asyncio.run(main())
