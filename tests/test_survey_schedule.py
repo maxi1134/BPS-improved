@@ -857,3 +857,51 @@ const answer = async (i, fail) => {
     assert out["lastAnswered"]["pending"] is None
     assert out["lastAnswered"]["view"] == {"on": True, "start": "08:00", "end": "16:00"}
     assert out["lastAnswered"]["toasts"] == ["Robot survey: refused"]
+
+
+
+def test_the_schedule_cards_pair_is_sent_against_whats_on_its_way(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = (_fn("surveyScheduleWindowBody") + _fn("surveyScheduleShown") + _fn("surveyScheduleWindowCheck")
+          + _fn("surveyScheduleWindowSend") + _fn("surveyScheduleKey") + r"""
+const surveySchedStart = { value: "10:00" }, surveySchedEnd = { value: "16:00" };
+let surveyStatus = { schedule: { enabled: true, every_days: 7, start: "10:00", end: "16:00" } };
+let surveySchedPending = null;
+const sent = [], toasts = [], renders = [], blurs = [];
+const surveyScheduleSend = (b) => sent.push(b);
+const bpsToast = (m) => toasts.push(m);
+const renderSurvey = () => renders.push(1);
+const key = (k) => { const ev = { key: k, prevented: false, preventDefault() { this.prevented = true; } };
+                     surveyScheduleKey(ev, { blur: () => blurs.push(k) }); return ev.prevented; };
+const out = {};
+surveyScheduleWindowSend();                                  // nothing changed
+out.unchanged = sent.length;
+surveySchedPending = { start: "08:00" };                     // 08:00 on its way
+surveyScheduleWindowSend();                                  // typed back to the saved 10:00: a change
+out.back = sent.slice();
+surveySchedStart.value = "08:00";
+sent.length = 0;
+surveyScheduleWindowSend();                                  // the pair on its way, again: no
+out.again = sent.length;
+surveySchedPending = null;
+surveySchedEnd.value = "";
+out.tabKey = key("Tab");
+out.enterBroken = key("Enter");                              // not whole: stays, says why
+out.afterBroken = { blurs: blurs.slice(), toasts: toasts.slice(), renders: renders.length };
+surveyScheduleWindowSend();                                  // leaving with it broken: says why, puts it back
+out.leaveBroken = { toasts: toasts.length, renders: renders.length };
+surveySchedEnd.value = "15:00";
+out.enterWhole = key("Enter");
+out.blurs = blurs;
+console.log(JSON.stringify(out));
+""")
+    out = _node(tmp_path, js)
+    assert out["unchanged"] == 0
+    assert out["back"] == [{"action": "schedule", "start": "10:00", "end": "16:00"}] and out["again"] == 0
+    assert out["tabKey"] is False
+    assert out["enterBroken"] is True and out["afterBroken"] == {
+        "blurs": [], "toasts": ["From and Until need a time of day each."], "renders": 0}
+    assert out["leaveBroken"] == {"toasts": 2, "renders": 1}
+    assert out["enterWhole"] is True and out["blurs"] == ["Enter"]

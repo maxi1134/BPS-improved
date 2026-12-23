@@ -7894,6 +7894,27 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         return { action: "schedule", start, end };
     }
+    // The pair as typed, against what the card shows: one still on its way
+    // counts as there.
+    function surveyScheduleWindowCheck() {
+        return surveyScheduleWindowBody(surveySchedStart.value, surveySchedEnd.value,
+            surveyScheduleShown(surveyStatus && surveyStatus.schedule, surveySchedPending));
+    }
+    function surveyScheduleWindowSend() {
+        const body = surveyScheduleWindowCheck();
+        if (!body) return;
+        if (body.error) { bpsToast(body.error); renderSurvey(); return; }
+        surveyScheduleSend(body);
+    }
+    // Enter leaves the field, and leaving sends: once, either way. A pair
+    // that isn't whole yet stays as typed, with the field, to finish.
+    function surveyScheduleKey(ev, el) {
+        if (ev.key !== "Enter") return;
+        ev.preventDefault();
+        const body = surveyScheduleWindowCheck();
+        if (body && body.error) { bpsToast(body.error); return; }
+        el.blur();
+    }
     // Whether focus going to `next` leaves the pair (not just From to Until).
     function surveyScheduleLeavesPair(next, startEl, endEl) {
         return next !== startEl && next !== endEl;
@@ -8342,30 +8363,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!Number.isInteger(days)) { bpsToast("Every (days) must be a whole number."); renderSurvey(); return; }
         surveyScheduleSend({ action: "schedule", every_days: days });
     });
-    // Against what the card shows: a pair still on its way counts as there.
-    const surveyScheduleWindowCheck = () => surveyScheduleWindowBody(surveySchedStart.value,
-        surveySchedEnd.value, surveyScheduleShown(surveyStatus && surveyStatus.schedule, surveySchedPending));
-    const surveyScheduleWindowSend = () => {
-        const body = surveyScheduleWindowCheck();
-        if (!body) return;
-        if (body.error) { bpsToast(body.error); renderSurvey(); return; }
-        surveyScheduleSend(body);
-    };
     [surveySchedStart, surveySchedEnd].forEach(el => {
         el.addEventListener("blur", (ev) => {
             if (surveyScheduleLeavesPair(ev.relatedTarget, surveySchedStart, surveySchedEnd)) {
                 surveyScheduleWindowSend();
             }
         });
-        // Enter leaves the field, and leaving sends: once, either way. A pair
-        // that isn't whole yet stays as typed, with the field, to finish.
-        el.addEventListener("keydown", (ev) => {
-            if (ev.key !== "Enter") return;
-            ev.preventDefault();
-            const body = surveyScheduleWindowCheck();
-            if (body && body.error) { bpsToast(body.error); return; }
-            el.blur();
-        });
+        el.addEventListener("keydown", (ev) => surveyScheduleKey(ev, el));
     });
     surveyCalibUndoBtn.addEventListener("click", async () => {
         const ok = await bpsConfirm("Put back the receivers' corrections and the tag's trim from "
