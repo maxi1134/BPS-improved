@@ -503,6 +503,35 @@
                         <div id="surveyRun" class="bps-survey-run"></div>
                     </div>
 
+                    <div class="bps-card bps-survey-card" id="surveyScheduleCard">
+                        <div class="bps-section-head">
+                            <h3>Run by itself</h3>
+                            <span class="tooltip">❓
+                                <span class="tooltip-text">BPS starts a run by itself every few days, inside a window of the day (Home Assistant's time zone), with every check Start makes: docked, charged, no error, not at night. A refusal is tried again at the next look. Each run plans new spots first, with the last plan's settings, and drives them all. Automations can do the same with the bps.start_survey and bps.stop_survey actions, schedule on or off.</span>
+                            </span>
+                        </div>
+                        <label class="bps-switch">
+                            <input type="checkbox" id="surveySchedOn">
+                            <span class="bps-slider"></span>
+                            <span>Run on a schedule</span>
+                        </label>
+                        <div class="bps-field-row bps-survey-nums">
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveySchedDays">Every (days)</label>
+                                <input type="number" id="surveySchedDays" class="bps-input" min="1" max="30" step="1" placeholder="7">
+                            </div>
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveySchedStart">From</label>
+                                <input type="time" id="surveySchedStart" class="bps-input" step="60">
+                            </div>
+                            <div class="bps-field">
+                                <label class="bps-label" for="surveySchedEnd">Until</label>
+                                <input type="time" id="surveySchedEnd" class="bps-input" step="60">
+                            </div>
+                        </div>
+                        <div id="surveySchedStatus" class="bps-calib-status"></div>
+                    </div>
+
                     <div class="bps-card bps-survey-card">
                         <div class="bps-section-head">
                             <h3>Results</h3>

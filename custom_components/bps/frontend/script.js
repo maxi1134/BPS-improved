@@ -6465,6 +6465,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     const surveyCalibDetail = document.getElementById('surveyCalibDetail');
     const surveyCalibCheckBtn = document.getElementById('surveyCalibCheck');
     const surveyCalibUndoBtn = document.getElementById('surveyCalibUndo');
+    const surveySchedOn = document.getElementById('surveySchedOn');
+    const surveySchedDays = document.getElementById('surveySchedDays');
+    const surveySchedStart = document.getElementById('surveySchedStart');
+    const surveySchedEnd = document.getElementById('surveySchedEnd');
+    const surveySchedStatus = document.getElementById('surveySchedStatus');
 
     // Mirrors survey_core's SURVEY_DWELL_S, only for the time estimate: the
     // backend applies its own default when the field is left empty.
@@ -7845,6 +7850,38 @@ document.addEventListener('DOMContentLoaded', async () => {
         renderSurveyDrive(st, lock);
         renderSurveyResults(st);
         renderSurveyCalibration(st);
+        renderSurveySchedule(st);
+    }
+
+    // ---- the schedule (survey.py: schedule_tick) --------------------------------
+    // The line under the fields: what it does, then what came of its last try.
+    function surveyScheduleText(sc, fmtTime) {
+        if (!sc) return "";
+        let text = sc.enabled
+            ? `Every ${sc.every_days} day${sc.every_days === 1 ? "" : "s"}, between ${sc.start} and ${sc.end}`
+              + ` (Home Assistant's time), once the robot is docked and charged: it looks every ${sc.look_min} minutes.`
+            : "Off. Automations can still start a run with the bps.start_survey action.";
+        const last = sc.last;
+        if (last && surveyNum(last.at)) {
+            text += last.run
+                ? ` Last started ${fmtTime(last.at, true)}.`
+                : ` Last try ${fmtTime(last.at, true)}: ${last.why || "not started"}`;
+        }
+        return text;
+    }
+
+    function renderSurveySchedule(st) {
+        const sc = st.schedule || null;
+        const can = !!st.is_admin && !surveyBusy && !!sc;
+        surveySchedOn.checked = !!(sc && sc.enabled);
+        // A field being typed in keeps what's typed until it's sent.
+        const put = (el, value) => { if (document.activeElement !== el) el.value = value; };
+        put(surveySchedDays, sc ? String(sc.every_days) : "");
+        put(surveySchedStart, sc ? sc.start : "");
+        put(surveySchedEnd, sc ? sc.end : "");
+        if (sc && surveyNum(sc.days_max)) surveySchedDays.max = String(sc.days_max);
+        [surveySchedOn, surveySchedDays, surveySchedStart, surveySchedEnd].forEach(el => { el.disabled = !can; });
+        surveySchedStatus.textContent = surveyScheduleText(sc, surveyFmtTime);
     }
 
     // ---- calibration from runs (robot_calibration.py) ---------------------------
@@ -8236,6 +8273,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         surveyAction({ action: "calibrate_enable", enabled: surveyCalibOn.checked });
     });
     surveyCalibCheckBtn.addEventListener("click", () => surveyAction({ action: "calibrate_check" }));
+    surveySchedOn.addEventListener("change", () => {
+        surveyAction({ action: "schedule", enabled: surveySchedOn.checked });
+    });
+    surveySchedDays.addEventListener("change", () => {
+        const days = Number(surveySchedDays.value);
+        if (!Number.isInteger(days)) { bpsToast("Every (days) must be a whole number."); renderSurvey(); return; }
+        surveyAction({ action: "schedule", every_days: days });
+    });
+    [[surveySchedStart, "start"], [surveySchedEnd, "end"]].forEach(([el, key]) => {
+        el.addEventListener("change", () => {
+            if (!/^\d\d:\d\d$/.test(el.value)) { renderSurvey(); return; }
+            surveyAction({ action: "schedule", [key]: el.value });
+        });
+    });
     surveyCalibUndoBtn.addEventListener("click", async () => {
         const ok = await bpsConfirm("Put back the receivers' corrections and the tag's trim from "
             + "before the last change? The next run checks again.", { confirmText: "Undo" });

@@ -153,6 +153,18 @@ def _install_homeassistant_stubs():
     # on its parent (as done for panel_custom above).
     helpers.storage = sys.modules["homeassistant.helpers.storage"]
     _module("homeassistant.helpers.event", async_track_state_change_event=lambda *a, **k: None)
+
+    def _register_admin_service(hass, domain, service, service_func, schema=None):
+        """Stand-in for helpers.service.async_register_admin_service: the
+        handlers land in hass.data["_admin_services"] for the tests to call
+        (with an admin check of their own, as HA does it)."""
+        hass.data.setdefault("_admin_services", {})[(domain, service)] = service_func
+    helpers.service = _module("homeassistant.helpers.service",
+                              async_register_admin_service=_register_admin_service)
+
+    class _HomeAssistantError(Exception):
+        pass
+    _module("homeassistant.exceptions", HomeAssistantError=_HomeAssistantError)
     _module("homeassistant.helpers.template", Template=object)
 
     class _Context:

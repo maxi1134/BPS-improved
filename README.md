@@ -993,7 +993,64 @@ bit higher than 0.03 m, never lower.
 
 One honest caveat: it's only checked against the robot's tag, at 0.1 m off the
 floor. The receivers' corrections apply to every tracker, a phone at pocket
-height included, and I haven't measured those. Voila!
+height included, and I haven't measured those.
+
+#### 8: Let the robot go by itself
+
+Calibration that waits for me to press Start isn't automatic either. So since
+2.8.0, a run doesn't need me at all.
+
+**Run by itself** (in the Robot survey tab, under Drive) is a schedule, off
+until you turn it on:
+
+| Setting | Default | What it does |
+|---|---|---|
+| **Run on a schedule** | off | Turns it on |
+| **Every (days)** | 7 | Days since the last run started, 1 to 30 |
+| **From / Until** | 10:00 / 16:00 | The window of the day it may start in (Home Assistant's time). It may span midnight |
+
+Inside the window it looks every 15 minutes, and starts once the robot is on
+its dock with enough charge, no error, and it isn't night: every check
+**Start survey** makes. When something says no (the robot is out cleaning,
+say), it tries again at the next look, and the card shows what stopped it. It
+never starts while a run is on, and never right as Home Assistant starts.
+
+Each of those runs plans first. If a run has already driven the plan, BPS
+plans again with the [new spots](#4-plan-the-spots) planner and the last plan's
+settings (spacing, per room, edge margin), so every run adds places the
+calibration hasn't seen. Then it drives every spot, and step 7 takes it from
+there.
+
+Prefer your own rules (only when nobody's home, say)? There are two actions
+for automations, schedule on or off:
+
+| Action | What it does |
+|---|---|
+| `bps.start_survey` | Starts a run like the schedule does. Optional: `dwell` (seconds at each spot), `max_spots`, and `new_plan` (`false` drives the plan as it is) |
+| `bps.stop_survey` | Stops a run and sends the robot home |
+
+When a start is refused, the action fails and says why, so the automation's
+trace shows it. Both are for administrators; automations may use them.
+
+```yaml
+automation:
+  - alias: "BPS: robot survey when everyone is out"
+    triggers:
+      - trigger: state
+        entity_id: zone.home
+        to: "0"
+        for: "00:15:00"
+    conditions:
+      - condition: time
+        after: "09:00:00"
+        before: "17:00:00"
+    actions:
+      - action: bps.start_survey
+        data:
+          max_spots: 12
+```
+
+Voila!
 
 ### From the command line
 

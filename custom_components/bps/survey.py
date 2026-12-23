@@ -34,9 +34,12 @@ import time
 from types import SimpleNamespace
 
 from aiohttp import web
+import voluptuous as vol
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import Context, HassJob
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util import dt as dt_util
 
 from . import links as links_mod
@@ -80,7 +83,7 @@ _TARGET_LINE_RE = re.compile(r"^\[(\d+)/(\d+)\]\s+(\S+)")
 
 ACTIONS = ("settings", "register", "pin", "unpin", "plan", "spot", "preflight", "start",
            "stop", "home", "dismiss", "delete_run", "calibrate_check", "calibrate_undo",
-           "calibrate_enable")
+           "calibrate_enable", "schedule")
 # Robot calibration's own (robot_calibration.py): not queued behind the
 # survey's lock, which a check (seconds in the executor) has no need of.
 _CALIBRATE_ACTIONS = ("calibrate_check", "calibrate_undo", "calibrate_enable")
@@ -1082,11 +1085,85 @@ _PAIR = ("vacuum", "map_entity", "floor")
 _LINE_UP_ACTIONS = ("settings", "register", "pin", "unpin", "plan", "spot", "preflight", "start")
 
 
+# The optional schedule: runs by themselves every N days, inside a window of
+# the day (Home Assistant's time zone). Off until someone turns it on.
+SCHEDULE_LOOK_S = 15 * 60      # how often it looks, inside the window
+SCHEDULE_DAYS_MAX = 30
+# Since the last run, at least every_days days minus this: a weekly run that
+# started at 10:40 may start at 10:00 a week on, and a window that spans
+# midnight never starts twice in one night.
+SCHEDULE_SLACK_S = 12 * 3600
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+# Who starts a run when it isn't the panel, for its log.
+STARTED_BY_ACTION = "an automation (bps.start_survey)"
+STARTED_BY_SCHEDULE = "the schedule"
+
+
+def _default_schedule():
+    return {"enabled": False, "every_days": 7, "start": "10:00", "end": "16:00"}
+
+
+def _minutes(hhmm):
+    m = _HHMM_RE.match(hhmm)
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def _schedule_from(raw, base, strict):
+    """The schedule's settings: base with raw's keys on top. strict (a panel
+    change): a bad value raises SurveyError; otherwise (the Store) it keeps
+    base's."""
+    out = dict(base)
+    raw = raw if isinstance(raw, dict) else {}
+
+    def bad(message):
+        if strict:
+            raise SurveyError(message)
+    if "enabled" in raw:
+        if isinstance(raw["enabled"], bool):
+            out["enabled"] = raw["enabled"]
+        else:
+            bad("enabled must be true or false")
+    if "every_days" in raw:
+        v = raw["every_days"]
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer() \
+                and 1 <= v <= SCHEDULE_DAYS_MAX:
+            out["every_days"] = int(v)
+        else:
+            bad(f"every_days must be a whole number of days from 1 to {SCHEDULE_DAYS_MAX}")
+    for key in ("start", "end"):
+        if key in raw:
+            if isinstance(raw[key], str) and _HHMM_RE.match(raw[key]):
+                out[key] = raw[key]
+            else:
+                bad(f"{key} must be a time of day as HH:MM")
+    if out["start"] == out["end"]:
+        if strict:
+            raise SurveyError("The window needs a start and an end that differ.")
+        out["start"], out["end"] = base["start"], base["end"]
+    return out
+
+
+def schedule_due(schedule, now_local, last_started):
+    """Whether the schedule starts a run now: on, inside its window (which
+    may span midnight), and every_days since the last run started (epoch
+    seconds, or None), less SCHEDULE_SLACK_S."""
+    if not schedule.get("enabled"):
+        return False
+    minute = now_local.hour * 60 + now_local.minute
+    start, end = _minutes(schedule["start"]), _minutes(schedule["end"])
+    inside = start <= minute < end if start < end else (minute >= start or minute < end)
+    if not inside:
+        return False
+    if last_started is None:
+        return True
+    return now_local.timestamp() - last_started >= schedule["every_days"] * 86400 - SCHEDULE_SLACK_S
+
+
 def _empty_state():
     return {"settings": {"vacuum": None, "map_entity": None, "tracker": None, "floor": None},
             "registration": None, "pins": [], "aliases": {}, "fit": _empty_fit(), "fit_for": None,
             "plan": None, "disabled_spots": [], "runs": [], "active_run": None,
-            "interrupted": None}
+            "interrupted": None, "schedule": _default_schedule(), "schedule_last": None}
 
 
 def _normalize_state(raw):
@@ -1129,6 +1206,9 @@ def _normalize_state(raw):
                             else None for k in _PAIR}
     if isinstance(raw.get("active_run"), str):
         state["active_run"] = raw["active_run"]
+    state["schedule"] = _schedule_from(raw.get("schedule"), _default_schedule(), strict=False)
+    if isinstance(raw.get("schedule_last"), dict):
+        state["schedule_last"] = raw["schedule_last"]
     return state
 
 
@@ -1165,6 +1245,9 @@ class SurveyManager:
         self.link_factory = HassRobotLink
         self.link_options = {}
         self.recorder_options = {}
+        # The schedule's loop, and its clock ("now", local time) and pause.
+        self.schedule_task = None
+        self.schedule_options = {}
 
     # ---- persistence --------------------------------------------------------
     async def async_ensure_loaded(self):
@@ -1284,6 +1367,8 @@ class SurveyManager:
             "runs": [self._run_list_item(r) for r in self.data["runs"] if r.get("id") != active_id],
             "robot_calibration": robot_cal.get_robot_calibration(self.hass).view(
                 (reg or {}).get("floor") or settings.get("floor")),
+            "schedule": {**self.data["schedule"], "last": self.data["schedule_last"],
+                         "look_min": SCHEDULE_LOOK_S // 60, "days_max": SCHEDULE_DAYS_MAX},
         }
 
     def _registration_view(self, reg):
@@ -1625,8 +1710,58 @@ class SurveyManager:
         if not plan["targets"]:
             raise SurveyError("No spot in any room qualifies: try a smaller edge margin.",
                               skipped=plan["skipped"])
+        # Kept with the plan: a run started by an automation or the schedule
+        # plans again with them (new spots on) once a run has driven this one.
+        plan["options"] = {"spacing": spacing, "per_room": per_room, "edge_margin": edge_margin,
+                           "new_spots": _flag(body, "new_spots")}
         self.data.update(plan=plan, disabled_spots=[])
         await self._save()
+
+    def _plan_driven(self):
+        """A run kept stops since the current plan was made: the panel says
+        so too (surveyNewSpotsText)."""
+        created = (self.data["plan"] or {}).get("created")
+        if not _is_num(created):
+            return False
+        return any(_is_num(r.get("started")) and r["started"] >= created
+                   and ((r.get("counts") or {}).get("kept") or 0) > 0 for r in self.data["runs"])
+
+    def _last_started(self):
+        """When the newest run started (epoch seconds), or None. The
+        schedule's own last start counts too: a run deleted from the list
+        doesn't make it due again."""
+        times = [r["started"] for r in self.data["runs"] if _is_num(r.get("started"))]
+        if self.active and self.run is not None and _is_num(self.run.get("started")):
+            times.append(self.run["started"])
+        last = self.data["schedule_last"] or {}
+        if last.get("run") and _is_num(last.get("at")):
+            times.append(last["at"])
+        return max(times) if times else None
+
+    async def async_start_unattended(self, body, context, started_by):
+        """A run nobody started from the panel: an automation's
+        bps.start_survey or the schedule. Plans again first (with the last
+        plan's options and new spots) when there is no plan or a run has
+        driven it, unless body's new_plan is false; then starts as the panel's
+        Start does, with every check it makes. Raises SurveyError with why
+        not."""
+        new_plan = body.get("new_plan", True)
+        if not isinstance(new_plan, bool):
+            raise SurveyError("new_plan must be true or false")
+        start_body = {k: body[k] for k in ("dwell", "max_spots") if body.get(k) is not None}
+        async with self._lock:
+            if self.active:
+                raise SurveyError("A survey is already running.")
+            if self._moved(self.effective_settings()):
+                self._clear_line_up()
+                await self._save()
+            if new_plan and self.data["registration"] and (not self.data["plan"] or self._plan_driven()):
+                options = (self.data["plan"] or {}).get("options") or {}
+                await self._act_plan({**{k: options[k] for k in ("spacing", "per_room", "edge_margin")
+                                         if _is_num(options.get(k))}, "new_spots": True}, context)
+            await self._act_start(start_body, context)
+            if self.run is not None:
+                self._say(self.run, f"started by {started_by}")
 
     def _earlier_stops(self, floor):
         """Where the robot stood at the kept stops of the runs the panel lists
@@ -1675,6 +1810,53 @@ class SurveyManager:
             await robot.async_undo(self._calibrate_floor(body))
         except ValueError as e:
             raise SurveyError(str(e)) from e
+
+    async def _act_schedule(self, body, context):
+        """Turn the schedule on or off, or change its days or window."""
+        self.data["schedule"] = _schedule_from(body, self.data["schedule"], strict=True)
+        await self._save()
+
+    # ---- the schedule ----------------------------------------------------------
+    def start_schedule(self):
+        """The schedule's loop (async_setup_survey): it first looks one
+        SCHEDULE_LOOK_S after BPS starts, never at startup itself."""
+        if self.schedule_task is not None and not self.schedule_task.done():
+            return
+        self.schedule_task = self.hass.async_create_background_task(
+            self._schedule_loop(), "bps robot survey schedule")
+
+    async def _schedule_loop(self):
+        pause = self.schedule_options.get("pause", asyncio.sleep)
+        while True:
+            await pause(SCHEDULE_LOOK_S)
+            try:
+                await self.schedule_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - one bad look must not end the schedule
+                _LOGGER.exception("Robot survey schedule: the look failed")
+
+    async def schedule_tick(self):
+        """One look: start a run if the schedule is due, and keep what came
+        of it for the panel. A refusal (the robot off its dock, not charged
+        enough, an error) is tried again at the next look."""
+        schedule = self.data["schedule"]
+        if not schedule["enabled"] or self.active or self._ha_stopping \
+                or not self.hass.data.get("bps_initialized"):
+            return None
+        now = self.schedule_options.get("now", dt_util.now)()
+        if not schedule_due(schedule, now, self._last_started()):
+            return None
+        try:
+            await self.async_start_unattended({}, None, STARTED_BY_SCHEDULE)
+        except SurveyError as e:
+            last = {"at": now.timestamp(), "run": None, "why": str(e)}
+            _LOGGER.info("Robot survey schedule: not starting now: %s", e)
+        else:
+            last = {"at": now.timestamp(), "run": (self.run or {}).get("id"), "why": None}
+        self.data["schedule_last"] = last
+        await self._save()
+        return last
 
     async def _act_calibrate_enable(self, body, context):
         enabled = body.get("enabled")
@@ -2062,6 +2244,9 @@ class SurveyManager:
         A Start still in progress sees the epoch move and refuses; a run
         already winding down (_finish) is waited for, not cancelled."""
         self._epoch += 1
+        if self.schedule_task is not None:
+            self.schedule_task.cancel()
+            self.schedule_task = None
         task = self.task
         if task is not None and not task.done() and self.run is not None \
                 and self.run.get("finished"):
@@ -2341,6 +2526,8 @@ async def async_setup_survey(hass):
     manager = get_survey_manager(hass)
     manager.watch_ha_stop()
     await manager.async_ensure_loaded()
+    manager.start_schedule()
+    _register_services(hass)
     robot = robot_cal.get_robot_calibration(hass)
     await robot.async_ensure_loaded()
     if not robot.data["backfilled"]:
@@ -2353,6 +2540,37 @@ async def async_setup_survey(hass):
                                                  "bps robot calibration backfill")
         robot.tasks.add(task)   # cancelled with the rest at unload
         task.add_done_callback(robot.tasks.discard)
+
+
+# Automations: bps.start_survey and bps.stop_survey (services.yaml). Admin
+# services: a call made for a user must be an administrator's, and an
+# automation's (made for no user) is let through.
+START_SCHEMA = vol.Schema({
+    vol.Optional("dwell"): vol.Coerce(float),
+    vol.Optional("max_spots"): vol.Coerce(int),
+    vol.Optional("new_plan"): bool,
+})
+STOP_SCHEMA = vol.Schema({})
+
+
+def _register_services(hass):
+    async def start(call):
+        if not hass.data.get("bps_initialized"):
+            raise HomeAssistantError("BPS is not running.")
+        manager = get_survey_manager(hass)
+        await manager.async_ensure_loaded()
+        try:
+            await manager.async_start_unattended(dict(call.data), call.context, STARTED_BY_ACTION)
+        except SurveyError as e:
+            raise HomeAssistantError(f"Robot survey: {e}") from e
+
+    async def stop(call):
+        manager = get_survey_manager(hass)
+        await manager.async_ensure_loaded()
+        await manager.async_action("stop", {}, call.context)
+
+    async_register_admin_service(hass, DOMAIN, "start_survey", start, schema=START_SCHEMA)
+    async_register_admin_service(hass, DOMAIN, "stop_survey", stop, schema=STOP_SCHEMA)
 
 
 async def _backfill(robot, loaders):
