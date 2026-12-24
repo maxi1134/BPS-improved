@@ -1696,9 +1696,11 @@ def test_clicks_on_a_set_aside_line_up_keep_it_for_the_robot_coming_back(tmp_pat
         env.mgr._candidates = None
         label = plan["targets"][0]["label"]
         for action, body in (("spot", {"label": label, "enabled": False, "plan": plan["id"]}),
-                             ("unpin", {"index": 0}), ("preflight", {}), ("start", {"max_spots": 1})):
+                             ("unpin", {"index": 0}), ("plan", {"per_room": 1, "new_spots": True}),
+                             ("preflight", {}), ("start", {"max_spots": 1})):
             status, answer = await env.post(action, **body)
             assert status == 400 and "The robot is on another map than the one lined up" in answer["error"], action
+            assert answer.get("set_aside") is True, action
         assert {k: env.stored()[k] for k in kept} == kept
         env.hass.states.set("select.robo_selected_map", "Map 0")
         env.mgr._candidates = None
@@ -1720,6 +1722,8 @@ const el = () => ({style: {display: ""}, textContent: "", disabled: false});
 const surveyOffPlaces = el(), surveyOffPlacesText = el(), surveyForgetPlaces = el();
 let running = false;
 function surveyRunActive(st) { return running; }
+let armed = false;
+function surveyPinArmed() { return armed; }
 const rows = [];
 const st = {is_admin: true, off_places: [[1, 2]]};
 renderSurveyOffPlaces(st, false);
@@ -1742,6 +1746,9 @@ hovers.push(mapHoverTargets({x: 1, y: 2}));
 rec = null;
 hovers.push(mapHoverTargets({x: 1, y: 2}));
 hovers.push(mapHoverTargets(null));
+// An armed pin takes the click first: nothing hovers (the crosshair).
+armed = true; spot = {place: [1, 2]}; rec = {entity_id: "r1"}; link = "l1";
+hovers.push(mapHoverTargets({x: 1, y: 2}));
 console.log(JSON.stringify({rows, hovers}));
 """)
     out = _node(tmp_path, js)
@@ -1752,4 +1759,31 @@ console.log(JSON.stringify({rows, hovers}));
         {"overSpot": {"place": [1, 2]}, "next": None, "overLink": None},
         {"overSpot": None, "next": "r1", "overLink": None},
         {"overSpot": None, "next": None, "overLink": "l1"},
+        {"overSpot": None, "next": None, "overLink": None},
         {"overSpot": None, "next": None, "overLink": None}]
+
+
+
+def test_a_refusal_for_a_set_aside_line_up_looks_again(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = _fn("surveyAction") + r"""
+let surveyStopping = false, surveyBusy = "", polled = 0, toasts = [], answer = null;
+function renderSurvey() {}
+function surveyApply() {}
+function pollSurvey() { polled++; }
+function bpsToast(m) { toasts.push(m); }
+async function surveyRequest() { const e = new Error("refused"); e.data = answer; throw e; }
+(async () => {
+  const counts = [];
+  for (const a of [{error: "x", set_aside: true}, {error: "x"}, null]) {
+    polled = 0; answer = a;
+    await surveyAction({action: "preflight"});
+    counts.push(polled);
+  }
+  console.log(JSON.stringify({counts, toasts}));
+})();
+"""
+    out = _node(tmp_path, js)
+    assert out["counts"] == [1, 0, 0] and out["toasts"] == ["refused"] * 3

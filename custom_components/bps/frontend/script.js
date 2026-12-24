@@ -4444,8 +4444,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // What the pointer is over, in the order a click takes it (mouseup): a
     // survey spot or cross first, else a receiver icon (its entity_id), else
-    // the distance link under it.
+    // the distance link under it. An armed pin takes the click before any
+    // of them: nothing then (the crosshair).
     function mapHoverTargets(pos) {
+        if (surveyPinArmed()) return { overSpot: null, next: null, overLink: null };
         const overSpot = pos ? surveyHitSpot(pos) : null;
         const hit = (pos && !overSpot) ? hitReceiverAt(pos) : null;
         const next = hit ? hit.entity_id : null;
@@ -7051,6 +7053,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             return data;
         } catch (e) {
             if (opts.onError) opts.onError(e);
+            // Refused for a line-up since set aside: show it gone now, not
+            // at the next poll, so the buttons on it go grey.
+            if (e && e.data && e.data.set_aside) pollSurvey();
             bpsToast(e.message);
             return null;
         } finally {

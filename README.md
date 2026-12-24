@@ -740,7 +740,9 @@ Plan and Start off, and an angle the rooms can't take at all drops the
 line-up until you clear it or type another.
 
 If the robot switches to another map by itself, the line-up, pins and held
-values made for the old map are set aside: line up again on the new one.
+values made for the old map are set aside: line up again on the new one. Switch
+the robot back and they're all still there, until a pin, **Line up** or a new
+pick in the panel lets them go.
 
 #### 4: Plan the spots
 

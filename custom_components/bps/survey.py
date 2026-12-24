@@ -1094,10 +1094,11 @@ _FIT_HOLDS = (("rotation_deg", core.held_rotation_deg), ("scale", core.held_scal
 _PAIR = ("vacuum", "map_entity", "floor")
 # The set-up actions, which first let go of a line-up made for another pair
 # (SurveyManager._moved). Not Stop, Home and the run list's: they don't use it.
-_LINE_UP_ACTIONS = ("settings", "register", "pin", "plan")
+_LINE_UP_ACTIONS = ("settings", "register", "pin")
 # Actions on what the panel showed of a line-up since set aside (the status
-# shows it gone): refused, and it's kept for the robot coming back to it.
-_SET_ASIDE_ACTIONS = ("unpin", "spot", "preflight", "start")
+# shows it gone), none of which can do anything without it: refused, and
+# it's kept for the robot coming back to it.
+_SET_ASIDE_ACTIONS = ("unpin", "plan", "spot", "preflight", "start")
 
 
 # The optional schedule: runs by themselves every N days, inside a window of
@@ -1574,8 +1575,10 @@ class SurveyManager:
             return await handler(body, context)
         async with self._lock:
             if action in _SET_ASIDE_ACTIONS and self._moved(self.effective_settings()):
+                # set_aside: the panel looks again (it showed the line-up).
                 raise SurveyError("The robot is on another map than the one lined up (or another robot "
-                                  "or floor is chosen): look again, then switch it back or line it up.")
+                                  "or floor is chosen): look again, then switch it back or line it up.",
+                                  set_aside=True)
             if action in _LINE_UP_ACTIONS and self._moved(self.effective_settings()):
                 # The status already shows it gone; nothing uses it from here.
                 self._clear_line_up()
