@@ -1026,6 +1026,13 @@ def test_a_spot_planned_near_a_place_switched_off_starts_off(tmp_path, monkeypat
                 in str(err.value)
         assert env.mgr.data["plan"] == before
         assert len(calls) == 1 and len(reads) == 1             # the same inputs: not planned again
+        # Calibration moves a receiver's correction: nothing the planner reads.
+        layout_floor = bps.get_bps_data(env.hass)["floor"][0]
+        assert layout_floor["receivers"]
+        layout_floor["receivers"][0]["correction"] = 1.37
+        with pytest.raises(HomeAssistantError):
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert len(calls) == 1 and len(reads) == 1
         # Something changes (another spot switched off): planned again.
         other = next(t for t in before["targets"] if t["label"] not in env.mgr.data["disabled_spots"])
         await env.post("spot", label=other["label"], enabled=False)
@@ -1216,6 +1223,9 @@ def test_spots_switched_off_before_2_8_0_stay_off(tmp_path, monkeypatch):
         # A store that has the key keeps it as it is, empty or not.
         assert survey._normalize_state({**raw, "off_places": []})["off_places"] == []
         assert survey._normalize_state({**raw, "plan": None})["off_places"] == []
+        for junk in ({"floor": "F", "targets": 3}, {"floor": "F", "targets": [{"label": ["x"], "px": [1, 2]}]},
+                     {"floor": "F", "targets": ["x", None]}, {"floor": 5, "targets": [{"label": "a", "px": [1, 2]}]}):
+            assert survey._normalize_state({"plan": junk, "disabled_spots": ["a"]})["off_places"] == []
         # And the next plan BPS makes by itself keeps away from them.
         env.mgr.data = state
         seen = []
@@ -1261,6 +1271,68 @@ def test_switching_a_spot_on_and_off_again_gives_back_the_places(tmp_path, monke
         # Switching it off twice adds nothing twice.
         await env.post("spot", label=a["label"], enabled=False)
         assert len(env.mgr.data["off_places"]) == 4
+        # Switched on twice, then off: what it let go comes back all the same.
+        env.mgr.data["off_places"] = [p1]
+        env.mgr.data["disabled_spots"] = [a["label"]]
+        env.mgr.data["plan"]["freed"] = {}
+        await env.post("spot", label=a["label"], enabled=True)
+        await env.post("spot", label=a["label"], enabled=True)
+        await env.post("spot", label=a["label"], enabled=False)
+        assert sorted(map(tuple, (p["px"] for p in env.mgr.data["off_places"]))) == \
+            sorted(map(tuple, [p1["px"], a["px"]]))
+    asyncio.run(main())
+
+
+def test_a_place_another_spot_switched_on_doesnt_come_back(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        plan = env.mgr.data["plan"]
+        b, c = plan["targets"][0], plan["targets"][1]
+        floor = plan["floor"]
+        scale = bps.get_bps_data(env.hass)["floor"][0]["scale"]
+        x = {"floor": floor, "px": [b["px"][0] + 0.5 * scale, b["px"][1]]}
+        c["px"] = [x["px"][0] + 0.4 * scale, x["px"][1]]          # 0.4 m from X, 0.9 m from b
+        env.mgr.data["off_places"] = [x]
+        env.mgr.data["disabled_spots"] = [b["label"], c["label"]]
+        await env.post("spot", label=b["label"], enabled=True)
+        assert env.mgr.data["off_places"] == [] and env.mgr.data["plan"]["freed"] == {b["label"]: [x["px"]]}
+        await env.post("spot", label=c["label"], enabled=True)
+        assert env.mgr.data["plan"]["freed"] == {}                 # fine now, whoever let it go
+        await env.post("spot", label=b["label"], enabled=False)
+        assert env.mgr.data["off_places"] == [{"floor": floor, "px": b["px"]}]
+    asyncio.run(main())
+
+
+def test_a_spot_left_out_and_switched_back_on_is_the_users(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        place = env.mgr.data["plan"]["targets"][-1]
+        await env.post("spot", label=place["label"], enabled=False)
+        real_build = survey.core.build_plan
+
+        def build(*a, **k):
+            plan = real_build(*a, **k)
+            for n, target in enumerate(plan["targets"]):
+                target["off_near"] = n < 2
+                target["new"] = target["new"] and n >= 2
+            return plan
+        monkeypatch.setattr(survey.core, "build_plan", build)
+        env.world.battery = 20.0
+        env.world.publish_states()
+        with pytest.raises(HomeAssistantError):
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        first, second = env.mgr.data["plan"]["targets"][:2]
+        assert env.mgr.data["disabled_spots"] == [first["label"], second["label"]]
+        status, body = await env.post("spot", label=first["label"], enabled=True)
+        assert status == 200
+        shown = {t["label"]: t for t in body["plan"]["targets"]}
+        assert shown[first["label"]]["off_near"] is False and shown[second["label"]]["off_near"] is True
+        assert shown[first["label"]]["new"] is (first["near_m"] is None or first["near_m"] >= 1.0)
+        assert env.stored()["plan"]["targets"][0]["off_near"] is False
     asyncio.run(main())
 
 

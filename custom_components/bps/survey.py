@@ -1264,10 +1264,12 @@ def _normalize_state(raw):
         plan = state["plan"] or {}
         off = set(state["disabled_spots"])
         floor = plan.get("floor")
+        targets = plan.get("targets") if isinstance(plan.get("targets"), list) else []
         state["off_places"] = [{"floor": floor, "px": _xy(t.get("px"))}
-                               for t in plan.get("targets") or []
+                               for t in targets
                                if isinstance(floor, str) and isinstance(t, dict)
-                               and t.get("label") in off and _xy(t.get("px"))]
+                               and isinstance(t.get("label"), str) and t["label"] in off
+                               and _xy(t.get("px"))]
     state["runs"] = [r for r in raw.get("runs") or [] if isinstance(r, dict) and isinstance(r.get("id"), str)]
     if isinstance(raw.get("aliases"), dict):
         state["aliases"] = {k: v for k, v in raw["aliases"].items()
@@ -1809,7 +1811,8 @@ class SurveyManager:
         if unattended:
             # The planner's search is counted, not timed: the same inputs plan
             # the same spots, wherever the dock is.
-            inputs = _plan_inputs(reg, info, rooms, [spacing, per_room, edge_margin], visited, keep_off)
+            inputs = _plan_inputs(reg, {k: info.get(k) for k in ("scale", "zones")}, rooms,
+                                  [spacing, per_room, edge_margin], visited, keep_off)
             if self._refused_plan and self._refused_plan[0] == inputs:
                 raise SurveyError(**self._refused_plan[1])
         if read_dock is not None:
@@ -2069,7 +2072,9 @@ class SurveyManager:
         its switching on let go. Switched on, the places nearer than
         SURVEY_NEW_SPOT_M to it go (it may have been off because of one),
         but not those of spots still off; the plan keeps what went, in its
-        freed, so switching the spot off again puts them back."""
+        freed, so switching the spot off again puts them back (bar those near
+        a spot switched on since). A spot BPS left out (off_near) and the
+        user switched on is theirs from then on."""
         target = next((t for t in plan.get("targets") or [] if t.get("label") == label), {})
         px, floor = _xy(target.get("px")), plan.get("floor")
         if not px or not isinstance(floor, str):
@@ -2078,19 +2083,30 @@ class SurveyManager:
         scale = info.get("scale") if _is_num(info.get("scale")) and info.get("scale") > 0 else None
         places = self.data["off_places"]
         freed = plan.setdefault("freed", {})
+        def close(q):
+            d = math.hypot(q[0] - px[0], q[1] - px[1])
+            return d == 0 or (scale is not None and d / scale < core.SURVEY_NEW_SPOT_M)
         if enabled:
             still_off = {tuple(p) for p in (_xy(t.get("px")) for t in plan.get("targets") or []
                                             if t.get("label") in self.data["disabled_spots"]) if p}
 
             def near(p):
-                if p["floor"] != floor or tuple(p["px"]) in still_off:
-                    return False
-                d = math.hypot(p["px"][0] - px[0], p["px"][1] - px[1])
-                return d == 0 or (scale is not None and d / scale < core.SURVEY_NEW_SPOT_M)
+                return p["floor"] == floor and tuple(p["px"]) not in still_off and close(p["px"])
             gone = [p for p in places if near(p)]
+            # Fine now, whoever let them go first: another spot switched off
+            # again doesn't bring them back.
+            for other in [k for k in freed if k != label]:
+                freed[other] = [q for q in freed[other] if not close(q)]
+                if not freed[other]:
+                    del freed[other]
             if gone:
                 freed[label] = freed.get(label, []) + [p["px"] for p in gone]
             self.data["off_places"] = [p for p in places if not near(p)]
+            # Switched on by the user, it's no longer one BPS left out: new
+            # or not by the earlier stops alone, as near_m measures.
+            if target.get("off_near"):
+                target["off_near"] = False
+                target["new"] = target.get("near_m") is None or target["near_m"] >= core.SURVEY_NEW_SPOT_M
             return
         back = [list(p) for p in freed.pop(label, []) if _xy(p)] + [list(px)]
         for p in back:
