@@ -8273,7 +8273,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                         // go after it, and show what's there now
                         // (surveyAction looks again; the toast says why).
                         if (surveyFitTimer) { clearTimeout(surveyFitTimer); surveyFitTimer = null; }
-                        surveyFitShownAt = null;
+                        // (A field still typed in keeps the pair its typing
+                        // started under: its send is refused the same way.)
+                        if (!surveyFitTyping.size) surveyFitShownAt = null;
                         surveyFitDraft.clear();
                         surveyFitKeep = false;
                         if (aliases) surveyRendered.regTable = null;

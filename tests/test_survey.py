@@ -912,8 +912,11 @@ def test_a_robot_that_switches_maps_by_itself_leaves_the_old_maps_line_up_behind
         assert body["settings"]["map_entity"] == UPSTAIRS_EID
         assert (body["fit"], body["pins"], body["registration"], body["plan"]) == (NO_HOLDS, [], None, None)
         assert env.stored()["fit"] == holds and env.stored()["pins"]
-        body = await robot_on("Something unknown")   # no map known just now: no move
+        body = await robot_on("unavailable")         # no map known just now: no move
         assert body["settings"]["map_entity"] is None and body["fit"] == holds and body["registration"]
+        body = await robot_on("Something unknown")   # one BPS has no image of: another map
+        assert body["settings"]["map_entity"] is None and body["fit"] == NO_HOLDS
+        assert body["registration"] is None and env.stored()["fit"] == holds
         body = await robot_on("Map 0")
         assert body["fit"] == holds and body["pins"] and body["registration"]["map_entity"] == MAP_EID
 
@@ -2221,6 +2224,9 @@ def test_a_floor_gone_by_the_time_the_hold_is_taken_refuses_the_start(tmp_path, 
                         await bps.save_bps_data(env.hass, coords)
                 return pos
         env.mgr.link_factory = Link
+        # Picked by hand, so the floor in use stays 'F' through the rename:
+        # the run's own snapshot is what finds it gone.
+        assert (await env.post("settings", floor="F"))[0] == 200
         status, res = await env.post("start", max_spots=1, dwell=60)
         assert renamed
         assert status == 400 and "Floor 'F' is gone from the BPS layout" in res["error"], res

@@ -48,6 +48,7 @@ from . import robot_calibration as robot_cal
 from . import survey_core as core
 from .access import is_admin
 from .calibration import (
+    _normalize,
     async_hold_auto_calibration,
     calibration_hold,
     release_auto_calibration_hold,
@@ -326,10 +327,13 @@ def robot_on_another_map(hass, vacuum, map_entity, ent_reg=None):
     """Where the robot's Roborock selected-map select says it is, when that's
     known and another map than map_entity: that map's image (entity id), or
     its name when BPS has no image of it. None when it's map_entity, or not
-    known (no select, unavailable, a map found by name, which has no unique
-    id to compare with, or map_entity's name no longer among the robot's
-    maps: one renamed in the Roborock app keeps its image's old unique id
-    until Home Assistant restarts)."""
+    known (no select, unavailable, or a map found by name, which has no
+    unique id to compare with).
+
+    A map made or renamed in the Roborock app has no image (by its new name)
+    until Home Assistant restarts: it's another map till then. A rename and
+    a map deleted for a new one read the same, and a line-up driven on the
+    wrong one mixes two maps' millimetres: no guessing which it was."""
     ent_reg = ent_reg or er.async_get(hass)
     slug = _vacuum_slug(ent_reg, vacuum)
     entry = ent_reg.async_get(map_entity) if slug and map_entity else None
@@ -337,16 +341,42 @@ def robot_on_another_map(hass, vacuum, map_entity, ent_reg=None):
     uid = str(getattr(entry, "unique_id", "") or "")
     if entry is None or not uid.startswith(prefix):     # (only roborock_custom_map's have it)
         return None
-    select = ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}")
-    st = hass.states.get(select) if select else None
-    current = None if st is None else st.state
+    current = _state(hass, ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}"))
     if current in (None, "unknown", "unavailable") or uid == prefix + current:
         return None
     on = next((m["entity_id"] for m in vacuum_maps(hass, vacuum, ent_reg) if m["selected"]), None)
-    if on:
-        return on if on != map_entity else None
-    options = (st.attributes or {}).get("options")
-    return f"its '{current}' map" if isinstance(options, list) and uid[len(prefix):] in options else None
+    return on or f"its '{current}' map"
+
+
+def robot_map_without_image(hass, vacuum, ent_reg=None):
+    """The name of the map the robot's select says it's on, when BPS has no
+    image of it (none, or disabled): a map new or renamed in the Roborock
+    app, until Home Assistant restarts. Else None."""
+    ent_reg = ent_reg or er.async_get(hass)
+    slug = _vacuum_slug(ent_reg, vacuum)
+    if not slug:
+        return None
+    current = _state(hass, ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}"))
+    if current in (None, "unknown", "unavailable"):
+        return None
+    if any(m["selected"] for m in vacuum_maps(hass, vacuum, ent_reg)):
+        return None
+    return current
+
+
+def map_name_gone(hass, vacuum, map_entity, ent_reg=None):
+    """Whether map_entity's map is no longer among the robot's maps by its
+    name (the select's options): renamed (or deleted) in the Roborock app."""
+    ent_reg = ent_reg or er.async_get(hass)
+    slug = _vacuum_slug(ent_reg, vacuum)
+    entry = ent_reg.async_get(map_entity) if slug and map_entity else None
+    prefix = f"{slug}_custom_map_"
+    uid = str(getattr(entry, "unique_id", "") or "")
+    if entry is None or not uid.startswith(prefix):
+        return False
+    st = hass.states.get(ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}") or "")
+    options = (st.attributes or {}).get("options") if st is not None else None
+    return isinstance(options, list) and uid[len(prefix):] not in options
 
 
 def vacuum_maps(hass, vacuum, ent_reg=None):
@@ -355,39 +385,23 @@ def vacuum_maps(hass, vacuum, ent_reg=None):
     They sit on another device than the vacuum since HA's 2026 device split,
     so they are matched on unique id (f"{duid_slug}_custom_map_{map name}"),
     and the one whose name is the Roborock "selected map" select's current
-    option is the map the robot is using now. A map renamed in the Roborock
-    app keeps its image's old name until Home Assistant restarts: when the
-    robot's map is the only one of its maps with no image, and one image's
-    name is the only one no longer among them, that image is the one."""
+    option is the map the robot is using now."""
     ent_reg = ent_reg or er.async_get(hass)
     slug = _vacuum_slug(ent_reg, vacuum)
     maps = []
     if slug:
         prefix = f"{slug}_custom_map_"
         select = ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}")
-        st = hass.states.get(select) if select else None
-        current = None if st is None else st.state
-        known = current not in (None, "unknown", "unavailable")
-        names = {}                      # map name -> its image, disabled ones too
+        current = _state(hass, select)
         for entry in _registry_entries(ent_reg):
             uid = str(getattr(entry, "unique_id", "") or "")
             if getattr(entry, "platform", None) != "roborock_custom_map" \
-                    or _domain(entry.entity_id) != "image" or not uid.startswith(prefix):
-                continue
-            names[uid[len(prefix):]] = entry.entity_id
-            if getattr(entry, "disabled_by", None):
+                    or _domain(entry.entity_id) != "image" or not uid.startswith(prefix) \
+                    or getattr(entry, "disabled_by", None):
                 continue
             maps.append({"entity_id": entry.entity_id, "name": _friendly(hass, entry.entity_id, entry),
-                         "selected": known and uid == prefix + current})
-        options = (st.attributes or {}).get("options") if st is not None else None
-        if isinstance(options, list):
-            # (The robot's map having no image, none was selected above; a
-            # disabled image isn't listed, so then none is.)
-            no_image = [o for o in options if o not in names]
-            gone = [n for n in names if n not in options]
-            if no_image == [current] and len(gone) == 1:
-                for m in maps:
-                    m["selected"] = m["entity_id"] == names[gone[0]]
+                         "selected": current not in (None, "unknown", "unavailable")
+                         and uid == prefix + current})
     if not maps and vacuum:
         # Nothing in the registry (no roborock_custom_map entries for this
         # robot): image entities named after the vacuum that carry rooms.
@@ -1298,6 +1312,14 @@ def _empty_state():
             "plan_options": None, "off_places": []}
 
 
+def _same_floor(a, b):
+    """One floor by BPS's rule (its name, ignoring case and spaces at either
+    end): for the places switched off and the earlier stops, which only
+    steer where spots go. A line-up compares exactly: a floor made again
+    under a new spelling may have another floor plan."""
+    return isinstance(a, str) and isinstance(b, str) and _normalize(a) == _normalize(b)
+
+
 def _normalize_state(raw):
     """What the Store holds, with anything malformed dropped: a hand-edited or
     half-old file must not take the panel down."""
@@ -1546,7 +1568,7 @@ class SurveyManager:
                 (reg or {}).get("floor") or settings.get("floor")),
             # Where the places switched off are, on the floor in view.
             "off_places": [list(p["px"]) for p in self.data["off_places"]
-                           if p["floor"] == ((reg or {}).get("floor") or settings.get("floor"))],
+                           if _same_floor(p["floor"], (reg or {}).get("floor") or settings.get("floor"))],
             "schedule": {**self.data["schedule"], "last": self.data["schedule_last"],
                          "look_min": SCHEDULE_LOOK_S // 60, "days_max": SCHEDULE_DAYS_MAX,
                          "day": [_hhmm(SCHEDULE_DAY_START_MIN), _hhmm(SCHEDULE_DAY_END_MIN)],
@@ -1647,7 +1669,7 @@ class SurveyManager:
                     # look_again: the panel looks again (it showed the line-up).
                     raise SurveyError("The robot is on another map than the one lined up (or another "
                                       "robot or floor is chosen): look again, then switch it back or "
-                                      "line it up.", look_again=True)
+                                      "line it up." + self._rename_hint(settings), look_again=True)
                 shown = body.get("shown")
                 if action in _SHOWN_ACTIONS and isinstance(shown, dict) and any(
                         settings.get(k) and (shown[k] != settings[k] if shown.get(k) else self._moved(settings))
@@ -1696,7 +1718,35 @@ class SurveyManager:
         if on is None:
             return None
         return (f"The robot is on {on}, not on {self._map_for(settings)}, the map picked here: switch "
-                "the robot to that map first (or pick the one it's on).")
+                "the robot to that map first (or pick the one it's on)." + self._rename_hint(settings))
+
+    def _rename_hint(self, settings):
+        """For a refusal over the robot being on another map: when that's one
+        BPS has no image of, and the map lined up (or picked) is gone from the
+        robot's maps by its name, it was most likely renamed."""
+        vacuum, map_entity = settings.get("vacuum"), self._map_for(settings)
+        if not (robot_map_without_image(self.hass, vacuum) and map_name_gone(self.hass, vacuum, map_entity)):
+            return ""
+        return (f" (Renamed {map_entity}'s map in the Roborock app? Restart Home Assistant: its image "
+                "takes the new name then, and you line up again on it.)")
+
+    def _no_map_text(self, settings):
+        """Why no map is known just now, and what to do."""
+        name = robot_map_without_image(self.hass, settings.get("vacuum"))
+        if name:
+            return (f"BPS has no image of the robot's map '{name}' (a map made or renamed in the "
+                    "Roborock app gets one when Home Assistant restarts): switch the robot to a map BPS "
+                    "has, or restart Home Assistant, then pick it.")
+        return "Pick the robot's map first."
+
+    def _pair_still(self, settings, refusal):
+        """After a robot read, which can take half a minute: the robot, map
+        and floor checked before it are still the ones in use, and the robot
+        is on that map. Else SurveyError(refusal), with nothing touched."""
+        now = self.effective_settings(self.candidates(fresh=True))
+        if any(now[k] != settings[k] for k in _PAIR) or self._robot_elsewhere(now):
+            raise SurveyError(refusal, problems=[refusal], look_again=True)
+        return now
 
     def _clear_line_up(self):
         """Let go of everything made for one robot, map and floor (see _PAIR,
@@ -1775,7 +1825,7 @@ class SurveyManager:
         # Nothing to line up on, and the holds typed are for no known pair:
         # refused before the line-up kept (maybe another map's) is touched.
         if not settings["map_entity"]:
-            raise SurveyError("Pick the robot's map first.")
+            raise SurveyError(self._no_map_text(settings))
         if not settings["floor"]:
             raise SurveyError("Pick the floor first.")
         kept = None
@@ -1911,7 +1961,7 @@ class SurveyManager:
         # A pin is robot mm on one map and px on one floor: both known
         # before the robot is read, so it's never kept for neither.
         if not settings["map_entity"]:
-            raise SurveyError("Pick the robot's map first.")
+            raise SurveyError(self._no_map_text(settings))
         if not settings["floor"]:
             raise SurveyError("Pick the floor first.")
         elsewhere = self._elsewhere_text(settings)
@@ -1929,10 +1979,8 @@ class SurveyManager:
         # The read can take half a minute: a robot that switched maps (or a
         # pair no longer known) meanwhile was read on another map than the
         # one checked. Nothing is touched then.
-        now = self.effective_settings(self.candidates(fresh=True))
-        if any(now[k] != settings[k] for k in _PAIR) or self._robot_elsewhere(now):
-            raise SurveyError("The robot's map (or the floor) changed while the robot was read: look "
-                              "again, then add the pin.", look_again=True)
+        now = self._pair_still(settings, "The robot's map (or the floor) changed while the robot was "
+                                         "read: look again, then add the pin.")
         if self._moved(now):
             # Taken on the map the robot switched to: its line-up starts
             # afresh, with nothing of the old map's pins or holds.
@@ -1991,7 +2039,7 @@ class SurveyManager:
         edge_margin = _number(body, "edge_margin", core.SURVEY_EDGE_MARGIN_M, 0.0, 5.0)
         visited = self._earlier_stops(reg.get("floor")) if _flag(body, "new_spots") else []
         floor = reg.get("floor")
-        keep_off = [p["px"] for p in self.data["off_places"] if p["floor"] == floor]
+        keep_off = [p["px"] for p in self.data["off_places"] if _same_floor(p["floor"], floor)]
         inputs = None
         if unattended:
             # The planner's search is counted, not timed: the same inputs plan
@@ -2018,6 +2066,9 @@ class SurveyManager:
                     except Exception as e:  # noqa: BLE001
                         _LOGGER.warning("Robot survey: couldn't read the docked robot (%s); the tour "
                                         "is ordered from the first spot", e)
+                    if dock_mm is not None:
+                        self._pair_still(settings, "The robot's map (or the floor) changed while its "
+                                                   "dock was read: look again, then plan.")
         job = functools.partial(core.build_plan, reg, info, rooms, dock_mm=dock_mm, spacing=spacing,
                                 per_room=per_room, edge_margin=edge_margin,
                                 map_entity=reg.get("map_entity"), visited_px=list(visited),
@@ -2096,14 +2147,15 @@ class SurveyManager:
             # Stop or an unload calls it off, as during the panel's Start.
             self._stop_pending = False
             epoch = self._epoch
-            if self.data["registration"] and self._moved(self.effective_settings(self.candidates(fresh=True))):
+            now = self.effective_settings(self.candidates(fresh=True))
+            if self.data["registration"] and self._moved(now):
                 # Set aside, as the panel shows it, not let go: the robot may
                 # switch back to its map by itself, and lining up again on
                 # another one is the user's call. (Nothing lined up: the
                 # Start below says so.)
                 raise SurveyError("Not starting: the robot is on another map than the one lined up "
                                   "(or another robot or floor is chosen): switch it back, or line it "
-                                  "up again in the panel.")
+                                  "up again in the panel." + self._rename_hint(now))
             vacuum = self.effective_settings()["vacuum"]
             if new_plan and vacuum and self.data["registration"] \
                     and (not self.data["plan"] or self._plan_driven()):
@@ -2125,7 +2177,8 @@ class SurveyManager:
     async def _dock_for_plan(self, vacuum, context):
         """Where the docked robot is, in its millimetres, or SurveyError in
         preflight's words when it isn't on its dock or can't be read."""
-        elsewhere = self._elsewhere_text(self.effective_settings())
+        settings = self.effective_settings()
+        elsewhere = self._elsewhere_text(settings)
         if elsewhere:
             raise SurveyError(f"Not starting: {elsewhere}", problems=[elsewhere])
         link = self._make_link(vacuum, context)
@@ -2133,11 +2186,14 @@ class SurveyManager:
         if problem:
             raise SurveyError(f"Not starting: {problem}", problems=[problem])
         try:
-            return await _read_on_dock(link, "planning")
+            dock_mm = await _read_on_dock(link, "planning")
         except SurveyError:
             raise
         except Exception as e:  # noqa: BLE001
             raise SurveyError(f"Not starting: couldn't read where the docked robot is: {e}") from e
+        self._pair_still(settings, "Not starting: the robot's map (or the floor) changed while its "
+                                   "dock was read.")
+        return dock_mm
 
     def _earlier_stops(self, floor):
         """Where the robot stood at the kept stops of the runs the panel lists
@@ -2145,7 +2201,7 @@ class SurveyManager:
         with new spots keeps away from."""
         out = []
         for run in self.data["runs"]:
-            if run.get("floor") != floor:
+            if not _same_floor(run.get("floor"), floor):
                 continue
             for stop in run.get("stops") or []:
                 xy = _xy(stop.get("truth_px")) if isinstance(stop, dict) else None
@@ -2282,11 +2338,11 @@ class SurveyManager:
             return
         places = self.data["off_places"]
         if enabled:
-            self.data["off_places"] = [p for p in places if not (p["floor"] == floor and p["px"] == px)]
+            self.data["off_places"] = [p for p in places if not (_same_floor(p["floor"], floor) and p["px"] == px)]
             if target.get("off_near"):
                 _now_the_users(target)
             self._recheck_left_out(plan)
-        elif not any(p["floor"] == floor and p["px"] == px for p in places):
+        elif not any(_same_floor(p["floor"], floor) and p["px"] == px for p in places):
             self.data["off_places"] = places + [{"floor": floor, "px": px}]
 
     def _recheck_left_out(self, plan):
@@ -2297,7 +2353,7 @@ class SurveyManager:
         scale = info.get("scale")
         if not (_is_num(scale) and scale > 0):
             return
-        places = [p["px"] for p in self.data["off_places"] if p["floor"] == floor]
+        places = [p["px"] for p in self.data["off_places"] if _same_floor(p["floor"], floor)]
         back = []
         for t in plan.get("targets") or []:
             px = _xy(t.get("px"))
@@ -2372,7 +2428,13 @@ class SurveyManager:
             return problems, [], notes, None
         if reg.get("problems"):
             problems.append(_UNSOUND_FIT + str(reg["problems"][0]))
-        if reg.get("floor") != settings["floor"] or reg.get("map_entity") != settings["map_entity"]:
+        # Not known just now (no default: two floors, two maps, the robot on
+        # one BPS has no image of): nothing was picked, so say what to pick.
+        unknown = ([] if settings["map_entity"] else [self._no_map_text(settings)]) \
+            + ([] if settings["floor"] else ["Pick the floor first."])
+        problems += unknown
+        if not unknown and (reg.get("floor") != settings["floor"]
+                            or reg.get("map_entity") != settings["map_entity"]):
             problems.append(f"The map was lined up for {reg.get('map_entity')} on floor "
                             f"'{reg.get('floor')}', but another map or floor is picked now: line it "
                             "up again.")
@@ -2440,7 +2502,7 @@ class SurveyManager:
                          "dock. " + _limit_note(opts.max_minutes, len(targets), dwell))
         prepared = SimpleNamespace(link=link, opts=opts, targets=targets, snap=snap, reg=reg,
                                    plan=plan, tracker=tracker, vacuum=vacuum, entities=entities,
-                                   links=links, relinked=relinked)
+                                   links=links, relinked=relinked, settings=settings)
         return problems, warnings, notes, prepared
 
     async def _act_preflight(self, body, context):
@@ -2471,6 +2533,14 @@ class SurveyManager:
             raise SurveyError(f"Couldn't read where the docked robot is: {e}",
                               warnings=warnings, notes=notes) from e
         self._refuse_if_called_off(epoch)
+        try:
+            # The read took up to half a minute: a robot that switched maps
+            # meanwhile would drive this map's spots on another.
+            self._pair_still(prep.settings, "Not starting: the robot's map (or the floor) changed "
+                                            "while its dock was read.")
+        except SurveyError as e:
+            raise SurveyError(str(e), problems=[str(e)], warnings=warnings, notes=notes,
+                              look_again=True) from e
         plan_dock = prep.plan.get("dock_mm")
         if plan_dock and math.hypot(dock_mm[0] - plan_dock[0],
                                     dock_mm[1] - plan_dock[1]) / 1000.0 > core.SURVEY_FRAME_TOL_M:

@@ -749,8 +749,9 @@ and the panel looks again.
 Picking a map in the panel doesn't move the robot. While the robot says it's
 on another map than the one picked (one BPS has no image of too), pins and runs
 wait for it, and a plan is ordered from its first spot instead of the dock. A
-map you rename in the Roborock app is still the same map, until Home Assistant
-restarts: its image then gets the new name, so line up again on it.
+map you make or rename in the Roborock app has no image in BPS (by its new name)
+until Home Assistant restarts: till then the robot counts as on another map.
+After the restart, line up again on its image.
 
 #### 4: Plan the spots
 
