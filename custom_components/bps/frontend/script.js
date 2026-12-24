@@ -4474,18 +4474,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         // Hover reveals the name of the receiver under the cursor (names are
         // hidden by default to avoid overlap). Repaint only when it changes.
         const pos = (drawToolActive() || !mapReady()) ? null : zoneMousePos(event);
-        const hit = pos ? hitReceiverAt(pos) : null;
+        // A survey spot or cross a click would take comes first, as the click
+        // itself does (mouseup); then a receiver icon, then the link under
+        // the cursor. Both reveal labels on demand (the receiver's own name;
+        // the link's distance pill), so a change in either needs a repaint.
+        const overSpot = pos ? surveyHitSpot(pos) : null;
+        const hit = (pos && !overSpot) ? hitReceiverAt(pos) : null;
         const next = hit ? hit.entity_id : null;
-        // A receiver icon takes priority; otherwise the link under the cursor.
-        // Both reveal labels on demand (the receiver's own name; the link's
-        // distance pill), so a change in either needs a repaint.
-        const overLink = (!next && pos) ? hitRecDistLinkAt(pos) : null;
+        const overLink = (!next && !overSpot && pos) ? hitRecDistLinkAt(pos) : null;
         let changed = false;
         if (next !== hoveredReceiver) { hoveredReceiver = next; changed = true; }
         if (overLink !== hoveredRecDistLink) { hoveredRecDistLink = overLink; changed = true; }
         if (changed) redrawAll();
-        // A survey spot that a click would toggle, or an armed pin, shows too.
-        const overSpot = (!next && !overLink && pos) ? surveyHitSpot(pos) : null;
+        // An armed pin shows too.
         canvas.style.cursor = (next || overLink || overSpot) ? "pointer"
             : surveyPinArmed() ? "crosshair" : "";
     });
@@ -6957,9 +6958,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         ctx.restore();
     }
 
-    // The plan spot under a map click, when clicking one would toggle it, or
-    // else the place switched off under it ({place: [x, y]}: forget it):
-    // survey tab, admin, no run, nothing in flight, on the plan's floor.
+    // What a map click would take: the plan spot under it ({label, plan}, the
+    // plan shown now, so a poll before the button comes up can't pair the
+    // label with a newer plan), or the place switched off under it ({place:
+    // [x, y]}: forget it), whichever is nearer (a spot sitting on its own
+    // place wins: switching it on forgets the place); null for neither.
+    // Survey tab, admin, no run, nothing in flight, on the plan's floor.
     function surveyHitSpot(pos) {
         if (!surveyReady || !surveyStatus || !surveyTabShown() || !pos) return null;
         if (!surveyStatus.is_admin || surveyRunActive() || surveyBusy || surveyPinMode) return null;
@@ -6970,14 +6974,16 @@ document.addEventListener('DOMContentLoaded', async () => {
             const d = Math.hypot(s.t.px[0] - pos.x, s.t.px[1] - pos.y);
             if (d <= hitR && d < bestD) { best = s; bestD = d; }
         });
-        if (best) return best.t.label;
         const placeR = 14 / (view.zoom || 1);
         let place = null, placeD = Infinity;
         surveyOffPlacesPx(surveyStatus).forEach(p => {
             const d = Math.hypot(p[0] - pos.x, p[1] - pos.y);
             if (d <= placeR && d < placeD) { place = p; placeD = d; }
         });
-        return place ? { place } : null;
+        if (place && placeD < bestD) return { place };
+        if (!best) return null;
+        const plan = surveyStatus.plan;
+        return { label: best.t.label, plan: plan && plan.id ? plan.id : null };
     }
     function surveyPinArmed() {
         return !!surveyReady && surveyPinMode && surveyTabShown();
@@ -6995,8 +7001,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             surveyForgetPlace(spotLabel.place);
             return true;
         }
-        if (spotLabel) {
-            surveyToggleSpot(spotLabel);
+        if (spotLabel && spotLabel.label) {
+            surveyToggleSpot(spotLabel.label, spotLabel.plan);
             return true;
         }
         return false;
@@ -7588,11 +7594,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (ok) await surveyAction({ action: "forget_places" });
     }
 
-    function surveyOffPlacesLine(n) {
+    // running: no crosses are drawn, and none can be clicked or forgotten.
+    function surveyOffPlacesLine(n, running) {
         if (!n) return "";
-        return `${n} place${n === 1 ? "" : "s"} you switched off ${n === 1 ? "is" : "are"} kept out of `
-            + "every plan on this floor, a metre clear (the crosses on the map). Click one to "
-            + "forget it, or forget them all to plan there again.";
+        const kept = `${n} place${n === 1 ? "" : "s"} you switched off ${n === 1 ? "is" : "are"} kept out of `
+            + "every plan on this floor, a metre clear";
+        return running ? `${kept}.`
+            : `${kept} (the crosses on the map). Click one to forget it, or forget them all to plan there again.`;
     }
 
     function renderSurveyPlan(st, lock) {
@@ -7628,7 +7636,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         // metre clear of until they're forgotten.
         const offN = surveyOffPlacesShown(st);
         surveyOffPlaces.style.display = offN ? "" : "none";
-        surveyOffPlacesText.textContent = surveyOffPlacesLine(offN);
+        surveyOffPlacesText.textContent = surveyOffPlacesLine(offN, surveyRunActive(st));
         surveyForgetPlaces.disabled = lock;
         const skipped = (plan && Array.isArray(plan.skipped)) ? plan.skipped : [];
         const key = JSON.stringify(skipped);
@@ -8319,12 +8327,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (Array.isArray(d.rooms)) surveyNoteFitFailure(e, surveyAliases());
         if (Array.isArray(d.rooms) || d.fit_dropped) pollSurvey();
     }
-    function surveyToggleSpot(label) {
+    // shownPlan: the id of the plan the click was on (surveyHitSpot).
+    function surveyToggleSpot(label, shownPlan) {
         const plan = surveyStatus && surveyStatus.plan;
         if (!plan) return;
         const off = new Set(Array.isArray(plan.disabled) ? plan.disabled : []);
         // Named by the plan shown: one BPS made since is refused, and looked at.
-        surveyAction({ action: "spot", label, enabled: off.has(label), plan: plan.id || null },
+        surveyAction({ action: "spot", label, enabled: off.has(label),
+                       plan: shownPlan === undefined ? (plan.id || null) : shownPlan },
                      { onError: () => pollSurvey() });
     }
 

@@ -1492,7 +1492,8 @@ SURVEY_NEW_SPOT_M = 1.0
 # their deepest new spot came up short of spots or of new ones (_best_spots):
 # candidates x spots per first pick tried, and one unit a distance in the
 # search over sets. At most about a second of Python on a desktop, a few on
-# a Raspberry Pi; it runs in the executor.
+# a Raspberry Pi; it runs in the executor. A plan with earlier stops and
+# rooms the places switched off narrow gets twice that (plan_targets).
 SURVEY_PLAN_BUDGET = 3_000_000
 SURVEY_DWELL_S = 90.0          # STOP_SETTLE_S of it settles, the rest counts
 # The night no run starts in (preflight), unless allowed: from 22:00 to 07:00.
@@ -1624,7 +1625,8 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
     farthest from the earlier stops and the spots already chosen, new ones
     first (the spacing_m between this plan's spots holds as ever). When that
     leaves it short of spots, or with spots that aren't new, it searches for
-    better ones (_best_spots, out of one SURVEY_PLAN_BUDGET for the plan):
+    better ones (_best_spots, out of one SURVEY_PLAN_BUDGET for the plan, and
+    one more for what rooms avoid_px narrows get without earlier stops):
     never fewer spots than it gets without earlier stops, then as many new
     ones as it can find, and the spots that still aren't new as far from the
     earlier stops as the spacing lets.
@@ -1641,9 +1643,10 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
 
     avoid_px: places to keep a metre clear of (the ones the user switched
     off): a room plans from its candidates at least SURVEY_NEW_SPOT_M from
-    every one of them, as if the others weren't there (one they narrow
-    searches for as many spots as it can fit). Only a room with no such
-    candidate plans from all of its own, and its targets nearer than
+    every one of them, as if the others weren't there. One whose spots
+    without them would have had one that near is narrowed, and searches for
+    as many spots as it can fit; any other gets the spots it gets without
+    them. Only a room with no such candidate plans from all of its own, and its targets nearer than
     SURVEY_NEW_SPOT_M to one carry off_near (never new). With avoid_px
     given, every target carries off_near. They count for nothing else:
     near_m and new go by the earlier stops alone.
@@ -1691,8 +1694,12 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
         cands.sort(key=lambda c: (-c[0], c[1]))
         # A metre clear of the places switched off, when the room has room.
         clear = [c for c in cands if not too_near(c[1])] if avoid else cands
-        # Fewer candidates than it had: worth the search for as many spots.
-        narrowed = bool(clear) and len(clear) < len(cands)
+        # Narrowed: a spot of its own spread is too near one, so it searches
+        # for as many spots as fit. Otherwise those spots stand (taking out
+        # candidates it never picks changes nothing in a spread).
+        narrowed = bool(clear) and len(clear) < len(cands) and any(
+            too_near(cands[i][1]) for i in
+            _spread_spots(cands, [math.inf] * len(cands), [True] * len(cands), scale, spacing_m, per_room, 0))
         cands = clear or cands
         # Per candidate, in pixels: to the nearest earlier stop, and whether
         # that makes it new.

@@ -1292,17 +1292,41 @@ def test_a_full_room_still_looks_for_more_new_spots():
 
 
 def test_a_room_the_places_narrow_never_gets_fewer_spots_for_earlier_stops():
-    # Narrowed, it fits 2 spots where its plain spread has 1. Earlier stops on
-    # exactly those 2 left one new spot to find: never 1 new over 2 old.
-    reg, rooms, info = _rect_rooms({"Den": (0, 0, 266.7, 278.8)}, FLOOR_SCALE)
+    # A cross 0.66 m from its plain spread's one spot narrows it, and it fits
+    # 2 spots then. Earlier stops on exactly those 2 left one new spot to
+    # find: never 1 new over 2 old.
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 270.7, 267.9)}, FLOOR_SCALE)
     kw = dict(spacing_m=2.0, per_room=3, edge_margin_m=0.75)
-    avoid = [[149.5, 252.9], [244.8, 76.7]]
+    avoid = [[118.0, 60.2]]
     plain, _ = ev.plan_targets(reg, info, rooms, **kw)
     alone, _ = ev.plan_targets(reg, info, rooms, avoid_px=avoid, **kw)
-    assert len(plain) == 1 and len(alone) == 2
+    assert len(plain) == 1 and _gap_m(plain[0], avoid) < 1.0 and len(alone) == 2
     after, _ = ev.plan_targets(reg, info, rooms, avoid_px=avoid, visited_px=[t["px"] for t in alone], **kw)
     assert len(after) >= 2 and not any(t["off_near"] for t in after)
     assert all(_gap_m(t, avoid) >= 1.0 for t in after)
+
+
+def test_a_cross_clear_of_a_rooms_spots_leaves_them_as_they_are():
+    # Crosses 1.56 m from the room's one spot: the room plans as without
+    # them (no search for more), so a before-and-after keeps its spots.
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 266.7, 278.8)}, FLOOR_SCALE)
+    kw = dict(spacing_m=2.0, per_room=3, edge_margin_m=0.75)
+    plain, _ = ev.plan_targets(reg, info, rooms, **kw)
+    avoid = [[149.5, 252.9], [244.8, 76.7]]
+    plan, _ = ev.plan_targets(reg, info, rooms, avoid_px=avoid, **kw)
+    assert [t["px"] for t in plan] == [t["px"] for t in plain]
+    assert all(_gap_m(t, avoid) >= 1.0 and t["off_near"] is False for t in plan)
+    import random
+    rng = random.Random(4)
+    for _ in range(60):
+        w, h = rng.uniform(150, 420), rng.uniform(150, 420)
+        reg, rooms, info = _rect_rooms({"Den": (0, 0, w, h)}, FLOOR_SCALE)
+        kw = dict(spacing_m=rng.choice([1.0, 1.5, 2.0]), per_room=rng.choice([1, 2, 3, 4]), edge_margin_m=0.75)
+        plain, _ = ev.plan_targets(reg, info, rooms, **kw)
+        avoid = [[rng.uniform(-50, w + 50), rng.uniform(-50, h + 50)] for _ in range(rng.randint(1, 3))]
+        plan, _ = ev.plan_targets(reg, info, rooms, avoid_px=avoid, **kw)
+        if all(_gap_m(t, avoid) >= 1.0 for t in plain):
+            assert [t["px"] for t in plan] == [t["px"] for t in plain], (w, h, kw, avoid)
 
 
 def test_rooms_the_places_narrow_keep_their_count_whatever_the_earlier_stops():

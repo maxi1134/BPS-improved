@@ -17,7 +17,7 @@ import pytest
 import bps
 from bps import survey
 from homeassistant.exceptions import HomeAssistantError
-from test_survey import ADMIN, TRACKER, UPSTAIRS_EID, USER, VAC, Env
+from test_survey import ADMIN, TRACKER, UPSTAIRS_EID, USER, VAC, Env, make_rooms
 
 YAML = Path(bps.__file__).parent / "services.yaml"
 
@@ -1369,7 +1369,8 @@ def test_the_forget_line_counts_the_places(tmp_path):
     if NODE is None:
         pytest.skip("node not installed")
     js = _fn("surveyOffPlacesLine") + r"""
-console.log(JSON.stringify([surveyOffPlacesLine(0), surveyOffPlacesLine(1), surveyOffPlacesLine(3)]));
+console.log(JSON.stringify([surveyOffPlacesLine(0), surveyOffPlacesLine(1), surveyOffPlacesLine(3),
+                            surveyOffPlacesLine(2, true)]));
 """
     out = _node(tmp_path, js)
     assert out[0] == ""
@@ -1377,6 +1378,8 @@ console.log(JSON.stringify([surveyOffPlacesLine(0), surveyOffPlacesLine(1), surv
                       "(the crosses on the map). Click one to forget it, or forget them all to plan "
                       "there again.")
     assert out[2].startswith("3 places you switched off are kept out of every plan")
+    # During a run no cross is drawn or clicked: nothing about them.
+    assert out[3] == "2 places you switched off are kept out of every plan on this floor, a metre clear."
 
 
 
@@ -1495,8 +1498,9 @@ async function surveyAction(body) { sent.push(body); }
   globalThis.surveyTabShown = () => true;
   globalThis.surveyPinMode = false;
   const toggled = [];
-  globalThis.surveyToggleSpot = (l) => toggled.push(l);
-  const ours = [surveyMapClick({place: [3, 4]}, {x: 3, y: 4}), surveyMapClick("hall-1", {x: 0, y: 0})];
+  globalThis.surveyToggleSpot = (l, plan) => toggled.push([l, plan]);
+  const ours = [surveyMapClick({place: [3, 4]}, {x: 3, y: 4}),
+                surveyMapClick({label: "hall-1", plan: "p1"}, {x: 0, y: 0})];
   await new Promise(r => setTimeout(r, 0));
   answer = false;                                        // a place click declined: nothing sent
   ours.push(surveyMapClick({place: [5, 6]}, {x: 5, y: 6}));
@@ -1511,7 +1515,7 @@ async function surveyAction(body) { sent.push(body); }
     assert out["asked"][1][0].startswith("Forget the 3 places you switched off?")
     assert out["asked"][2][0].startswith("Forget this place you switched off?")
     assert out["sent"] == [{"action": "forget_places"}, {"action": "forget_places", "px": [3, 4]}]
-    assert out["toggled"] == ["hall-1"] and out["ours"] == [True, True, True]
+    assert out["toggled"] == [["hall-1", "p1"]] and out["ours"] == [True, True, True]
 
 
 
@@ -1616,14 +1620,19 @@ surveyToggleSpot("hall-1");
 surveyToggleSpot("hall-2");
 surveyStatus = {plan: {disabled: []}};
 surveyToggleSpot("hall-1");
+surveyStatus = {plan: {id: "newer", disabled: []}};
+surveyToggleSpot("hall-1", "abc123def456");      // pressed on the older plan
+surveyToggleSpot("hall-1", null);                // pressed on one from before ids
 console.log(JSON.stringify({sent, polled}));
 """
     out = _node(tmp_path, js)
     assert out["sent"] == [
         {"action": "spot", "label": "hall-1", "enabled": False, "plan": "abc123def456"},
         {"action": "spot", "label": "hall-2", "enabled": True, "plan": "abc123def456"},
+        {"action": "spot", "label": "hall-1", "enabled": False, "plan": None},
+        {"action": "spot", "label": "hall-1", "enabled": False, "plan": "abc123def456"},
         {"action": "spot", "label": "hall-1", "enabled": False, "plan": None}]
-    assert out["polled"] == 3
+    assert out["polled"] == 5
 
 
 
@@ -1639,20 +1648,62 @@ function surveyTabShown() { return true; }
 function surveyRunActive() { return running; }
 function surveyFloorName() { return "Home"; }
 function sameFloorName(a, b) { return a === b; }
-let surveyStatus = {is_admin: true, off_places: [[100, 100], [300, 100]]};
-function surveyTargets() { return [{t: {label: "hall-1", px: [100, 100]}}, {t: {label: "hall-2", px: [200, 300]}}]; }
+let surveyStatus = {is_admin: true, off_places: [[100, 100], [300, 100], [520, 100]],
+                    plan: {id: "p1"}};
+function surveyTargets() {
+  return [{t: {label: "hall-1", px: [100, 100]}}, {t: {label: "hall-2", px: [200, 300]}},
+          {t: {label: "hall-3", px: [510, 100]}}];
+}
 const out = [
   surveyHitSpot({x: 104, y: 100}),     // a spot sitting on its own place: the spot
   surveyHitSpot({x: 304, y: 100}),     // a place: 4 px off, inside 14 / zoom
   surveyHitSpot({x: 308, y: 100}),     // 8 px off: outside
   surveyHitSpot({x: 200, y: 290}),     // a spot: 10 px off, inside 24 / zoom
+  surveyHitSpot({x: 520, y: 100}),     // a cross 10 px from a spot: on the cross, the cross
+  surveyHitSpot({x: 514, y: 100}),     // nearer the spot: the spot
 ];
-surveyStatus = {is_admin: false, off_places: [[300, 100]]};
+view.zoom = 1;
+out.push(surveyHitSpot({x: 520, y: 100}));    // zoomed out: still the cross under it
+surveyStatus = {is_admin: true, off_places: [], plan: {}};
+out.push(surveyHitSpot({x: 100, y: 100}));    // a plan from before ids: no id
+surveyStatus = {is_admin: false, off_places: [[300, 100]], plan: {id: "p1"}};
 out.push(surveyHitSpot({x: 300, y: 100}));    // not an admin: nothing
-surveyStatus = {is_admin: true, off_places: [[300, 100]]};
+surveyStatus = {is_admin: true, off_places: [[300, 100]], plan: {id: "p1"}};
 running = true;
 out.push(surveyHitSpot({x: 300, y: 100}));    // during a run: nothing
 console.log(JSON.stringify(out));
 """
     out = _node(tmp_path, js)
-    assert out == ["hall-1", {"place": [300, 100]}, None, "hall-2", None, None]
+    spot = lambda label, plan="p1": {"label": label, "plan": plan}
+    assert out == [spot("hall-1"), {"place": [300, 100]}, None, spot("hall-2"), {"place": [520, 100]},
+                   spot("hall-3"), {"place": [520, 100]}, spot("hall-1", None), None, None]
+
+
+
+def test_clicks_on_a_set_aside_line_up_keep_it_for_the_robot_coming_back(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        env.hass.states.set(UPSTAIRS_EID, "x", rooms=make_rooms(), friendly_name="Upstairs")
+        await env.ready()
+        assert (await env.post("pin", px=[280, 480]))[0] == 200
+        status, body = await env.post("register")
+        assert status == 200
+        await env.post("plan")
+        plan = env.mgr.data["plan"]
+        kept = copy.deepcopy({k: env.stored()[k] for k in ("registration", "plan", "pins", "fit", "off_places")})
+        env.hass.states.set("select.robo_selected_map", "Upstairs")
+        env.mgr._candidates = None
+        label = plan["targets"][0]["label"]
+        for action, body in (("spot", {"label": label, "enabled": False, "plan": plan["id"]}),
+                             ("unpin", {"index": 0}), ("preflight", {}), ("start", {"max_spots": 1})):
+            status, answer = await env.post(action, **body)
+            assert status == 400 and "The robot is on another map than the one lined up" in answer["error"], action
+        assert {k: env.stored()[k] for k in kept} == kept
+        env.hass.states.set("select.robo_selected_map", "Map 0")
+        env.mgr._candidates = None
+        status, body = await env.get()
+        assert body["registration"] and body["plan"] and body["pins"]
+        status, _ = await env.post("spot", label=label, enabled=False, plan=plan["id"])
+        assert status == 200
+    asyncio.run(main())

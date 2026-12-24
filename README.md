@@ -778,8 +778,8 @@ you.
 For a before-and-after comparison, don't plan again: start the same plan, and
 the robot goes back to the same spots. Turning **New spots** off gives you the
 standard spots instead: the same ones every time for the same settings and the
-same crosses. Your very first plan picked them, unless a cross sits near one:
-that room then gets spots a metre clear of it.
+same crosses. Your very first plan picked them, unless a cross sits within a
+metre of one of a room's: that room then gets spots a metre clear of it.
 
 #### 5: Drive, one spot first
 
