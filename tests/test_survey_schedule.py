@@ -828,11 +828,10 @@ def test_a_schedule_change_while_it_starts_calls_its_start_off(tmp_path, monkeyp
         assert not env.mgr.active and "set_vacuum_goto_position" not in sent, sent
         now[0] += datetime.timedelta(minutes=15)
         assert await env.mgr.schedule_tick() is None              # off now: no look
-        # An edit while an automation's start is under way doesn't call it off.
+        # Only the schedule's start: the panel's goes, edits or not.
         monkeypatch.setattr(survey.SurveyManager, "_act_plan", real_plan)
-        env.mgr._schedule_edits += 1
-        await env.mgr.async_start_unattended({"max_spots": 1}, None, "an automation")
-        assert env.mgr.active
+        status, body = await env.post("start", max_spots=1)
+        assert status == 200 and env.mgr.active, body
     asyncio.run(main())
 
 
