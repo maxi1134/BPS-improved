@@ -1707,3 +1707,49 @@ def test_clicks_on_a_set_aside_line_up_keep_it_for_the_robot_coming_back(tmp_pat
         status, _ = await env.post("spot", label=label, enabled=False, plan=plan["id"])
         assert status == 200
     asyncio.run(main())
+
+
+
+def test_the_places_row_and_the_hover_follow_the_click(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = (_fn("surveyNum") + _fn("surveyPt") + _fn("surveyOffPlacesPx") + _fn("surveyOffPlacesShown") + _fn("surveyOffPlacesLine")
+          + _fn("renderSurveyOffPlaces") + _fn("mapHoverTargets") + r"""
+const el = () => ({style: {display: ""}, textContent: "", disabled: false});
+const surveyOffPlaces = el(), surveyOffPlacesText = el(), surveyForgetPlaces = el();
+let running = false;
+function surveyRunActive(st) { return running; }
+const rows = [];
+const st = {is_admin: true, off_places: [[1, 2]]};
+renderSurveyOffPlaces(st, false);
+rows.push([surveyOffPlaces.style.display, surveyOffPlacesText.textContent, surveyForgetPlaces.disabled]);
+running = true;
+renderSurveyOffPlaces(st, true);
+rows.push([surveyOffPlaces.style.display, surveyOffPlacesText.textContent, surveyForgetPlaces.disabled]);
+renderSurveyOffPlaces({is_admin: false, off_places: [[1, 2]]}, false);
+rows.push([surveyOffPlaces.style.display]);
+// Hover: a survey mark first, then a receiver, then a link.
+let spot = null, rec = null, link = null;
+function surveyHitSpot() { return spot; }
+function hitReceiverAt() { return rec; }
+function hitRecDistLinkAt() { return link; }
+const hovers = [];
+spot = {place: [1, 2]}; rec = {entity_id: "r1"}; link = "l1";
+hovers.push(mapHoverTargets({x: 1, y: 2}));
+spot = null;
+hovers.push(mapHoverTargets({x: 1, y: 2}));
+rec = null;
+hovers.push(mapHoverTargets({x: 1, y: 2}));
+hovers.push(mapHoverTargets(null));
+console.log(JSON.stringify({rows, hovers}));
+""")
+    out = _node(tmp_path, js)
+    assert out["rows"][0][0] == "" and "(the crosses on the map)" in out["rows"][0][1] and out["rows"][0][2] is False
+    assert out["rows"][1] == ["", "1 place you switched off is kept out of every plan on this floor, a metre clear.", True]
+    assert out["rows"][2] == ["none"]
+    assert out["hovers"] == [
+        {"overSpot": {"place": [1, 2]}, "next": None, "overLink": None},
+        {"overSpot": None, "next": "r1", "overLink": None},
+        {"overSpot": None, "next": None, "overLink": "l1"},
+        {"overSpot": None, "next": None, "overLink": None}]

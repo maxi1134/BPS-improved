@@ -4442,6 +4442,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         surveyClickPos = pos;
     });
 
+    // What the pointer is over, in the order a click takes it (mouseup): a
+    // survey spot or cross first, else a receiver icon (its entity_id), else
+    // the distance link under it.
+    function mapHoverTargets(pos) {
+        const overSpot = pos ? surveyHitSpot(pos) : null;
+        const hit = (pos && !overSpot) ? hitReceiverAt(pos) : null;
+        const next = hit ? hit.entity_id : null;
+        const overLink = (!next && !overSpot && pos) ? hitRecDistLinkAt(pos) : null;
+        return { overSpot, next, overLink };
+    }
+
     canvas.addEventListener("mousemove", (event) => {
         if (dragReceiverRef) {
             if (event.buttons === 0) {
@@ -4474,14 +4485,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         // Hover reveals the name of the receiver under the cursor (names are
         // hidden by default to avoid overlap). Repaint only when it changes.
         const pos = (drawToolActive() || !mapReady()) ? null : zoneMousePos(event);
-        // A survey spot or cross a click would take comes first, as the click
-        // itself does (mouseup); then a receiver icon, then the link under
-        // the cursor. Both reveal labels on demand (the receiver's own name;
-        // the link's distance pill), so a change in either needs a repaint.
-        const overSpot = pos ? surveyHitSpot(pos) : null;
-        const hit = (pos && !overSpot) ? hitReceiverAt(pos) : null;
-        const next = hit ? hit.entity_id : null;
-        const overLink = (!next && !overSpot && pos) ? hitRecDistLinkAt(pos) : null;
+        // Receivers and links reveal labels on demand (the receiver's own
+        // name; the link's distance pill), so a change in either needs a
+        // repaint.
+        const { overSpot, next, overLink } = mapHoverTargets(pos);
         let changed = false;
         if (next !== hoveredReceiver) { hoveredReceiver = next; changed = true; }
         if (overLink !== hoveredRecDistLink) { hoveredRecDistLink = overLink; changed = true; }
@@ -7603,6 +7610,15 @@ document.addEventListener('DOMContentLoaded', async () => {
             : `${kept} (the crosses on the map). Click one to forget it, or forget them all to plan there again.`;
     }
 
+    // The places switched off on this floor, which every plan keeps a metre
+    // clear of until they're forgotten: their line and Forget them.
+    function renderSurveyOffPlaces(st, lock) {
+        const offN = surveyOffPlacesShown(st);
+        surveyOffPlaces.style.display = offN ? "" : "none";
+        surveyOffPlacesText.textContent = surveyOffPlacesLine(offN, surveyRunActive(st));
+        surveyForgetPlaces.disabled = lock;
+    }
+
     function renderSurveyPlan(st, lock) {
         const reg = st.registration;
         const plan = st.plan;
@@ -7632,12 +7648,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 + (plan.dock_mm ? "" : " The dock's position wasn't known when planning: the tour starts at the first spot.");
         }
         surveyPlanStatus.textContent = line;
-        // The places switched off on this floor, which every plan keeps a
-        // metre clear of until they're forgotten.
-        const offN = surveyOffPlacesShown(st);
-        surveyOffPlaces.style.display = offN ? "" : "none";
-        surveyOffPlacesText.textContent = surveyOffPlacesLine(offN, surveyRunActive(st));
-        surveyForgetPlaces.disabled = lock;
+        renderSurveyOffPlaces(st, lock);
         const skipped = (plan && Array.isArray(plan.skipped)) ? plan.skipped : [];
         const key = JSON.stringify(skipped);
         if (surveyRendered.skipped !== key) {

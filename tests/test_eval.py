@@ -1316,6 +1316,11 @@ def test_a_cross_clear_of_a_rooms_spots_leaves_them_as_they_are():
     plan, _ = ev.plan_targets(reg, info, rooms, avoid_px=avoid, **kw)
     assert [t["px"] for t in plan] == [t["px"] for t in plain]
     assert all(_gap_m(t, avoid) >= 1.0 and t["off_near"] is False for t in plan)
+    # Nowhere a metre clear: its plain spread, left out, not a search for
+    # more spots that would all start off (here 2 fit where the spread has 1).
+    everywhere = [[x, y] for x in range(0, 281, 40) for y in range(0, 281, 40)]
+    plan, _ = ev.plan_targets(reg, info, rooms, avoid_px=everywhere, **kw)
+    assert [t["px"] for t in plan] == [t["px"] for t in plain] and plan[0]["off_near"] is True
     import random
     rng = random.Random(4)
     for _ in range(60):

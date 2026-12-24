@@ -1697,7 +1697,7 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
         # Narrowed: a spot of its own spread is too near one, so it searches
         # for as many spots as fit. Otherwise those spots stand (taking out
         # candidates it never picks changes nothing in a spread).
-        narrowed = bool(clear) and len(clear) < len(cands) and any(
+        narrowed = bool(clear) and any(
             too_near(cands[i][1]) for i in
             _spread_spots(cands, [math.inf] * len(cands), [True] * len(cands), scale, spacing_m, per_room, 0))
         cands = clear or cands
