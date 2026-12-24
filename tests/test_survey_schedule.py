@@ -270,7 +270,9 @@ def test_a_due_schedule_starts_a_run_and_retries_a_refusal(tmp_path, monkeypatch
         await env.setup()
         await env.ready()
         env.world.advance(5)
-        now = datetime.datetime.combine(datetime.date.today(), datetime.time(12, 0))
+        # Noon yesterday: before the run's own start (the real clock) at any
+        # hour the suite runs, as a look always is.
+        now = datetime.datetime.combine(datetime.date.today() - datetime.timedelta(days=1), datetime.time(12, 0))
         env.mgr.schedule_options["now"] = lambda: now
         # Off: nothing.
         assert await env.mgr.schedule_tick() is None
@@ -2073,7 +2075,8 @@ def test_a_hold_typed_names_the_pair_shown_when_it_was_typed(tmp_path):
     from test_panel_js import NODE, _fn, _node
     if NODE is None:
         pytest.skip("node not installed")
-    js = _fn("surveyShown") + _fn("surveyRegister") + _fn("surveyFitChanged") + _fn("surveyFitFlush") + r"""
+    fns = ("surveyShown", "surveyRegister", "surveyFitChanged", "surveyFitFlush", "surveyFitPairDone")
+    js = "".join(_fn(f) for f in fns) + r"""
 const SURVEY_SHOWN_ACTIONS = new Set(["settings", "register", "pin"]);
 const SURVEY_FIT_DEBOUNCE_MS = 400;
 let surveyStatus = {settings: {vacuum: "vacuum.robo", map_entity: "image.m0", floor: "F"}};
@@ -2082,7 +2085,7 @@ let surveyFitSending = false, surveyFitKeep = false, surveyRegError = "", survey
 const surveyFitDraft = new Map([["el", {}]]);
 const surveyRendered = {regTable: "x"};
 const sent = [], noted = [];
-let refuse = null;
+let refuse = null, during = null;
 function surveyFitCommit() {}
 function surveyRunActive() { return false; }
 function surveyFitTyped() { return {rotation_deg: 0.9, scale: null}; }
@@ -2092,6 +2095,7 @@ function renderSurvey() {}
 function pollSurvey() {}
 async function surveyAction(body, opts) {
   sent.push(body);
+  if (during) { during(); during = null; }                // a commit while it's out
   if (refuse) { const e = new Error("refused"); e.data = refuse; opts.onError(e); return null; }
   return {state: "idle"};
 }
@@ -2102,21 +2106,32 @@ async function surveyAction(body, opts) {
   clearTimeout(surveyFitTimer); surveyFitTimer = null;
   surveyFitKeep = true;                                   // kept from an earlier refusal
   refuse = {look_again: true};
+  during = () => surveyFitChanged("el");                  // another nudge while it's out
   await surveyRegister();
+  const timerAfterRefusal = surveyFitTimer;
   const afterRefusal = {shownAt: surveyFitShownAt, drafts: surveyFitDraft.size, keep: surveyFitKeep,
-                        regError: surveyRegError, noted: noted.length};
+                        regError: surveyRegError, noted: noted.length, timer: timerAfterRefusal};
   refuse = null;
   await surveyRegister();                                 // the button, nothing typed: no shown of its own
   surveyFitChanged("el");
   clearTimeout(surveyFitTimer); surveyFitTimer = null;
   await surveyRegister();                                 // typed on Upstairs, sent: cleared
   const shownAt = surveyFitShownAt;
+  // A newer entry while one is out, and it goes through: the pair stays for it.
+  surveyFitChanged("el");
+  clearTimeout(surveyFitTimer); surveyFitTimer = null;
+  during = () => surveyFitChanged("el");
+  await surveyRegister();
+  const keptForNewer = surveyFitShownAt;
+  clearTimeout(surveyFitTimer); surveyFitTimer = null;
+  surveyFitDraft.clear();
+  surveyFitPairDone();
   // Typed, then the status says no admin: the fields go back, the pair with them.
   surveyFitChanged("el");
   clearTimeout(surveyFitTimer);
   surveyStatus = {is_admin: false, settings: {vacuum: "vacuum.robo", map_entity: "image.up", floor: "F"}};
   surveyFitFlush();
-  console.log(JSON.stringify({sent, afterRefusal, shownAt, flushed: surveyFitShownAt, n: sent.length}));
+  console.log(JSON.stringify({sent, afterRefusal, shownAt, keptForNewer, flushed: surveyFitShownAt, n: sent.length}));
 })();
 """
     out = _node(tmp_path, js)
@@ -2124,10 +2139,12 @@ async function surveyAction(body, opts) {
     up = {"vacuum": "vacuum.robo", "map_entity": "image.up", "floor": "F"}
     assert out["sent"][0]["shown"] == m0 and out["sent"][0]["rotation_deg"] == 0.9
     # Refused to look again: the hold typed for Map 0 goes, not shown as a line-up error.
-    assert out["afterRefusal"] == {"shownAt": None, "drafts": 0, "keep": False, "regError": "", "noted": 0}
+    assert out["afterRefusal"] == {"shownAt": None, "drafts": 0, "keep": False, "regError": "", "noted": 0,
+                                   "timer": None}
     assert "shown" not in out["sent"][1]
     assert out["sent"][2]["shown"] == up and out["shownAt"] is None
-    assert out["flushed"] is None and out["n"] == 3
+    assert out["keptForNewer"] == up
+    assert out["flushed"] is None and out["n"] == 4
 
 
 
@@ -2149,3 +2166,80 @@ def test_a_fit_while_the_robot_is_not_known_keeps_the_robot_it_was_for(tmp_path,
         assert env.stored()["fit_for"] == {"vacuum": VAC, "map_entity": MAP_EID, "floor": "F"}
         monkeypatch.setattr(survey, "discover_vacuums", real)
     asyncio.run(main())
+
+
+def test_a_pin_needs_the_map_and_floor_known_before_the_robot_is_read(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        env.hass.states.set(UPSTAIRS_EID, "x", rooms=make_rooms(), friendly_name="Upstairs")
+        await env.ready()
+        assert (await env.post("pin", px=[280, 480]))[0] == 200
+        kept = copy.deepcopy({k: env.stored()[k] for k in survey._LINE_UP_KEYS})
+        layout = copy.deepcopy(bps.get_bps_data(env.hass))
+        two = copy.deepcopy(layout)
+        two["floor"].append({**copy.deepcopy(two["floor"][0]), "name": "G"})
+        await bps.save_bps_data(env.hass, two)                 # the floor isn't known now
+        env.hass.states.set("select.robo_selected_map", "Upstairs")
+        env.mgr._candidates = None
+        reads = len([c for c in env.world.commands if c[1] == "position"])
+        status, answer = await env.post("pin", px=[300, 100])
+        assert status == 400 and answer["error"] == "Pick the floor first."
+        assert len([c for c in env.world.commands if c[1] == "position"]) == reads   # not read
+        assert {k: env.stored()[k] for k in survey._LINE_UP_KEYS} == kept
+        # Back on Map 0 with one floor: Map 0's own pin, nothing of Upstairs'.
+        await bps.save_bps_data(env.hass, layout)
+        env.hass.states.set("select.robo_selected_map", "Map 0")
+        env.mgr._candidates = None
+        status, body = await env.get()
+        assert body["pins"] == kept["pins"]
+    asyncio.run(main())
+
+
+def test_a_robot_on_a_map_bps_has_no_image_of_is_elsewhere(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        assert (await env.post("settings", map_entity=MAP_EID))[0] == 200
+        assert survey.robot_on_another_map(env.hass, VAC, MAP_EID) is None
+        env.hass.states.set("select.robo_selected_map", "Basement")      # no image of it
+        env.mgr._candidates = None
+        elsewhere = f"The robot is on its 'Basement' map, not on {MAP_EID}, the map picked here"
+        status, answer = await env.post("pin", px=[300, 100])
+        assert status == 400 and answer["error"].startswith(elsewhere), answer
+        status, answer = await env.post("preflight")
+        assert any(p.startswith(elsewhere) for p in answer["problems"]), answer
+        # Not known (unavailable), or a map found by name: nothing to say.
+        env.hass.states.set("select.robo_selected_map", "unavailable")
+        assert survey.robot_on_another_map(env.hass, VAC, MAP_EID) is None
+        env.hass.states.set("select.robo_selected_map", "Basement")
+        assert survey.robot_on_another_map(env.hass, VAC, "image.robo_by_name") is None
+        assert survey.robot_on_another_map(env.hass, VAC, None) is None
+        assert survey.robot_on_another_map(env.hass, None, MAP_EID) is None
+        assert survey.robot_on_another_map(env.hass, VAC, "image.other_map_0_custom") is None
+        env.hass.states.set("select.robo_selected_map", "Upstairs")      # one it has: by its image
+        assert survey.robot_on_another_map(env.hass, VAC, MAP_EID) == UPSTAIRS_EID
+    asyncio.run(main())
+
+
+def test_the_typed_holds_pair_lives_as_long_as_the_typed_hold(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = _fn("surveyFitPairDone") + r"""
+let surveyFitTimer = null, surveyFitSending = false, surveyFitKeep = false, surveyFitShownAt = null;
+const surveyFitDraft = new Map();
+const out = [];
+for (const [timer, sending, keep, drafts] of [[null, false, false, 0], [1, false, false, 0],
+                                              [null, true, false, 0], [null, false, true, 0],
+                                              [null, false, false, 1]]) {
+  surveyFitTimer = timer; surveyFitSending = sending; surveyFitKeep = keep;
+  surveyFitDraft.clear(); if (drafts) surveyFitDraft.set("el", {});
+  surveyFitShownAt = {map_entity: "image.m0"};
+  surveyFitPairDone();
+  out.push(surveyFitShownAt === null);
+}
+console.log(JSON.stringify(out));
+"""
+    assert _node(tmp_path, js) == [True, False, False, False, False]

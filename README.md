@@ -747,8 +747,8 @@ floor. A click the panel sent before it caught up with the switch is refused,
 and the panel looks again.
 
 Picking a map in the panel doesn't move the robot. While the robot says it's
-on another map than the one picked, pins and runs wait for it, and a plan is
-ordered from its first spot instead of the dock.
+on another map than the one picked (one BPS has no image of too), pins and runs
+wait for it, and a plan is ordered from its first spot instead of the dock.
 
 #### 4: Plan the spots
 

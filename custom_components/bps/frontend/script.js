@@ -7424,6 +7424,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 // It shows the stored hold again: a refusal of it no longer applies.
                 if (surveyFitError && surveyFitError.el === el) surveyFitError = null;
             });
+            surveyFitPairDone();
         }
         // The toggle is Scale ×1: the stored hold, or the Scale entry the user has.
         const typed = String(surveyScaleIn.value || "").trim();
@@ -8254,8 +8255,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 onError: (e) => {
                     if (e && e.data && e.data.look_again) {
                         // Typed for what the panel showed, which has changed
-                        // since: let it go, and show what's there now
+                        // since: let it go, with any newer entry waiting to
+                        // go after it, and show what's there now
                         // (surveyAction looks again; the toast says why).
+                        if (surveyFitTimer) { clearTimeout(surveyFitTimer); surveyFitTimer = null; }
                         surveyFitShownAt = null;
                         surveyFitDraft.clear();
                         surveyFitKeep = false;
@@ -8275,9 +8278,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (data) {
             surveyRegError = "";
             surveyRegFail = null;
-            surveyFitShownAt = null;
         }
         renderSurvey();
+        surveyFitPairDone();
         return !!data;
     }
     surveyRegisterBtn.addEventListener("click", () => surveyRegister());
@@ -8307,6 +8310,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             return;
         }
         surveyRegister();
+    }
+    // The pair a typed hold was typed under goes with the last of it: nothing
+    // waiting to go, going, kept after a refusal, or typed and not sent.
+    function surveyFitPairDone() {
+        if (surveyFitTimer === null && !surveyFitSending && !surveyFitKeep && !surveyFitDraft.size) {
+            surveyFitShownAt = null;
+        }
     }
     function surveyFitChanged(el) {
         if (surveyFitShownAt === null) surveyFitShownAt = surveyShown({ action: "register" }).shown || null;

@@ -322,6 +322,26 @@ def robot_entities_for(hass, vacuum, ent_reg=None):
     return out
 
 
+def robot_on_another_map(hass, vacuum, map_entity, ent_reg=None):
+    """Where the robot's Roborock selected-map select says it is, when that's
+    known and another map than map_entity: that map's image (entity id), or
+    its name when BPS has no image of it. None when it's map_entity, or not
+    known (no select, unavailable, or a map found by name, which has no
+    unique id to compare with)."""
+    ent_reg = ent_reg or er.async_get(hass)
+    slug = _vacuum_slug(ent_reg, vacuum)
+    entry = ent_reg.async_get(map_entity) if slug and map_entity else None
+    prefix = f"{slug}_custom_map_"
+    uid = str(getattr(entry, "unique_id", "") or "")
+    if entry is None or getattr(entry, "platform", None) != "roborock_custom_map" or not uid.startswith(prefix):
+        return None
+    current = _state(hass, ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}"))
+    if current in (None, "unknown", "unavailable") or uid == prefix + current:
+        return None
+    on = next((m["entity_id"] for m in vacuum_maps(hass, vacuum, ent_reg) if m["selected"]), None)
+    return on or f"its '{current}' map"
+
+
 def vacuum_maps(hass, vacuum, ent_reg=None):
     """The vacuum's roborock_custom_map images, [{entity_id, name, selected}].
 
@@ -1617,14 +1637,10 @@ class SurveyManager:
     def _robot_elsewhere(self, settings):
         """The map the robot says it's using, when that's known and another
         than settings' (one picked in the panel while the robot is on
-        another): its pins, its dock and a run would be read in the other
-        map's millimetres. Else None. The candidates as last read."""
-        if not settings.get("vacuum"):
-            return None
-        # (With its map known, the one in use is never unknown: it's that.)
-        vac = next((v for v in self.candidates()["vacuums"] if v["entity_id"] == settings["vacuum"]), None)
-        on = [m["entity_id"] for m in (vac or {}).get("maps") or [] if m.get("selected")]
-        return on[0] if on and on[0] != settings["map_entity"] else None
+        another, or one BPS has no image of): its pins, its dock and a run
+        would be read in the other map's millimetres. Else None. Read now,
+        from the robot's own select (robot_on_another_map)."""
+        return robot_on_another_map(self.hass, settings.get("vacuum"), settings.get("map_entity"))
 
     def _elsewhere_text(self, settings):
         on = self._robot_elsewhere(settings)
@@ -1828,6 +1844,12 @@ class SurveyManager:
         vacuum = settings["vacuum"]
         if not vacuum:
             raise SurveyError("Pick the robot vacuum first.")
+        # A pin is robot mm on one map and px on one floor: both known
+        # before the robot is read, so it's never kept for neither.
+        if not settings["map_entity"]:
+            raise SurveyError("Pick the robot's map first.")
+        if not settings["floor"]:
+            raise SurveyError("Pick the floor first.")
         elsewhere = self._elsewhere_text(settings)
         if elsewhere:
             raise SurveyError(elsewhere)
