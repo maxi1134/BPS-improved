@@ -93,6 +93,13 @@ OPEN_ROUTES = {
     ("BPSCalibrationAPI", "get"),
     ("BPSSelfTestAPI", "get"),
     ("BPSHistoryAPI", "get"),
+    ("BPSSurveyAPI", "get"),
+}
+# Routes that decide per action. The Robot survey lets anyone Stop a run or send
+# the robot home (safety), and keeps every other action for admins; that split
+# is pinned below and exercised in test_survey.py's test_admin_gating.
+PER_ACTION_ROUTES = {
+    ("BPSSurveyAPI", "post"),
 }
 METHODS = ("get", "post", "put", "delete", "patch", "head", "options")
 
@@ -134,7 +141,8 @@ def test_every_view_is_inventoried():
     # a live route.
     classes = _view_classes()
     routes = {(n, m) for n, c in classes.items() for m in METHODS if m in vars(c)}
-    assert routes == WRITE_ROUTES | OPEN_ROUTES, routes ^ (WRITE_ROUTES | OPEN_ROUTES)
+    listed = WRITE_ROUTES | OPEN_ROUTES | PER_ACTION_ROUTES
+    assert routes == listed, routes ^ listed
     src = (ROOT / "__init__.py").read_text(encoding="utf-8")
     registered = set(re.findall(r"register_view\(\s*(\w+)\(", src))
     assert registered == set(classes), registered ^ set(classes)
@@ -145,8 +153,17 @@ def test_every_write_route_is_admin_only_and_no_open_one_is():
     for name, method in WRITE_ROUTES:
         assert getattr(getattr(classes[name], method), "bps_admin_only", False), (name, method)
         assert classes[name].requires_auth is True, name
-    for name, method in OPEN_ROUTES:
+    for name, method in OPEN_ROUTES | PER_ACTION_ROUTES:
         assert not getattr(getattr(classes[name], method), "bps_admin_only", False), (name, method)
+    for name, _ in PER_ACTION_ROUTES:
+        assert classes[name].requires_auth is True, name
+
+
+def test_survey_only_lets_anyone_stop_or_send_home():
+    from bps import survey
+    assert survey.ANYONE_ACTIONS == ("stop", "home")
+    assert set(survey.ANYONE_ACTIONS) < set(survey.ACTIONS)
+    assert survey.is_admin is access.is_admin   # one admin test for every route
 
 
 # --------------------------------------------------------------------------- #

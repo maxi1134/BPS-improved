@@ -98,9 +98,11 @@ class _FakeStore:
 
 
 class _Response:
-    def __init__(self, status=200, text="", headers=None, **k):
+    def __init__(self, status=200, text="", headers=None, body=None, content_type=None, **k):
         self.status = status
         self.body_text = text
+        self.body = body
+        self.content_type = content_type
         self.headers = dict(headers or {})
 
 
@@ -152,7 +154,24 @@ def _install_homeassistant_stubs():
     helpers.storage = sys.modules["homeassistant.helpers.storage"]
     _module("homeassistant.helpers.event", async_track_state_change_event=lambda *a, **k: None)
     _module("homeassistant.helpers.template", Template=object)
-    _module("homeassistant.core", HomeAssistant=object, callback=lambda f: f)
+
+    class _Context:
+        """Stand-in for core.Context: who a service call is made for."""
+
+        def __init__(self, user_id=None, parent_id=None, id=None):
+            self.user_id = user_id
+            self.parent_id = parent_id
+            self.id = id
+
+    class _HassJob:
+        """Stand-in for core.HassJob: just carries the target."""
+
+        def __init__(self, target, name=None, **kw):
+            self.target = target
+            self.name = name
+
+    _module("homeassistant.core", HomeAssistant=object, callback=lambda f: f,
+            Context=_Context, HassJob=_HassJob)
     _module("homeassistant.helpers.entity_registry")
     class _DeviceEntry:
         """Stand-in for dr.DeviceEntry; tests build devices from it."""
@@ -162,7 +181,10 @@ def _install_homeassistant_stubs():
     # from it. Tests that care patch sensor.VIA_DEVICE_ID_SUPPORTED instead.
     _module("homeassistant.const", UnitOfLength=types.SimpleNamespace(METERS="m"),
             MAJOR_VERSION=2026, MINOR_VERSION=10)
-    _module("homeassistant.util", slugify=lambda s: s)
+    import datetime as _datetime
+    # dt_util.now() is HA's local time; the host's is close enough for tests.
+    util_dt = _module("homeassistant.util.dt", now=lambda: _datetime.datetime.now())
+    _module("homeassistant.util", slugify=lambda s: s, dt=util_dt)
     _module("homeassistant.util.unit_conversion", DistanceConverter=_FakeDistanceConverter)
     _module(
         "voluptuous",
