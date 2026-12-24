@@ -436,12 +436,12 @@ def test_a_refused_start_keeps_the_plan_it_made_from_the_dock(tmp_path, monkeypa
         env.mgr.data["plan"]["old"] = True          # created alone can tie (a 15 ms clock)
         before = copy.deepcopy((env.mgr.data["plan"], env.mgr.data["disabled_spots"]))
         planned = []
-        real_plan = survey.SurveyManager._act_plan
+        real_build = survey.core.build_plan
 
-        async def spy(self, body, context, **kw):
-            planned.append(body)
-            return await real_plan(self, body, context, **kw)
-        monkeypatch.setattr(survey.SurveyManager, "_act_plan", spy)
+        def spy(*a, **k):                           # a planner run
+            planned.append(k)
+            return real_build(*a, **k)
+        monkeypatch.setattr(survey.core, "build_plan", spy)
         # A bad value: nothing is planned at all.
         for bad, words in (({"dwell": 30}, "dwell must be between"),
                            ({"max_spots": 2.5}, "whole number"),
@@ -713,11 +713,11 @@ def test_a_docked_robot_that_cant_be_read_plans_nothing(tmp_path, monkeypatch):
         await _driven(env)
         before = copy.deepcopy(env.mgr.data["plan"])
         planned, saves = [], []
-        real_plan, real_save = survey.SurveyManager._act_plan, env.mgr._save
+        real_build, real_save = survey.core.build_plan, env.mgr._save
 
-        async def spy(self, body, context, **kw):
-            planned.append(body)
-            return await real_plan(self, body, context, **kw)
+        def spy(*a, **k):                           # a planner run
+            planned.append(k)
+            return real_build(*a, **k)
 
         async def counting():
             saves.append(1)
@@ -725,7 +725,7 @@ def test_a_docked_robot_that_cant_be_read_plans_nothing(tmp_path, monkeypatch):
 
         async def unread(link, when, **kw):
             raise survey.core.PositionUnread("Something went wrong creating the map")
-        monkeypatch.setattr(survey.SurveyManager, "_act_plan", spy)
+        monkeypatch.setattr(survey.core, "build_plan", spy)
         monkeypatch.setattr(env.mgr, "_save", counting)
         monkeypatch.setattr(survey.core, "_read_position", unread)
         for _ in range(3):          # look after look, through the outage
@@ -987,30 +987,52 @@ def test_a_spot_planned_near_a_place_switched_off_starts_off(tmp_path, monkeypat
         place = env.mgr.data["plan"]["targets"][-1]        # never driven (the run took the first)
         await env.post("spot", label=place["label"], enabled=False)
         real_build = survey.core.build_plan
-        moved = {"n": 1}
+        calls = []
+        near = {"n": 1}
 
         def build(*a, **k):
+            calls.append(k)
             plan = real_build(*a, **k)
-            for target in plan["targets"][:moved["n"]]:      # where the planner put them anyway
-                target["px"] = [place["px"][0] + 40.0, place["px"][1]]     # 0.5 m off
+            for n, target in enumerate(plan["targets"]):      # the planner's verdict
+                target["off_near"] = n < near["n"]
             return plan
         monkeypatch.setattr(survey.core, "build_plan", build)
+        reads = []
+        real_factory = env.mgr.link_factory
+
+        class Link(real_factory):
+            async def position(self):
+                reads.append(1)
+                return await super().position()
+        env.mgr.link_factory = Link
         env.world.battery = 20.0                    # refused once planned
         env.world.publish_states()
         with pytest.raises(HomeAssistantError):
             await _service(env, "start_survey", max_spots=1, dwell=60)
         plan = env.mgr.data["plan"]
+        assert calls[0]["avoid_px"] == [place["px"]] and place["px"] not in calls[0]["visited_px"]
         assert env.mgr.data["disabled_spots"] == [plan["targets"][0]["label"]]
         assert place["px"] not in plan["earlier_px"]           # drawn as earlier stops: no
         # Every spot near one: refused, and the plan stays as it was.
         env.mgr.data["runs"][-1]["started"] = plan["created"] + 1
         env.mgr.data["runs"][-1].setdefault("counts", {})["kept"] = 1
-        moved["n"] = 100
+        near["n"] = 100
         before = copy.deepcopy(plan)
-        with pytest.raises(HomeAssistantError) as err:
-            await _service(env, "start_survey", max_spots=1, dwell=60)
-        assert "Every spot the planner found is near one you switched off" in str(err.value)
+        del calls[:], reads[:]
+        for _ in range(3):                          # look after look
+            with pytest.raises(HomeAssistantError) as err:
+                await _service(env, "start_survey", max_spots=1, dwell=60)
+            assert "Every spot the planner found is within a metre of a place you switched off" \
+                in str(err.value)
         assert env.mgr.data["plan"] == before
+        assert len(calls) == 1 and len(reads) == 1             # the same inputs: not planned again
+        # Something changes (another spot switched off): planned again.
+        other = next(t for t in before["targets"] if t["label"] not in env.mgr.data["disabled_spots"])
+        await env.post("spot", label=other["label"], enabled=False)
+        near["n"] = 0
+        with pytest.raises(HomeAssistantError) as err:          # battery still low
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert len(calls) == 2 and "Every spot" not in str(err.value)
     asyncio.run(main())
 
 
@@ -1077,7 +1099,8 @@ def test_a_robot_that_leaves_its_dock_while_its_read_is_retried_plans_nothing(tm
         env.mgr.link_factory = Link
         with pytest.raises(HomeAssistantError) as err:
             await _service(env, "start_survey", max_spots=1, dwell=60)
-        assert "Not starting: the robot went 'going_to_target'" in str(err.value), str(err.value)
+        assert "Not starting: the robot left its dock (it's 'going_to_target') while BPS read where it is" \
+            == str(err.value).split("Robot survey: ", 1)[-1], str(err.value)
         assert tries == [1] and env.mgr.data["plan"] == before
     asyncio.run(main())
 
@@ -1174,4 +1197,152 @@ def test_a_new_line_up_forgets_the_places_switched_off(tmp_path, monkeypatch):
         status, body = await env.post("settings", map_entity=UPSTAIRS_EID)     # another map
         assert status == 200 and body["plan"] is None
         assert env.mgr.data["off_places"] == [] and env.stored()["off_places"] == []
+    asyncio.run(main())
+
+
+def test_spots_switched_off_before_2_8_0_stay_off(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        plan = env.mgr.data["plan"]
+        a, b = plan["targets"][-1], plan["targets"][-2]
+        raw = copy.deepcopy(env.mgr.data)
+        raw.pop("off_places")                       # a store from before 2.8.0
+        raw["disabled_spots"] = [a["label"], b["label"], "gone-9"]
+        state = survey._normalize_state(raw)
+        assert {p["floor"] for p in state["off_places"]} == {plan["floor"]}
+        assert sorted(map(tuple, (p["px"] for p in state["off_places"]))) == sorted([tuple(a["px"]), tuple(b["px"])])
+        # A store that has the key keeps it as it is, empty or not.
+        assert survey._normalize_state({**raw, "off_places": []})["off_places"] == []
+        assert survey._normalize_state({**raw, "plan": None})["off_places"] == []
+        # And the next plan BPS makes by itself keeps away from them.
+        env.mgr.data = state
+        seen = []
+        real_build = survey.core.build_plan
+
+        def build(*args, **k):
+            seen.append(k["avoid_px"])
+            return real_build(*args, **k)
+        monkeypatch.setattr(survey.core, "build_plan", build)
+        env.world.battery = 20.0
+        env.world.publish_states()
+        with pytest.raises(HomeAssistantError):
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert sorted(map(tuple, seen[0])) == sorted([tuple(a["px"]), tuple(b["px"])])
+    asyncio.run(main())
+
+
+def test_switching_a_spot_on_and_off_again_gives_back_the_places(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        plan = env.mgr.data["plan"]
+        a, b = plan["targets"][0], plan["targets"][1]
+        floor = plan["floor"]
+        scale = bps.get_bps_data(env.hass)["floor"][0]["scale"]
+        p1 = {"floor": floor, "px": [a["px"][0] + 0.9 * scale, a["px"][1]]}      # what kept it off
+        p2 = {"floor": floor, "px": [a["px"][0], a["px"][1] + 0.5 * scale]}
+        b_place = {"floor": floor, "px": list(b["px"])}
+        env.mgr.data["off_places"] = [p1, p2, b_place]
+        env.mgr.data["disabled_spots"] = [a["label"], b["label"]]
+        # b is a spot still off: its place stays, however near a.
+        b["px"] = [a["px"][0] + 0.3 * scale, a["px"][1]]
+        b_place["px"] = list(b["px"])
+        status, _ = await env.post("spot", label=a["label"], enabled=True)
+        assert status == 200 and env.mgr.data["off_places"] == [b_place]
+        assert env.mgr.data["plan"]["freed"] == {a["label"]: [p1["px"], p2["px"]]}
+        status, _ = await env.post("spot", label=a["label"], enabled=False)       # a misclick undone
+        assert status == 200
+        assert sorted(map(tuple, (p["px"] for p in env.mgr.data["off_places"]))) == \
+            sorted(map(tuple, [b_place["px"], p1["px"], p2["px"], a["px"]]))
+        assert env.mgr.data["plan"]["freed"] == {}
+        # Switching it off twice adds nothing twice.
+        await env.post("spot", label=a["label"], enabled=False)
+        assert len(env.mgr.data["off_places"]) == 4
+    asyncio.run(main())
+
+
+def test_the_planner_and_the_switch_agree_at_the_metre(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        reg = env.mgr.data["registration"]
+        info = survey.core.layout_snapshot(survey._layout(env.hass))["floors"][reg["floor"]]
+        rooms = survey.map_rooms(env.hass, reg["map_entity"])
+        for scale in (41.7, 63.9, 80.0, 97.3):
+            floor = dict(info, scale=scale)
+            first, _ = survey.core.plan_targets(reg, floor, rooms, 1.0, 4, 0.5)
+            avoid = [t["px"] for t in first[::3]]
+            earlier = [t["px"] for t in first[1::5]]
+            # No earlier stops: off_near is exactly "not new".
+            got, _ = survey.core.plan_targets(reg, floor, rooms, 1.0, 4, 0.5, avoid_px=avoid)
+            assert got and all(t["off_near"] is (not t["new"]) for t in got), scale
+            assert all(t["near_m"] is None for t in got)
+            # With earlier stops: near_m and new for the rest go by them alone.
+            got, _ = survey.core.plan_targets(reg, floor, rooms, 1.0, 4, 0.5, visited_px=earlier,
+                                              avoid_px=avoid)
+            for t in got:
+                d = min(math.hypot(t["px"][0] - x, t["px"][1] - y) for x, y in earlier) / scale
+                assert abs(t["near_m"] - d) <= 0.011, (scale, t)
+                if t["off_near"]:
+                    assert t["new"] is False
+                elif t["new"]:
+                    assert t["near_m"] >= 0.99
+            # Without places to avoid, nothing changes (and no off_near key).
+            plain, _ = survey.core.plan_targets(reg, floor, rooms, 1.0, 4, 0.5)
+            assert plain == first and all("off_near" not in t for t in plain)
+    asyncio.run(main())
+
+
+def test_a_robot_whose_status_goes_while_its_read_is_retried_plans_nothing(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        before = copy.deepcopy(env.mgr.data["plan"])
+        real_factory = env.mgr.link_factory
+        tries = []
+
+        class Link(real_factory):
+            async def position(self):
+                tries.append(1)
+                if len(tries) == 1:
+                    env.world.status_override = "unknown"     # off it goes, its status gone
+                    env.world.publish_states()
+                    raise RuntimeError("Something went wrong creating the map")
+                return await super().position()
+        env.mgr.link_factory = Link
+        with pytest.raises(HomeAssistantError) as err:
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert "Not starting: the robot isn't on its dock any more (it's 'unknown') after BPS read" \
+            in str(err.value), str(err.value)
+        assert tries == [1, 1] and env.mgr.data["plan"] == before
+    asyncio.run(main())
+
+
+def test_the_panels_start_reads_the_robot_on_its_dock_only(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)
+        real_factory = env.mgr.link_factory
+        tries = []
+
+        class Link(real_factory):
+            async def position(self):
+                tries.append(1)
+                if len(tries) == 1:
+                    env.world.status = "cleaning"             # sent off from the app
+                    env.world.publish_states()
+                    raise RuntimeError("Something went wrong creating the map")
+                return await super().position()
+        env.mgr.link_factory = Link
+        status, body = await env.post("start", max_spots=1, dwell=60)
+        assert status == 400 and not env.mgr.active
+        assert body["error"] == "Not starting: the robot left its dock (it's 'cleaning') while BPS read where it is"
+        assert "sends nothing more" not in body["error"]
     asyncio.run(main())

@@ -24,6 +24,7 @@ import asyncio
 import collections
 import copy
 import functools
+import hashlib
 import json
 import logging
 import math
@@ -1201,6 +1202,34 @@ def schedule_due(schedule, now_local, last_started):
     return now_local.timestamp() - last_started >= schedule["every_days"] * 86400 - slack
 
 
+def _plan_inputs(reg, info, rooms, options, visited, keep_off):
+    """What a plan is made from, as one key (see SurveyManager._refused_plan)."""
+    blob = json.dumps([reg, info, rooms, options, [list(p) for p in visited],
+                       [list(p) for p in keep_off]], sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()
+
+
+async def _read_on_dock(link, when):
+    """Where the docked robot is (its millimetres), read on its dock or not
+    at all. One that leaves it while a failed read is tried again isn't where
+    the dock is, nor one whose status is gone by then (an outage, as a read
+    takes it, can hide a robot driving off). SurveyError in a start's words:
+    no survey ran, so nothing stops. Other read failures raise as they are."""
+    try:
+        mm = list(await core._read_position(link, when, budget_s=START_READ_BUDGET_S,
+                                            allowed=core.DOCK_ONLY))
+    except core.SurveyAbort as e:
+        if e.kind != "takeover":
+            raise SurveyError(f"Not starting: {e}") from e
+        raise SurveyError(f"Not starting: the robot left its dock (it's '{e.status}') while BPS "
+                          "read where it is") from e
+    status = await link.state("status")
+    if core._classify(status) not in core.DOCK_ONLY:
+        raise SurveyError(f"Not starting: the robot isn't on its dock any more (it's '{status}') "
+                          "after BPS read where it is")
+    return mm
+
+
 def _empty_state():
     return {"settings": {"vacuum": None, "map_entity": None, "tracker": None, "floor": None},
             "registration": None, "pins": [], "aliases": {}, "fit": _empty_fit(), "fit_for": None,
@@ -1225,9 +1254,20 @@ def _normalize_state(raw):
     state["pins"] = [p for p in raw.get("pins") or []
                      if isinstance(p, dict) and _xy(p.get("mm")) and _xy(p.get("px"))]
     state["disabled_spots"] = [s for s in raw.get("disabled_spots") or [] if isinstance(s, str)]
-    state["off_places"] = [{"floor": p["floor"], "px": [float(p["px"][0]), float(p["px"][1])]}
-                           for p in raw.get("off_places") or []
-                           if isinstance(p, dict) and isinstance(p.get("floor"), str) and _xy(p.get("px"))]
+    if "off_places" in raw:
+        state["off_places"] = [{"floor": p["floor"], "px": [float(p["px"][0]), float(p["px"][1])]}
+                               for p in raw.get("off_places") or []
+                               if isinstance(p, dict) and isinstance(p.get("floor"), str)
+                               and _xy(p.get("px"))]
+    else:
+        # A store from before 2.8.0: only the user switched spots off then.
+        plan = state["plan"] or {}
+        off = set(state["disabled_spots"])
+        floor = plan.get("floor")
+        state["off_places"] = [{"floor": floor, "px": _xy(t.get("px"))}
+                               for t in plan.get("targets") or []
+                               if isinstance(floor, str) and isinstance(t, dict)
+                               and t.get("label") in off and _xy(t.get("px"))]
     state["runs"] = [r for r in raw.get("runs") or [] if isinstance(r, dict) and isinstance(r.get("id"), str)]
     if isinstance(raw.get("aliases"), dict):
         state["aliases"] = {k: v for k, v in raw["aliases"].items()
@@ -1291,6 +1331,10 @@ class SurveyManager:
         # and refuses instead of launching a run nobody can stop.
         self._epoch = 0
         self._stop_pending = False
+        # (inputs, refusal) of the last plan BPS made by itself that came to
+        # nothing: the same inputs plan the same spots, so they aren't planned
+        # again (nor the robot read for them) until something changes.
+        self._refused_plan = None
         # Home Assistant runs its shutdown jobs (stage 1) before is_stopping
         # is set: a Start whose dock read returns then must not launch either.
         self._ha_stopping = False
@@ -1746,13 +1790,13 @@ class SurveyManager:
                               + "): line it up again.")
         return reg, info, rooms
 
-    async def _act_plan(self, body, context, dock_mm=None, unattended=False):
-        """A new plan. dock_mm: the docked robot's position, read by the
-        caller (else read here, when it's docked). A plan made in the panel
-        starts with every spot on. An unattended one keeps the places the
-        user switched off (off_places) off: the planner takes them as
-        measured already, and a spot it still puts nearer than
-        SURVEY_NEW_SPOT_M to one starts switched off."""
+    async def _act_plan(self, body, context, unattended=False, read_dock=None):
+        """A new plan. read_dock: reads where the docked robot is (else, when
+        it's docked, it's read here). A plan made in the panel starts with
+        every spot on. An unattended one keeps the places the user switched
+        off (off_places) off: the planner keeps away from them as from
+        measured places, and a spot it still puts nearer than
+        SURVEY_NEW_SPOT_M to one starts switched off (its off_near)."""
         self._refuse_while_running()
         reg, info, rooms = self._plan_basis()
         spacing = _number(body, "spacing", core.SURVEY_SPACING_M, 0.5, 10.0)
@@ -1761,32 +1805,45 @@ class SurveyManager:
         visited = self._earlier_stops(reg.get("floor")) if _flag(body, "new_spots") else []
         floor = reg.get("floor")
         keep_off = [p["px"] for p in self.data["off_places"] if p["floor"] == floor] if unattended else []
-        vacuum = self.effective_settings()["vacuum"]
-        if dock_mm is None and vacuum:
-            # The tour starts at the dock when the robot is on it; otherwise
-            # it is ordered from the first spot, as the CLI does without --robot.
-            link = self._make_link(vacuum, context)
-            if await link.state("status") in core.ROBOT_DOCKED:
-                try:
-                    dock_mm = await link.position()
-                except Exception as e:  # noqa: BLE001
-                    _LOGGER.warning("Robot survey: couldn't read the docked robot (%s); the tour "
-                                    "is ordered from the first spot", e)
+        inputs = None
+        if unattended:
+            # The planner's search is counted, not timed: the same inputs plan
+            # the same spots, wherever the dock is.
+            inputs = _plan_inputs(reg, info, rooms, [spacing, per_room, edge_margin], visited, keep_off)
+            if self._refused_plan and self._refused_plan[0] == inputs:
+                raise SurveyError(**self._refused_plan[1])
+        if read_dock is not None:
+            dock_mm = await read_dock()
+        else:
+            dock_mm = None
+            vacuum = self.effective_settings()["vacuum"]
+            if vacuum:
+                # The tour starts at the dock when the robot is on it; otherwise
+                # it is ordered from the first spot, as the CLI does without --robot.
+                link = self._make_link(vacuum, context)
+                if await link.state("status") in core.ROBOT_DOCKED:
+                    try:
+                        dock_mm = await link.position()
+                    except Exception as e:  # noqa: BLE001
+                        _LOGGER.warning("Robot survey: couldn't read the docked robot (%s); the tour "
+                                        "is ordered from the first spot", e)
         job = functools.partial(core.build_plan, reg, info, rooms, dock_mm=dock_mm, spacing=spacing,
                                 per_room=per_room, edge_margin=edge_margin,
-                                map_entity=reg.get("map_entity"), visited_px=list(visited) + keep_off)
+                                map_entity=reg.get("map_entity"), visited_px=list(visited),
+                                avoid_px=keep_off)
         plan = _json_safe(await self.hass.async_add_executor_job(job))
+
+        def refuse(**refusal):
+            if inputs is not None:
+                self._refused_plan = (inputs, refusal)
+            raise SurveyError(**refusal)
         if not plan["targets"]:
-            raise SurveyError("No spot in any room qualifies: try a smaller edge margin.",
-                              skipped=plan["skipped"])
-        # What the panel draws as earlier stops: the runs' own, not the places switched off.
-        plan["earlier_px"] = [[round(float(x), 1), round(float(y), 1)] for x, y in visited]
-        off = [t["label"] for t in plan["targets"]
-               if any(math.hypot(t["px"][0] - x, t["px"][1] - y) / info["scale"] < core.SURVEY_NEW_SPOT_M
-                      for x, y in keep_off)]
+            refuse(message="No spot in any room qualifies: try a smaller edge margin.",
+                   skipped=plan["skipped"])
+        off = [t["label"] for t in plan["targets"] if t.get("off_near")]
         if off and len(off) == len(plan["targets"]):
-            raise SurveyError("Every spot the planner found is near one you switched off: switch some "
-                              "back on, or plan in the panel.")
+            refuse(message="Every spot the planner found is within a metre of a place you switched "
+                           "off: plan in the panel, or switch one of those spots back on.")
         # Kept with the plan: a run started by an automation or the schedule
         # plans again with them (new spots on) once a run has driven this one.
         plan["options"] = {"spacing": spacing, "per_room": per_room, "edge_margin": edge_margin,
@@ -1856,12 +1913,11 @@ class SurveyManager:
                 # until its position is read: a robot out cleaning, or a map
                 # fetch that fails for an hour, costs each look a read, not a
                 # planner run and a save.
-                self._plan_basis()             # what needs no robot first
-                dock_mm = await self._dock_for_plan(vacuum, context)
                 options = _plan_options((self.data["plan"] or {}).get("options")) \
                     or self.data["plan_options"] or {}
-                await self._act_plan({**options, "new_spots": True}, context, dock_mm=dock_mm,
-                                     unattended=True)
+                # The robot is read after what needs no robot (_act_plan's own checks).
+                await self._act_plan({**options, "new_spots": True}, context, unattended=True,
+                                     read_dock=lambda: self._dock_for_plan(vacuum, context))
             # Nothing between this and the Start's own look takes a turn.
             self._refuse_if_called_off(epoch)
             await self._act_start(start_body, context, unattended=True)
@@ -1876,12 +1932,9 @@ class SurveyManager:
         if problem:
             raise SurveyError(f"Not starting: {problem}", problems=[problem])
         try:
-            # Read on the dock or not at all: one that leaves it while a
-            # failed read is tried again isn't where the dock is.
-            return list(await core._read_position(link, "planning", budget_s=START_READ_BUDGET_S,
-                                                  allowed=core.DOCK_ONLY))
-        except core.SurveyAbort as e:
-            raise SurveyError(f"Not starting: {e}") from e
+            return await _read_on_dock(link, "planning")
+        except SurveyError:
+            raise
         except Exception as e:  # noqa: BLE001
             raise SurveyError(f"Not starting: couldn't read where the docked robot is: {e}") from e
 
@@ -2012,9 +2065,11 @@ class SurveyManager:
 
     def _note_off_place(self, plan, label, enabled):
         """The places the user switched off, for the plans BPS makes by
-        itself (off_places): a spot switched off is one; switched on, the
-        ones nearer than SURVEY_NEW_SPOT_M to it go (it may have been off
-        because of one)."""
+        itself (off_places). Switched off, a spot's place is one, with any
+        its switching on let go. Switched on, the places nearer than
+        SURVEY_NEW_SPOT_M to it go (it may have been off because of one),
+        but not those of spots still off; the plan keeps what went, in its
+        freed, so switching the spot off again puts them back."""
         target = next((t for t in plan.get("targets") or [] if t.get("label") == label), {})
         px, floor = _xy(target.get("px")), plan.get("floor")
         if not px or not isinstance(floor, str):
@@ -2022,13 +2077,26 @@ class SurveyManager:
         info = core.layout_snapshot(_layout(self.hass))["floors"].get(floor) or {}
         scale = info.get("scale") if _is_num(info.get("scale")) and info.get("scale") > 0 else None
         places = self.data["off_places"]
+        freed = plan.setdefault("freed", {})
         if enabled:
+            still_off = {tuple(p) for p in (_xy(t.get("px")) for t in plan.get("targets") or []
+                                            if t.get("label") in self.data["disabled_spots"]) if p}
+
             def near(p):
+                if p["floor"] != floor or tuple(p["px"]) in still_off:
+                    return False
                 d = math.hypot(p["px"][0] - px[0], p["px"][1] - px[1])
                 return d == 0 or (scale is not None and d / scale < core.SURVEY_NEW_SPOT_M)
-            self.data["off_places"] = [p for p in places if p["floor"] != floor or not near(p)]
-        elif not any(p["floor"] == floor and p["px"] == list(px) for p in places):
-            self.data["off_places"] = places + [{"floor": floor, "px": list(px)}]
+            gone = [p for p in places if near(p)]
+            if gone:
+                freed[label] = freed.get(label, []) + [p["px"] for p in gone]
+            self.data["off_places"] = [p for p in places if not near(p)]
+            return
+        back = [list(p) for p in freed.pop(label, []) if _xy(p)] + [list(px)]
+        for p in back:
+            if not any(q["floor"] == floor and q["px"] == p for q in places):
+                places = places + [{"floor": floor, "px": p}]
+        self.data["off_places"] = places
 
     def _targets(self, plan, max_spots, revisit):
         """The spots a run drives: the plan's, minus the switched-off ones,
@@ -2164,7 +2232,9 @@ class SurveyManager:
         try:
             # Tried twice: Roborock's map fetch fails now and then, and a
             # Start the panel waits on can't sit out the run's long retries.
-            dock_mm = await core._read_position(link, "starting", budget_s=START_READ_BUDGET_S)
+            dock_mm = await _read_on_dock(link, "starting")
+        except SurveyError as e:
+            raise SurveyError(str(e), warnings=warnings, notes=notes) from e
         except Exception as e:  # noqa: BLE001
             raise SurveyError(f"Couldn't read where the docked robot is: {e}",
                               warnings=warnings, notes=notes) from e

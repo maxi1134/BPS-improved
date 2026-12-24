@@ -7508,17 +7508,27 @@ document.addEventListener('DOMContentLoaded', async () => {
         const driven = surveyNum(plan.created) && (Array.isArray(st.runs) ? st.runs : [])
             .some(r => r && surveyNum(r.started) && r.started >= plan.created && r.kept > 0);
         if (driven) return wantNew && !active ? " · a run has driven it since: press Plan spots for new ones" : "";
-        if (!earlier || !spots.length) return "";
-        const fresh = spots.filter(s => s.t.new !== false).length;
-        const near = spots.length - fresh;
+        // Spots a plan BPS made by itself switched off for being within a
+        // metre of a place the user switched off (t.off_near): those places
+        // aren't drawn, so they're said apart from the grey stops.
+        const mine = spots.filter(s => s.t.off_near === true).length;
+        const theirs = mine ? `${mine} left out, within a metre of places you switched off` : "";
+        const rest = spots.filter(s => s.t.off_near !== true);
+        if (!earlier || !rest.length) return theirs ? ` · ${theirs}` : "";
+        const fresh = rest.filter(s => s.t.new !== false).length;
+        const near = rest.length - fresh;
         const stops = `${earlier} earlier stop${earlier === 1 ? "" : "s"}${active ? "" : " (grey)"}`;
         // Rooms whose search ran out of budget (t.cut) while more new spots
         // could still fit there.
-        const cut = new Set(spots.filter(s => s.t.cut === true).map(s => s.t.zone)).size;
+        const cut = new Set(rest.filter(s => s.t.cut === true).map(s => s.t.zone)).size;
         const rooms = `${cut} room${cut === 1 ? "" : "s"} whose search ran out of time (fewer spots per room searches deeper)`;
-        if (fresh === spots.length) return ` · all new, away from ${stops}` + (cut ? `; more may fit in ${rooms}` : "");
+        const also = theirs ? `; ${theirs}` : "";
+        if (fresh === rest.length) {
+            return ` · ${mine ? `${fresh} new` : "all new"}, away from ${stops}`
+                + (cut ? `; more may fit in ${rooms}` : "") + also;
+        }
         return ` · ${fresh} new, ${near} within a metre of the ${stops}, where no more new ones fit`
-            + (cut ? `, except maybe in ${rooms}` : "");
+            + (cut ? `, except maybe in ${rooms}` : "") + also;
     }
 
     function renderSurveyPlan(st, lock) {

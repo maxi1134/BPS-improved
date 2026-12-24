@@ -1565,9 +1565,10 @@ class SurveyAbort(Exception):
     to look) and "takeover" (someone else is driving it) send nothing more;
     "stopped" sends the robot home."""
 
-    def __init__(self, kind, message):
+    def __init__(self, kind, message, status=None):
         super().__init__(message)
         self.kind = kind
+        self.status = status          # the robot's status that ended it, when one did
 
 
 class PositionUnread(Exception):
@@ -1606,7 +1607,7 @@ def _slug(name):
 
 def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SURVEY_PER_ROOM,
                  edge_margin_m=SURVEY_EDGE_MARGIN_M, box_margin_mm=SURVEY_BOX_MARGIN_MM,
-                 step_m=0.25, visited_px=()):
+                 step_m=0.25, visited_px=(), avoid_px=()):
     """Pick go-to targets, room by room.
 
     For each room the registration matched, a candidate is a point inside the
@@ -1637,11 +1638,18 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
     SURVEY_NEW_SPOT_M) and cut (its room's search ran out of budget: that
     room may have had more new spots); with earlier stops, zone-1 can be
     somewhere else than last time.
+
+    avoid_px: places to keep away from as if measured already (the ones the
+    user switched off), apart from the earlier stops: near_m and the drawn
+    stops leave them out, and a target nearer than SURVEY_NEW_SPOT_M to one
+    carries off_near (never new), judged as the planner judges new.
     """
     scale = floor_info["scale"]
     zones = {z["name"]: z for z in floor_info.get("zones") or [] if not z.get("no_go")}
     boxes = {r["name"]: r["box"] for r in robot_rooms(rooms)}
     visited = [(float(p[0]), float(p[1])) for p in visited_px]
+    avoid = [(float(p[0]), float(p[1])) for p in avoid_px]
+    away = visited + avoid             # what the planner keeps away from
     targets, skipped, planned = [], [], []
     for pair in reg.get("pairs", []):
         if "room" not in pair:
@@ -1677,7 +1685,7 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
         cands.sort(key=lambda c: (-c[0], c[1]))
         # Per candidate, in pixels: to the nearest earlier stop, and whether
         # that makes it new.
-        near = [min((math.hypot(c[1][0] - v[0], c[1][1] - v[1]) for v in visited),
+        near = [min((math.hypot(c[1][0] - v[0], c[1][1] - v[1]) for v in away),
                     default=math.inf) for c in cands]
         fresh = [d / scale >= SURVEY_NEW_SPOT_M for d in near]
         # The first pick: the deepest new spot, else the one farthest from
@@ -1689,7 +1697,7 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
     # Rooms short of spots or of new ones look for better ones, sharing one
     # budget (what a room doesn't spend goes to the rooms after it).
     cap = max(per_room, 1)
-    hunt = [r for r in planned if visited and not (len(r[6]) >= cap and all(r[4][i] for i in r[6]))]
+    hunt = [r for r in planned if away and not (len(r[6]) >= cap and all(r[4][i] for i in r[6]))]
     budget = [SURVEY_PLAN_BUDGET]
     for k, r in enumerate(hunt):
         share = [max(budget[0], 0) // (len(hunt) - k)]
@@ -1699,13 +1707,19 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
     for name, room, cands, near, fresh, _order, chosen, cut in planned:
         for n, i in enumerate(chosen, 1):
             edge, pt, mm = cands[i]
-            targets.append({"label": f"{_slug(name)}-{n}", "zone": name, "room": room,
-                            "px": [round(pt[0], 1), round(pt[1], 1)],
-                            "mm": [int(round(mm[0])), int(round(mm[1]))],
-                            "edge_m": round(edge, 2),
-                            # Rounded down, so a spot short of the metre never reads 1.00.
-                            "near_m": math.floor(near[i] / scale * 100) / 100 if visited else None,
-                            "new": fresh[i], "cut": cut})
+            to_earlier = near[i] if not avoid else min(
+                (math.hypot(pt[0] - v[0], pt[1] - v[1]) for v in visited), default=math.inf)
+            target = {"label": f"{_slug(name)}-{n}", "zone": name, "room": room,
+                      "px": [round(pt[0], 1), round(pt[1], 1)],
+                      "mm": [int(round(mm[0])), int(round(mm[1]))],
+                      "edge_m": round(edge, 2),
+                      # Rounded down, so a spot short of the metre never reads 1.00.
+                      "near_m": math.floor(to_earlier / scale * 100) / 100 if visited else None,
+                      "new": fresh[i], "cut": cut}
+            if avoid:
+                target["off_near"] = any(math.hypot(pt[0] - v[0], pt[1] - v[1]) / scale
+                                         < SURVEY_NEW_SPOT_M for v in avoid)
+            targets.append(target)
     return targets, skipped
 
 
@@ -1995,22 +2009,24 @@ def tour_length_m(start_mm, targets):
 
 def build_plan(reg, floor_info, rooms, *, dock_mm=None, spacing=SURVEY_SPACING_M,
                per_room=SURVEY_PER_ROOM, edge_margin=SURVEY_EDGE_MARGIN_M, map_entity,
-               visited_px=()):
+               visited_px=(), avoid_px=()):
     """The plan `survey plan` writes to plan.json: spots picked room by room
     (plan_targets), put in driving order from the dock - or, with no dock
     position, from the first spot - and tied to the registration they were
     picked with, so the plan can't be driven with another one.
 
     visited_px: earlier runs' stops on this floor, for new spots (see
-    plan_targets); the plan keeps them as earlier_px, to draw.
+    plan_targets); the plan keeps them as earlier_px, to draw. avoid_px:
+    places to keep away from besides (plan_targets), not drawn.
 
     With no spot qualifying anywhere, targets is empty and skipped says why
     for every room; refusing that plan is the caller's call. So is checking
     first that the robot's map still matches the registration (frame_drift_m).
     """
     earlier = [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in visited_px]
+    avoid = [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in avoid_px]
     targets, skipped = plan_targets(reg, floor_info, rooms, spacing, per_room, edge_margin,
-                                    visited_px=earlier)
+                                    visited_px=earlier, avoid_px=avoid)
     start = dock_mm or (targets[0]["mm"] if targets else None)
     if targets:
         targets = order_targets(targets, start)
@@ -2057,7 +2073,8 @@ async def _check_robot(link, allowed, unknown_since, what):
     err = await link.state("error")
     if kind == "fault" or (err not in (None, "none", "unreachable", "unavailable", "unknown")):
         raise SurveyAbort("fault", f"the robot reports {status}" +
-                          (f" ({err})" if err not in (None, "none") else "") + f" while {what}")
+                          (f" ({err})" if err not in (None, "none") else "") + f" while {what}",
+                          status=status)
     if kind == "unknown":
         unknown_since[0] = unknown_since[0] or link.now()
         if link.now() - unknown_since[0] > 120:
@@ -2067,7 +2084,7 @@ async def _check_robot(link, allowed, unknown_since, what):
     if kind not in allowed:
         raise SurveyAbort("takeover", f"the robot went '{status}' while {what}, on its own or "
                                       "because someone else is using it; the survey stops and "
-                                      "sends nothing more")
+                                      "sends nothing more", status=status)
     return status, kind
 
 

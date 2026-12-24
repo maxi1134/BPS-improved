@@ -204,6 +204,7 @@ def test_ticking_new_spots_redraws_the_plan_line():
 def test_the_plan_line_counts_new_spots(tmp_path):
     js = _fn("surveyRunActive") + _fn("surveyNum") + _fn("surveyNewSpotsText") + r"""
 const spot = (isNew, zone = "Den", cut = false) => ({ t: { new: isNew, zone, cut } });
+const mine = () => ({ t: { new: false, zone: "Den", cut: true, off_near: true } });
 const st = (plan, more = {}) => Object.assign({ state: "idle", plan, runs: [] }, more);
 const P = (earlier) => ({ created: 100, earlier_px: earlier });
 const run = (started, kept) => ({ id: "r", started, kept });
@@ -233,6 +234,11 @@ const out = {
   // Driving it again: those spots were new for the first run only.
   again: surveyNewSpotsText(st(P([[1, 2]]), { state: "running", runs: [run(120, 3)] }), [spot(true)], true),
   againStopping: surveyNewSpotsText(st(P([[1, 2]]), { state: "stopping", runs: [run(120, 3)] }), [spot(true)], false),
+  // Left out near places the user switched off: said apart from the grey stops.
+  mineSome: surveyNewSpotsText(st(P([[1, 2]])), [spot(true), spot(false), mine(), mine()], true),
+  mineAllNew: surveyNewSpotsText(st(P([[1, 2]])), [spot(true), mine()], true),
+  mineNoStops: surveyNewSpotsText(st(P([])), [spot(true), mine()], true),
+  mineOnly: surveyNewSpotsText(st(P([[1, 2]])), [mine()], true),
 };
 // ASCII on the way out: the pipe is decoded with the console's code page.
 console.log(JSON.stringify(out).replace(/[\u007f-\uffff]/g,
@@ -255,4 +261,10 @@ console.log(JSON.stringify(out).replace(/[\u007f-\uffff]/g,
     assert out["drivenOff"] == ""
     assert out["running"] == " · 1 new, 1 within a metre of the 1 earlier stop, where no more new ones fit"
     assert out["again"] == out["againStopping"] == ""
+    mine = "2 left out, within a metre of places you switched off"
+    assert out["mineSome"] == (" · 1 new, 1 within a metre of the 1 earlier stop (grey), where no more new"
+                               " ones fit; " + mine)
+    assert out["mineAllNew"] == " · 1 new, away from 1 earlier stop (grey); 1 left out, within a metre of places you switched off"
+    assert out["mineNoStops"] == " · 1 left out, within a metre of places you switched off"
+    assert out["mineOnly"] == " · 1 left out, within a metre of places you switched off"
 
