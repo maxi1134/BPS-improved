@@ -1597,6 +1597,57 @@ def test_the_rooms_share_one_search_budget(monkeypatch):
     assert all(by_room[z] >= sum(1 for t in standard if t["zone"] == z) for z in rects)
 
 
+def test_rooms_the_places_narrow_count_their_least_out_of_one_budget(monkeypatch):
+    # With earlier stops, what each narrowed room gets without them is
+    # worked out first, as a plan without them would: one budget split
+    # evenly over those rooms, then the search proper gets one of its own.
+    core = sys.modules["bps_survey_core"]
+    budget = 200_000
+    monkeypatch.setattr(core, "SURVEY_PLAN_BUDGET", budget)
+    real = core._best_spots
+    calls = []
+
+    def spy(*a, **kw):
+        share = a[-1]
+        given = share[0]
+        out = real(*a, **kw)
+        calls.append((all(math.isinf(x) for x in a[1]), given, given - share[0], len(a[0]), kw.get("least")))
+        return out
+    monkeypatch.setattr(core, "_best_spots", spy)
+    rects = {f"R{k}": (k * 400, 0, k * 400 + 330, 290) for k in range(5)}
+    reg, rooms, info = _rect_rooms(rects, FLOOR_SCALE)
+    kw = dict(spacing_m=1.0, per_room=10, edge_margin_m=0.5)
+    avoid = [[x0 + 165, 145] for (x0, _y0, _x1, _y1) in rects.values()]
+    alone, _ = ev.plan_targets(reg, info, rooms, avoid_px=avoid, **kw)
+    calls.clear()
+    plan, _ = ev.plan_targets(reg, info, rooms, avoid_px=avoid, visited_px=[t["px"] for t in alone], **kw)
+    first = [c for c in calls if c[0]]
+    rest = [c for c in calls if not c[0]]
+    assert len(first) == 5 and rest and all(c[4] is not None for c in rest)
+    left = budget
+    for k, (_inf, given, spent, _n, _least) in enumerate(first):
+        assert given == max(left, 0) // (5 - k)
+        left -= spent
+    step = sum(n * kw["per_room"] + 8 * n + 2 for _i, _g, _s, n, _l in calls)
+    assert sum(c[2] for c in calls) <= 2 * budget + step
+    by_room = {z: sum(1 for t in plan if t["zone"] == z) for z in rects}
+    assert all(by_room[z] >= sum(1 for t in alone if t["zone"] == z) for z in rects)
+
+
+def test_a_search_out_of_budget_falls_back_on_what_the_room_gets_without_earlier_stops():
+    # Three spots on a line, the deepest in the middle 0.8 m from the others:
+    # its plain spread is the middle alone, while the two ends, 1.6 m apart,
+    # are what the room gets without earlier stops. No budget to search: the
+    # room keeps those two.
+    core = sys.modules["bps_survey_core"]
+    cands = [(2.0, (180.0, 100.0), (0, 0)), (1.0, (100.0, 100.0), (0, 0)), (1.0, (260.0, 100.0), (0, 0))]
+    near, fresh = [40.0, 40.0, 40.0], [False, False, False]
+    got, _cut = core._best_spots(cands, near, fresh, 100.0, 1.0, 3, [0, 1, 2], [0], [0], least=[1, 2])
+    assert sorted(got) == [1, 2]
+    got, _cut = core._best_spots(cands, near, fresh, 100.0, 1.0, 3, [0, 1, 2], [0], [0])
+    assert got == [0]
+
+
 def test_the_search_spends_nothing_on_sets_too_small_to_keep(monkeypatch):
     # 4.2 m x 4.9 m, eight spots 1.5 m apart, the last run on its standard
     # eight: five new is the best any eight have here (a full search proves

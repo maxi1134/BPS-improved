@@ -1719,8 +1719,7 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
                 n = len(r[2])
                 inf, every = [math.inf] * n, [True] * n
                 first = _spread_spots(r[2], inf, every, scale, spacing_m, per_room, 0)
-                least[id(r)] = first
-                if len(first) < cap:
+                if len(first) < cap:        # else its plain spread, as _best_spots counts
                     alone.append((r, inf, every, first))
         budget = [SURVEY_PLAN_BUDGET]
         for k, (r, inf, every, first) in enumerate(alone):

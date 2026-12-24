@@ -1498,17 +1498,20 @@ async function surveyAction(body) { sent.push(body); }
   globalThis.surveyToggleSpot = (l) => toggled.push(l);
   const ours = [surveyMapClick({place: [3, 4]}, {x: 3, y: 4}), surveyMapClick("hall-1", {x: 0, y: 0})];
   await new Promise(r => setTimeout(r, 0));
+  answer = false;                                        // a place click declined: nothing sent
+  ours.push(surveyMapClick({place: [5, 6]}, {x: 5, y: 6}));
+  await new Promise(r => setTimeout(r, 0));
   console.log(JSON.stringify({shown, asked, sent, toggled, ours}));
 })();
 """)
     out = _node(tmp_path, js)
     assert out["shown"] == [0, 0, 0, 0, 0, 1, 2]
-    assert [a[1] for a in out["asked"]] == ["Forget", "Forget", "Forget"]
+    assert [a[1] for a in out["asked"]] == ["Forget", "Forget", "Forget", "Forget"]
     assert out["asked"][0][0].startswith("Forget the 1 place you switched off?")
     assert out["asked"][1][0].startswith("Forget the 3 places you switched off?")
     assert out["asked"][2][0].startswith("Forget this place you switched off?")
     assert out["sent"] == [{"action": "forget_places"}, {"action": "forget_places", "px": [3, 4]}]
-    assert out["toggled"] == ["hall-1"] and out["ours"] == [True, True]
+    assert out["toggled"] == ["hall-1"] and out["ours"] == [True, True, True]
 
 
 
@@ -1621,3 +1624,35 @@ console.log(JSON.stringify({sent, polled}));
         {"action": "spot", "label": "hall-2", "enabled": True, "plan": "abc123def456"},
         {"action": "spot", "label": "hall-1", "enabled": False, "plan": None}]
     assert out["polled"] == 3
+
+
+
+def test_a_click_finds_the_spot_first_then_a_place_switched_off(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = _fn("surveyPt") + _fn("surveyOffPlacesPx") + _fn("surveyHitSpot") + r"""
+function surveyNum(v) { return typeof v === "number" && Number.isFinite(v); }
+let surveyReady = true, surveyBusy = "", surveyPinMode = false, admin = true, running = false;
+const SelMapName = "Home", view = {zoom: 2};
+function surveyTabShown() { return true; }
+function surveyRunActive() { return running; }
+function surveyFloorName() { return "Home"; }
+function sameFloorName(a, b) { return a === b; }
+let surveyStatus = {is_admin: true, off_places: [[100, 100], [300, 100]]};
+function surveyTargets() { return [{t: {label: "hall-1", px: [100, 100]}}, {t: {label: "hall-2", px: [200, 300]}}]; }
+const out = [
+  surveyHitSpot({x: 104, y: 100}),     // a spot sitting on its own place: the spot
+  surveyHitSpot({x: 304, y: 100}),     // a place: 4 px off, inside 14 / zoom
+  surveyHitSpot({x: 308, y: 100}),     // 8 px off: outside
+  surveyHitSpot({x: 200, y: 290}),     // a spot: 10 px off, inside 24 / zoom
+];
+surveyStatus = {is_admin: false, off_places: [[300, 100]]};
+out.push(surveyHitSpot({x: 300, y: 100}));    // not an admin: nothing
+surveyStatus = {is_admin: true, off_places: [[300, 100]]};
+running = true;
+out.push(surveyHitSpot({x: 300, y: 100}));    // during a run: nothing
+console.log(JSON.stringify(out));
+"""
+    out = _node(tmp_path, js)
+    assert out == ["hall-1", {"place": [300, 100]}, None, "hall-2", None, None]
