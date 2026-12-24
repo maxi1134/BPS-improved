@@ -1464,6 +1464,11 @@ class SurveyManager:
         # waits or starts calls it off, and one queued behind it too.
         self._stops = 0
         self._stops_seen = 0
+        # Edits of the schedule counted the same way: one sent while the
+        # schedule's own start is under way calls that start off (it looks
+        # again with the schedule as it is then). None: not the schedule's.
+        self._schedule_edits = 0
+        self._schedule_seen = None
         # (inputs, refusal) of the last plan BPS made by itself that came to
         # nothing: the same inputs plan the same spots, so they aren't planned
         # again (nor the robot read for them) until something changes.
@@ -1562,7 +1567,10 @@ class SurveyManager:
         if s["vacuum"] and not s["map_entity"]:
             vac = next((v for v in cand["vacuums"] if v["entity_id"] == s["vacuum"]), None)
             maps = (vac or {}).get("maps") or []
-            pick = [m for m in maps if m["selected"]] or (maps if len(maps) == 1 else [])
+            # Its only map, unless the robot says it's on one BPS has no
+            # image of (new, renamed, or its image disabled): that's not it.
+            pick = [m for m in maps if m["selected"]] or (
+                maps if len(maps) == 1 and not robot_map_without_image(self.hass, s["vacuum"]) else [])
             if pick:
                 s["map_entity"] = pick[0]["entity_id"]
         if not s["floor"] and len(cand["floors"]) == 1:
@@ -1693,8 +1701,11 @@ class SurveyManager:
             # Never queued behind a slow action: a stop has to land now.
             return await handler(body, context)
         stops = self._stops
+        if action == "schedule":
+            self._schedule_edits += 1
         async with self._lock:
             self._stops_seen = stops   # (a Start checks it: _refuse_if_called_off)
+            self._schedule_seen = None
             if action in _SET_ASIDE_ACTIONS or action in _SHOWN_ACTIONS:
                 # Read now, not from the status's cache: the robot may have
                 # switched maps since (and the handlers act on this pair).
@@ -2164,7 +2175,7 @@ class SurveyManager:
             times.append(last["at"])
         return max(times) if times else None
 
-    async def async_start_unattended(self, body, context, started_by):
+    async def async_start_unattended(self, body, context, started_by, schedule_edits=None):
         """A run nobody started from the panel: an automation's
         bps.start_survey or the schedule. Plans again first (with the last
         plan's settings and new spots) when there is no plan or a run has
@@ -2192,6 +2203,7 @@ class SurveyManager:
             # From here on (the plan awaits the robot, the planner, a save), a
             # Stop or an unload calls it off, as during the panel's Start.
             self._stops_seen = stops
+            self._schedule_seen = schedule_edits
             epoch = self._epoch
             now = self.effective_settings(self.candidates(fresh=True))
             if self.data["registration"] and self._moved(now):
@@ -2325,9 +2337,9 @@ class SurveyManager:
         now = self.schedule_options.get("now", dt_util.now)()
         if not schedule_due(schedule, now, self._last_started()):
             return None
-        stops = self._stops
+        stops, edits = self._stops, self._schedule_edits
         try:
-            await self.async_start_unattended({}, None, STARTED_BY_SCHEDULE)
+            await self.async_start_unattended({}, None, STARTED_BY_SCHEDULE, schedule_edits=edits)
         except SurveyError as e:
             last = {"at": now.timestamp(), "run": None, "why": str(e)}
             if self._stops != stops:
@@ -2561,6 +2573,11 @@ class SurveyManager:
     async def _act_start(self, body, context, unattended=False):
         if self.active:
             raise SurveyError("A survey is already running.")
+        # The panel names the plan it showed (and counted the spots of): BPS
+        # may have planned again by itself since.
+        if "plan" in body and body["plan"] != (self.data["plan"] or {}).get("id"):
+            raise SurveyError("The plan has changed since the panel showed it (BPS plans again by "
+                              "itself before a run it starts): look again, then start.", look_again=True)
         # Anything that happens from here on, while this Start awaits, must
         # stop it: an unload/reload/HA stop (the epoch moves) or a Stop (since
         # it was asked for: _stops_seen).
@@ -2608,6 +2625,9 @@ class SurveyManager:
                 or getattr(hass, "is_stopping", False) or not hass.data.get("bps_initialized")):
             raise SurveyError("BPS was unloaded or stopped while starting; the robot was not "
                               "sent anywhere.")
+        if self._schedule_seen is not None and self._schedule_edits != self._schedule_seen:
+            raise SurveyError("The schedule was changed while it was starting; the robot was not "
+                              "sent anywhere. It looks again at its next look.")
 
     async def _launch(self, prep, dock_mm, context, epoch):
         hass = self.hass

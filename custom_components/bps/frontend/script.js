@@ -8518,6 +8518,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             { confirmText: "Start survey" });
         if (!ok) return;
         surveyCheckState = null;
+        // The plan the dialog counted: BPS may plan again by itself meanwhile.
+        body.plan = st.plan.id || null;
         await surveyAction(Object.assign({ action: "start" }, body), {
             onError: (e) => {
                 const d = e.data || {};

@@ -800,6 +800,58 @@ def test_a_stop_while_the_schedule_starts_holds_it_until_its_next_turn(tmp_path,
     asyncio.run(main())
 
 
+def test_a_schedule_change_while_it_starts_calls_its_start_off(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        now = [datetime.datetime.combine(datetime.date.today(), datetime.time(12, 0))]
+        env.mgr.schedule_options["now"] = lambda: now[0]
+        env.mgr.data["schedule"] = {**_sched(every_days=7), **_window_around(now[0])}
+        env.mgr.data["runs"] = []
+        real_plan = survey.SurveyManager._act_plan
+        edit = {}
+
+        async def plan_then_edit(self, body, context, **kw):
+            await real_plan(self, body, context, **kw)
+            edit["post"] = asyncio.ensure_future(env.post("schedule", enabled=False))
+            for _ in range(5):
+                await asyncio.sleep(0)                 # sent: waits for the start's lock
+        monkeypatch.setattr(survey.SurveyManager, "_act_plan", plan_then_edit)
+        monkeypatch.setattr(survey.SurveyManager, "_plan_driven", lambda self: True)
+        calls = len(env.hass.services.calls)
+        last = await env.mgr.schedule_tick()
+        assert last["run"] is None and "schedule was changed while it was starting" in last["why"], last
+        assert not last.get("stopped")
+        assert (await edit["post"])[0] == 200 and env.mgr.data["schedule"]["enabled"] is False
+        sent = [c[1] for c in env.hass.services.calls[calls:]]
+        assert not env.mgr.active and "set_vacuum_goto_position" not in sent, sent
+        now[0] += datetime.timedelta(minutes=15)
+        assert await env.mgr.schedule_tick() is None              # off now: no look
+        # An edit while an automation's start is under way doesn't call it off.
+        monkeypatch.setattr(survey.SurveyManager, "_act_plan", real_plan)
+        env.mgr._schedule_edits += 1
+        await env.mgr.async_start_unattended({"max_spots": 1}, None, "an automation")
+        assert env.mgr.active
+    asyncio.run(main())
+
+
+def test_a_start_names_the_plan_the_panel_showed(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        plan_id = env.mgr.data["plan"]["id"]
+        assert plan_id
+        calls = len(env.hass.services.calls)
+        status, answer = await env.post("start", max_spots=1, plan="an older plan")
+        assert status == 400 and answer.get("look_again") and "plan has changed" in answer["error"], answer
+        assert not env.mgr.active and "set_vacuum_goto_position" not in [c[1] for c in env.hass.services.calls[calls:]]
+        status, body = await env.post("start", max_spots=1, plan=plan_id)
+        assert status == 200 and env.mgr.active, body
+    asyncio.run(main())
+
+
 def test_a_stop_calls_off_a_start_waiting_behind_another(tmp_path, monkeypatch):
     async def main():
         env = Env(tmp_path, monkeypatch)
@@ -2657,6 +2709,31 @@ def test_the_set_aside_refusal_asks_about_the_lined_up_maps_rename(tmp_path, mon
 
 def survey_slug(env):
     return env.registry.async_get(VAC).unique_id
+
+
+def test_a_disabled_image_with_one_other_map_says_enable_it_too(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        kept = await _following(env)
+        env.registry.entities[MAP_EID].disabled_by = "user"
+        # Upstairs is its only map with an image now, but not the one it's on.
+        body = await _robot_on(env, "Map 0", options=["Map 0", "Upstairs"])
+        assert body["settings"]["map_entity"] is None, body["settings"]
+        for action in ("register", "pin"):
+            status, answer = await env.post(action, **({"px": [300, 100]} if action == "pin" else {}))
+            assert status == 400 and answer["error"].startswith(
+                "BPS's image of the robot's map 'Map 0' is disabled in Home Assistant: enable it"), answer
+        status, answer = await env.post("preflight")
+        assert any("is disabled in Home Assistant" in p for p in answer["problems"]), answer
+        assert _line_up_of(env) == kept
+        # Its select not known: its only map, as before.
+        body = await _robot_on(env, "unavailable")
+        assert body["settings"]["map_entity"] == UPSTAIRS_EID
+        # Enabled again: back as it was.
+        env.registry.entities[MAP_EID].disabled_by = None
+        body = await _robot_on(env, "Map 0", options=["Map 0", "Upstairs"])
+        assert body["settings"]["map_entity"] == MAP_EID and body["registration"] and _line_up_of(env) == kept
+    asyncio.run(main())
 
 
 def test_a_disabled_image_of_the_robots_map_says_enable_it(tmp_path, monkeypatch):
