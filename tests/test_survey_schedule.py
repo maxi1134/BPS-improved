@@ -17,7 +17,7 @@ import pytest
 import bps
 from bps import survey
 from homeassistant.exceptions import HomeAssistantError
-from test_survey import ADMIN, TRACKER, USER, VAC, Env
+from test_survey import ADMIN, TRACKER, UPSTAIRS_EID, USER, VAC, Env
 
 YAML = Path(bps.__file__).parent / "services.yaml"
 
@@ -1118,3 +1118,60 @@ const tick = async () => { for (let k = 0; k < 5; k++) await Promise.resolve(); 
     assert out["both"]["days"] == "3" and out["both"]["on"] is False
     assert out["both"]["text"].startswith("Off.")             # the line says what the fields say
     assert out["firstRefused"] == {"days": "7", "on": False, "pending": {"enabled": False}}
+
+
+def test_places_switched_off_on_another_floor_change_nothing_here(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        floor = env.mgr.data["plan"]["floor"]
+        there = [t["px"] for t in env.mgr.data["plan"]["targets"]]
+        env.mgr.data["off_places"] = [{"floor": "Elsewhere", "px": px} for px in there]
+        real_build = survey.core.build_plan
+        seen = []
+
+        def build(*a, **k):
+            seen.append([list(p) for p in k.get("visited_px") or []])
+            plan = real_build(*a, **k)
+            plan["targets"][0]["px"] = list(there[0])     # right on one of the other floor's
+            return plan
+        monkeypatch.setattr(survey.core, "build_plan", build)
+        env.world.battery = 20.0                    # refused once planned
+        env.world.publish_states()
+        with pytest.raises(HomeAssistantError):
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        assert seen and all(px not in seen[0] for px in there[1:]), seen
+        assert env.mgr.data["plan"]["floor"] == floor and env.mgr.data["disabled_spots"] == []
+    asyncio.run(main())
+
+
+def test_switching_a_spot_on_lets_the_places_near_it_go(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        a = env.mgr.data["plan"]["targets"][0]
+        floor = env.mgr.data["plan"]["floor"]
+        scale = bps.get_bps_data(env.hass)["floor"][0]["scale"]
+        near = {"floor": floor, "px": [a["px"][0] + 0.5 * scale, a["px"][1]]}     # what kept it off
+        far = {"floor": floor, "px": [a["px"][0] + 1.5 * scale, a["px"][1]]}
+        env.mgr.data["off_places"] = [near, far]
+        env.mgr.data["disabled_spots"] = [a["label"]]
+        status, _ = await env.post("spot", label=a["label"], enabled=True)
+        assert status == 200 and env.mgr.data["off_places"] == [far]
+    asyncio.run(main())
+
+
+def test_a_new_line_up_forgets_the_places_switched_off(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        a = env.mgr.data["plan"]["targets"][0]
+        await env.post("spot", label=a["label"], enabled=False)
+        assert len(env.mgr.data["off_places"]) == 1
+        status, body = await env.post("settings", map_entity=UPSTAIRS_EID)     # another map
+        assert status == 200 and body["plan"] is None
+        assert env.mgr.data["off_places"] == [] and env.stored()["off_places"] == []
+    asyncio.run(main())
