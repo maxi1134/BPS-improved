@@ -895,6 +895,16 @@ def test_a_refused_or_same_schedule_edit_calls_no_start_off(tmp_path, monkeypatc
         assert last["run"] and env.mgr.active, last
         assert [(await e)[0] for e in edits] == [400, 200, 200]
         assert env.mgr._schedule_change({"every_days": 6}) and not env.mgr._schedule_change({"every_days": 0})
+        assert env.mgr._schedule_queued == []
+        # Judged on the schedule it lands on: an edit queued ahead turns it
+        # on again, so an Off is a change even with the schedule off now.
+        env.mgr.data["schedule"]["enabled"] = False
+        assert not env.mgr._schedule_change({"enabled": False})
+        env.mgr._schedule_queued = [{"every_days": 0}, {"enabled": True}]       # (the first is refused)
+        assert env.mgr._schedule_change({"enabled": False})
+        assert not env.mgr._schedule_change({"every_days": 31})
+        env.mgr._schedule_queued = [{"every_days": 3}]
+        assert env.mgr._schedule_change({"every_days": 7}) and not env.mgr._schedule_change({"enabled": False})
     asyncio.run(main())
 
 
@@ -911,6 +921,14 @@ def test_a_robot_whose_only_map_is_found_by_name_keeps_it_as_its_map(tmp_path, m
         assert (await env.post("settings", tracker=TRACKER))[0] == 200
         status, answer = await env.post("register")
         assert status == 200, answer
+        # No map at all yet (its first one made after Home Assistant
+        # started): the restart is what it needs.
+        env.hass.states._states.pop(MAP_EID)
+        env.hass.states.set("select.robo_selected_map", "Ground", options=["Ground"])
+        env.mgr._candidates = None
+        assert survey.robot_map_without_image(env.hass, VAC) == "Ground"
+        status, answer = await env.post("register")
+        assert status == 400 and answer["error"].startswith("BPS has no image of the robot's map 'Ground'"), answer
     asyncio.run(main())
 
 

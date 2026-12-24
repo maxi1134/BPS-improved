@@ -373,10 +373,11 @@ def _robot_maps(hass, vacuum, ent_reg):
 def robot_map_without_image(hass, vacuum, ent_reg=None):
     """The name of the map the robot's select says it's on, when BPS has no
     image of it (none, or disabled): a map new or renamed in the Roborock
-    app, until Home Assistant restarts. Else None, and for a robot with no
-    map images at all (its maps found by name, if any: no telling)."""
-    maps = _robot_maps(hass, vacuum, ent_reg or er.async_get(hass))
-    if maps is None or not maps[3]:
+    app, until Home Assistant restarts. Else None, and for a robot whose
+    maps BPS found by name (no map images of its own: no telling)."""
+    ent_reg = ent_reg or er.async_get(hass)
+    maps = _robot_maps(hass, vacuum, ent_reg)
+    if maps is None or (not maps[3] and vacuum_maps(hass, vacuum, ent_reg)):
         return None
     entry = maps[3].get(maps[1])       # (None when the select isn't known)
     return maps[1] if entry is None or getattr(entry, "disabled_by", None) else None
@@ -1473,6 +1474,7 @@ class SurveyManager:
         # again with the schedule as it is then). None: not the schedule's.
         self._schedule_edits = 0
         self._schedule_seen = None
+        self._schedule_queued = []     # the schedule edits sent and not landed yet
         # (inputs, refusal) of the last plan BPS made by itself that came to
         # nothing: the same inputs plan the same spots, so they aren't planned
         # again (nor the robot read for them) until something changes.
@@ -1700,13 +1702,25 @@ class SurveyManager:
     # ---- actions ------------------------------------------------------------
     async def async_action(self, action, body, context):
         """Run one panel action. None means "answer with the status"."""
+        if action != "schedule":
+            return await self._run_action(action, body, context)
+        # Counted when sent, if it changes the schedule it lands on (with the
+        # edits queued ahead of it), so it calls off a start of the
+        # schedule's under way (_refuse_if_called_off).
+        if self._schedule_change(body):
+            self._schedule_edits += 1
+        self._schedule_queued.append(body)
+        try:
+            return await self._run_action(action, body, context)
+        finally:
+            self._schedule_queued = [b for b in self._schedule_queued if b is not body]
+
+    async def _run_action(self, action, body, context):
         handler = getattr(self, f"_act_{action}")
         if action == "stop" or action in _CALIBRATE_ACTIONS:
             # Never queued behind a slow action: a stop has to land now.
             return await handler(body, context)
         stops = self._stops
-        if action == "schedule" and self._schedule_change(body):
-            self._schedule_edits += 1
         async with self._lock:
             self._stops_seen = stops   # (a Start checks it: _refuse_if_called_off)
             self._schedule_seen = None
@@ -2180,12 +2194,18 @@ class SurveyManager:
         return max(times) if times else None
 
     def _schedule_change(self, body):
-        """Whether body would change the schedule (a refused or same edit
-        calls no start of it off)."""
-        try:
-            return _schedule_from(body, self.data["schedule"], strict=True) != self.data["schedule"]
-        except Exception:  # noqa: BLE001 - its handler says why
-            return False
+        """Whether body would change the schedule it lands on: the one now,
+        or with any of the edits queued ahead of it applied (a refused or
+        same edit calls no start of it off)."""
+        def applied(base, edit):
+            try:
+                return _schedule_from(edit, base, strict=True)
+            except Exception:  # noqa: BLE001 - its handler says why
+                return None
+        bases = [self.data["schedule"]]
+        for edit in self._schedule_queued:
+            bases.append(applied(bases[-1], edit) or bases[-1])
+        return any(new is not None and new != base for base in bases for new in [applied(base, body)])
 
     async def async_start_unattended(self, body, context, started_by, schedule_edits=None,
                                      schedule_was=None):
