@@ -1619,8 +1619,9 @@ class SurveyManager:
         than settings' (one picked in the panel while the robot is on
         another): its pins, its dock and a run would be read in the other
         map's millimetres. Else None. The candidates as last read."""
-        if not settings.get("vacuum") or not settings.get("map_entity"):
+        if not settings.get("vacuum"):
             return None
+        # (With its map known, the one in use is never unknown: it's that.)
         vac = next((v for v in self.candidates()["vacuums"] if v["entity_id"] == settings["vacuum"]), None)
         on = [m["entity_id"] for m in (vac or {}).get("maps") or [] if m.get("selected")]
         return on[0] if on and on[0] != settings["map_entity"] else None

@@ -1896,14 +1896,17 @@ def test_picking_the_pair_a_line_up_was_made_for_keeps_it(tmp_path, monkeypatch)
         assert status == 400 and elsewhere in answer["error"]
         env.mgr.data["plan"]["created"] -= 10
         env.mgr.data["runs"] = [{"started": env.mgr.data["plan"]["created"] + 1, "counts": {"kept": 1}}]
+        before = copy.deepcopy(env.mgr.data["plan"])
         with pytest.raises(survey.SurveyError) as err:
             await env.mgr.async_start_unattended({}, survey.Context(user_id=None), "schedule")
         assert elsewhere in str(err.value)
+        assert env.mgr.data["plan"] == before          # not planned from the other map's dock
         env.mgr.data["runs"] = []
         env.mgr.data["plan"] = copy.deepcopy(kept["plan"])
         status, body = await env.post("plan")           # ordered from its first spot, no dock read
         assert status == 200 and env.stored()["plan"]["dock_mm"] is None, body
         env.mgr.data["plan"] = copy.deepcopy(kept["plan"])
+        await env.mgr._save()
         assert line_up() == kept
         # The robot's map not known just now (its select unavailable): back
         # to following it shows the line-up still, and a pick of that map
@@ -1926,6 +1929,7 @@ def test_picking_the_pair_a_line_up_was_made_for_keeps_it(tmp_path, monkeypatch)
         # Another map picked lets go of it.
         status, body = await env.post("settings", map_entity=UPSTAIRS_EID)
         assert status == 200 and body["registration"] is None and env.stored()["pins"] == []
+    asyncio.run(main())
 
 
 def test_a_line_up_value_not_known_is_another_than_any_pick(tmp_path, monkeypatch):
@@ -1951,7 +1955,6 @@ def test_a_line_up_value_not_known_is_another_than_any_pick(tmp_path, monkeypatc
         env.mgr.data["fit_for"]["map_entity"] = None                    # not known
         status, body = await env.post("settings", map_entity=MAP_EID)    # even the one it was for
         assert status == 200 and env.stored()["registration"] is None and env.stored()["pins"] == []
-    asyncio.run(main())
     asyncio.run(main())
 
 
@@ -2029,7 +2032,7 @@ console.log(JSON.stringify(out));
         {"action": "settings", "floor": "G"}]
 
 
-@pytest.mark.parametrize("how", ["error", "cancelled"])
+@pytest.mark.parametrize("how", ["error", "cancelled", "holds"])
 def test_a_line_up_cut_short_puts_the_set_aside_one_back(tmp_path, monkeypatch, how):
     async def main():
         env = Env(tmp_path, monkeypatch)
@@ -2039,6 +2042,10 @@ def test_a_line_up_cut_short_puts_the_set_aside_one_back(tmp_path, monkeypatch, 
             raise RuntimeError("a bug in the fit")
         if how == "error":
             monkeypatch.setattr(survey.core, "register_floor", boom)
+            with pytest.raises(RuntimeError):
+                await env.post("register")
+        elif how == "holds":
+            monkeypatch.setattr(survey.SurveyManager, "_fit_holds", lambda self, body: boom())
             with pytest.raises(RuntimeError):
                 await env.post("register")
         else:
@@ -2066,7 +2073,7 @@ def test_a_hold_typed_names_the_pair_shown_when_it_was_typed(tmp_path):
     from test_panel_js import NODE, _fn, _node
     if NODE is None:
         pytest.skip("node not installed")
-    js = _fn("surveyShown") + _fn("surveyRegister") + _fn("surveyFitChanged") + r"""
+    js = _fn("surveyShown") + _fn("surveyRegister") + _fn("surveyFitChanged") + _fn("surveyFitFlush") + r"""
 const SURVEY_SHOWN_ACTIONS = new Set(["settings", "register", "pin"]);
 const SURVEY_FIT_DEBOUNCE_MS = 400;
 let surveyStatus = {settings: {vacuum: "vacuum.robo", map_entity: "image.m0", floor: "F"}};
@@ -2077,7 +2084,7 @@ const surveyRendered = {regTable: "x"};
 const sent = [], noted = [];
 let refuse = null;
 function surveyFitCommit() {}
-function surveyFitFlush() {}
+function surveyRunActive() { return false; }
 function surveyFitTyped() { return {rotation_deg: 0.9, scale: null}; }
 function surveyAliases() { return {}; }
 function surveyNoteFitFailure(e) { noted.push(e.message); surveyRegError = e.message; }
@@ -2090,8 +2097,10 @@ async function surveyAction(body, opts) {
 }
 (async () => {
   surveyFitChanged("el");                                 // typed on Map 0
-  clearTimeout(surveyFitTimer); surveyFitTimer = null;
   surveyStatus = {settings: {vacuum: "vacuum.robo", map_entity: "image.up", floor: "F"}};  // a poll since
+  surveyFitChanged("el");                                 // typed again before it went: still Map 0's
+  clearTimeout(surveyFitTimer); surveyFitTimer = null;
+  surveyFitKeep = true;                                   // kept from an earlier refusal
   refuse = {look_again: true};
   await surveyRegister();
   const afterRefusal = {shownAt: surveyFitShownAt, drafts: surveyFitDraft.size, keep: surveyFitKeep,
@@ -2101,7 +2110,13 @@ async function surveyAction(body, opts) {
   surveyFitChanged("el");
   clearTimeout(surveyFitTimer); surveyFitTimer = null;
   await surveyRegister();                                 // typed on Upstairs, sent: cleared
-  console.log(JSON.stringify({sent, afterRefusal, shownAt: surveyFitShownAt}));
+  const shownAt = surveyFitShownAt;
+  // Typed, then the status says no admin: the fields go back, the pair with them.
+  surveyFitChanged("el");
+  clearTimeout(surveyFitTimer);
+  surveyStatus = {is_admin: false, settings: {vacuum: "vacuum.robo", map_entity: "image.up", floor: "F"}};
+  surveyFitFlush();
+  console.log(JSON.stringify({sent, afterRefusal, shownAt, flushed: surveyFitShownAt, n: sent.length}));
 })();
 """
     out = _node(tmp_path, js)
@@ -2112,3 +2127,25 @@ async function surveyAction(body, opts) {
     assert out["afterRefusal"] == {"shownAt": None, "drafts": 0, "keep": False, "regError": "", "noted": 0}
     assert "shown" not in out["sent"][1]
     assert out["sent"][2]["shown"] == up and out["shownAt"] is None
+    assert out["flushed"] is None and out["n"] == 3
+
+
+
+def test_a_fit_while_the_robot_is_not_known_keeps_the_robot_it_was_for(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        assert (await env.post("pin", px=[280, 480]))[0] == 200
+        assert (await env.post("pin", px=[300, 100]))[0] == 200
+        # The map picked, the robot left to its default (the only one).
+        assert (await env.post("settings", vacuum=None, map_entity=MAP_EID))[0] == 200
+        assert env.stored()["settings"]["vacuum"] is None
+        real = survey.discover_vacuums
+        monkeypatch.setattr(survey, "discover_vacuums", lambda hass: [])   # gone for a moment
+        env.mgr._candidates = None
+        status, answer = await env.post("unpin", index=1)                 # fits again, no robot known
+        assert status == 200, answer
+        assert env.stored()["fit_for"] == {"vacuum": VAC, "map_entity": MAP_EID, "floor": "F"}
+        monkeypatch.setattr(survey, "discover_vacuums", real)
+    asyncio.run(main())
