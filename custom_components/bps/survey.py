@@ -373,9 +373,10 @@ def _robot_maps(hass, vacuum, ent_reg):
 def robot_map_without_image(hass, vacuum, ent_reg=None):
     """The name of the map the robot's select says it's on, when BPS has no
     image of it (none, or disabled): a map new or renamed in the Roborock
-    app, until Home Assistant restarts. Else None."""
+    app, until Home Assistant restarts. Else None, and for a robot with no
+    map images at all (its maps found by name, if any: no telling)."""
     maps = _robot_maps(hass, vacuum, ent_reg or er.async_get(hass))
-    if maps is None:
+    if maps is None or not maps[3]:
         return None
     entry = maps[3].get(maps[1])       # (None when the select isn't known)
     return maps[1] if entry is None or getattr(entry, "disabled_by", None) else None
@@ -1218,6 +1219,9 @@ def _by_action(context, service):
     return f"{who} ({service})"
 
 
+_SCHEDULE_CHANGED = "Not starting: the schedule was changed while it was starting (the robot was not sent anywhere)."
+
+
 def _default_schedule():
     return {"enabled": False, "every_days": 7, "start": "10:00", "end": "16:00"}
 
@@ -1701,7 +1705,7 @@ class SurveyManager:
             # Never queued behind a slow action: a stop has to land now.
             return await handler(body, context)
         stops = self._stops
-        if action == "schedule":
+        if action == "schedule" and self._schedule_change(body):
             self._schedule_edits += 1
         async with self._lock:
             self._stops_seen = stops   # (a Start checks it: _refuse_if_called_off)
@@ -2175,7 +2179,16 @@ class SurveyManager:
             times.append(last["at"])
         return max(times) if times else None
 
-    async def async_start_unattended(self, body, context, started_by, schedule_edits=None):
+    def _schedule_change(self, body):
+        """Whether body would change the schedule (a refused or same edit
+        calls no start of it off)."""
+        try:
+            return _schedule_from(body, self.data["schedule"], strict=True) != self.data["schedule"]
+        except Exception:  # noqa: BLE001 - its handler says why
+            return False
+
+    async def async_start_unattended(self, body, context, started_by, schedule_edits=None,
+                                     schedule_was=None):
         """A run nobody started from the panel: an automation's
         bps.start_survey or the schedule. Plans again first (with the last
         plan's settings and new spots) when there is no plan or a run has
@@ -2205,6 +2218,9 @@ class SurveyManager:
             self._stops_seen = stops
             self._schedule_seen = schedule_edits
             epoch = self._epoch
+            if schedule_was is not None and self.data["schedule"] != schedule_was:
+                # An edit queued ahead of this start landed first.
+                raise SurveyError(_SCHEDULE_CHANGED)
             now = self.effective_settings(self.candidates(fresh=True))
             if self.data["registration"] and self._moved(now):
                 # Set aside, as the panel shows it, not let go: the robot may
@@ -2339,7 +2355,8 @@ class SurveyManager:
             return None
         stops, edits = self._stops, self._schedule_edits
         try:
-            await self.async_start_unattended({}, None, STARTED_BY_SCHEDULE, schedule_edits=edits)
+            await self.async_start_unattended({}, None, STARTED_BY_SCHEDULE, schedule_edits=edits,
+                                              schedule_was=dict(schedule))
         except SurveyError as e:
             last = {"at": now.timestamp(), "run": None, "why": str(e)}
             if self._stops != stops:
@@ -2626,8 +2643,7 @@ class SurveyManager:
             raise SurveyError("BPS was unloaded or stopped while starting; the robot was not "
                               "sent anywhere.")
         if self._schedule_seen is not None and self._schedule_edits != self._schedule_seen:
-            raise SurveyError("The schedule was changed while it was starting; the robot was not "
-                              "sent anywhere. It looks again at its next look.")
+            raise SurveyError(_SCHEDULE_CHANGED)
 
     async def _launch(self, prep, dock_mm, context, epoch):
         hass = self.hass

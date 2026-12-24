@@ -821,7 +821,7 @@ def test_a_schedule_change_while_it_starts_calls_its_start_off(tmp_path, monkeyp
         monkeypatch.setattr(survey.SurveyManager, "_plan_driven", lambda self: True)
         calls = len(env.hass.services.calls)
         last = await env.mgr.schedule_tick()
-        assert last["run"] is None and "schedule was changed while it was starting" in last["why"], last
+        assert last["run"] is None and last["why"] == survey._SCHEDULE_CHANGED, last
         assert not last.get("stopped")
         assert (await edit["post"])[0] == 200 and env.mgr.data["schedule"]["enabled"] is False
         sent = [c[1] for c in env.hass.services.calls[calls:]]
@@ -832,6 +832,85 @@ def test_a_schedule_change_while_it_starts_calls_its_start_off(tmp_path, monkeyp
         monkeypatch.setattr(survey.SurveyManager, "_act_plan", real_plan)
         status, body = await env.post("start", max_spots=1)
         assert status == 200 and env.mgr.active, body
+    asyncio.run(main())
+
+
+def test_a_schedule_edit_queued_ahead_of_its_look_calls_the_start_off(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        now = [datetime.datetime.combine(datetime.date.today(), datetime.time(12, 0))]
+        env.mgr.schedule_options["now"] = lambda: now[0]
+        env.mgr.data["schedule"] = {**_sched(every_days=7), **_window_around(now[0])}
+        env.mgr.data["runs"] = []
+        gate = asyncio.Event()
+        real_preflight = survey.SurveyManager._act_preflight
+
+        async def slow_preflight(self, body, context):
+            await gate.wait()
+            return await real_preflight(self, body, context)
+        monkeypatch.setattr(survey.SurveyManager, "_act_preflight", slow_preflight)
+
+        async def settle():
+            for _ in range(10):
+                await asyncio.sleep(0)
+        calls = len(env.hass.services.calls)
+        held = asyncio.ensure_future(env.post("preflight"))          # holds the lock
+        await settle()
+        edit = asyncio.ensure_future(env.post("schedule", enabled=False))
+        await settle()
+        look = asyncio.ensure_future(env.mgr.schedule_tick())         # due, as the schedule still says
+        await settle()
+        gate.set()
+        _, (status, _body), last = await asyncio.gather(held, edit, look)
+        assert status == 200 and env.mgr.data["schedule"]["enabled"] is False
+        assert last["run"] is None and last["why"] == survey._SCHEDULE_CHANGED, last
+        sent = [c[1] for c in env.hass.services.calls[calls:]]
+        assert not env.mgr.active and "set_vacuum_goto_position" not in sent, sent
+    asyncio.run(main())
+
+
+def test_a_refused_or_same_schedule_edit_calls_no_start_off(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        now = [datetime.datetime.combine(datetime.date.today(), datetime.time(12, 0))]
+        env.mgr.schedule_options["now"] = lambda: now[0]
+        env.mgr.data["schedule"] = {**_sched(every_days=7), **_window_around(now[0])}
+        env.mgr.data["runs"] = []
+        real_plan = survey.SurveyManager._act_plan
+        edits = []
+
+        async def plan_then_edit(self, body, context, **kw):
+            await real_plan(self, body, context, **kw)
+            for edit in ({"every_days": 31}, {"every_days": 7}, {"enabled": True}):
+                edits.append(asyncio.ensure_future(env.post("schedule", **edit)))
+            for _ in range(10):
+                await asyncio.sleep(0)
+        monkeypatch.setattr(survey.SurveyManager, "_act_plan", plan_then_edit)
+        monkeypatch.setattr(survey.SurveyManager, "_plan_driven", lambda self: True)
+        last = await env.mgr.schedule_tick()
+        assert last["run"] and env.mgr.active, last
+        assert [(await e)[0] for e in edits] == [400, 200, 200]
+        assert env.mgr._schedule_change({"every_days": 6}) and not env.mgr._schedule_change({"every_days": 0})
+    asyncio.run(main())
+
+
+def test_a_robot_whose_only_map_is_found_by_name_keeps_it_as_its_map(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        for eid in (MAP_EID, UPSTAIRS_EID):
+            del env.registry.entities[eid]
+        env.hass.states._states.pop(UPSTAIRS_EID, None)
+        await env.setup()
+        assert survey.robot_map_without_image(env.hass, VAC) is None
+        status, body = await env.get()
+        assert body["settings"]["map_entity"] == MAP_EID, body["settings"]
+        assert (await env.post("settings", tracker=TRACKER))[0] == 200
+        status, answer = await env.post("register")
+        assert status == 200, answer
     asyncio.run(main())
 
 
