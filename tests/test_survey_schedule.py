@@ -396,6 +396,10 @@ async def _driven(env, **plan):
     await env.mgr.task
     assert env.mgr._plan_driven()
     env.world.advance(600)
+    # Both are time.time(), a 15 ms clock on Windows: a plan made right
+    # after must not tie the run's start (a tie counts as driven).
+    env.mgr.data["runs"][0]["started"] -= 1
+    env.mgr.data["plan"]["created"] -= 2
 
 
 def test_a_stop_during_the_new_plan_calls_the_start_off(tmp_path, monkeypatch):
@@ -1615,7 +1619,8 @@ let surveyStatus = {plan: {id: "abc123def456", disabled: ["hall-2"]}};
 const sent = [];
 let polled = 0;
 function pollSurvey() { polled += 1; }
-function surveyAction(body, opts) { sent.push(body); opts.onError(new Error("changed")); }
+const polls = [];
+function surveyAction(body, opts) { sent.push(body); polls.push(opts.polls); opts.onError(new Error("changed")); }
 surveyToggleSpot("hall-1");
 surveyToggleSpot("hall-2");
 surveyStatus = {plan: {disabled: []}};
@@ -1623,7 +1628,7 @@ surveyToggleSpot("hall-1");
 surveyStatus = {plan: {id: "newer", disabled: []}};
 surveyToggleSpot("hall-1", "abc123def456");      // pressed on the older plan
 surveyToggleSpot("hall-1", null);                // pressed on one from before ids
-console.log(JSON.stringify({sent, polled}));
+console.log(JSON.stringify({sent, polled, polls}));
 """
     out = _node(tmp_path, js)
     assert out["sent"] == [
@@ -1632,7 +1637,8 @@ console.log(JSON.stringify({sent, polled}));
         {"action": "spot", "label": "hall-1", "enabled": False, "plan": None},
         {"action": "spot", "label": "hall-1", "enabled": False, "plan": "abc123def456"},
         {"action": "spot", "label": "hall-1", "enabled": False, "plan": None}]
-    assert out["polled"] == 5
+    # Its onError polls: surveyAction mustn't poll again for a look_again.
+    assert out["polled"] == 5 and out["polls"] == [True] * 5
 
 
 
@@ -1770,13 +1776,13 @@ def test_a_refusal_for_a_set_aside_line_up_looks_again(tmp_path):
         pytest.skip("node not installed")
     js = _fn("surveyShown") + _fn("surveyAction") + r"""
 const SURVEY_SHOWN_ACTIONS = new Set(["settings", "register", "pin"]);
-let surveyStatus = null;
+let surveyStatus = null, requests = [];
 let surveyStopping = false, surveyBusy = "", polled = 0, toasts = [], answer = null;
 function renderSurvey() {}
 function surveyApply() {}
 function pollSurvey() { polled++; }
 function bpsToast(m) { toasts.push(m); }
-async function surveyRequest() { const e = new Error("refused"); e.data = answer; throw e; }
+async function surveyRequest(body) { requests.push(body); const e = new Error("refused"); e.data = answer; throw e; }
 (async () => {
   const counts = [];
   for (const a of [{error: "x", look_again: true}, {error: "x"}, null]) {
@@ -1788,11 +1794,16 @@ async function surveyRequest() { const e = new Error("refused"); e.data = answer
   polled = 0; answer = {error: "x", look_again: true};
   await surveyAction({action: "spot"}, {onError: () => pollSurvey(), polls: true});
   counts.push(polled);
-  console.log(JSON.stringify({counts, toasts}));
+  // A set-up action goes out naming the pair the panel shows.
+  surveyStatus = {settings: {vacuum: "vacuum.robo", map_entity: "image.m0", floor: "F"}};
+  await surveyAction({action: "pin", px: [1, 2]});
+  console.log(JSON.stringify({counts, toasts, last: requests[requests.length - 1]}));
 })();
 """
     out = _node(tmp_path, js)
-    assert out["counts"] == [1, 0, 0, 1] and out["toasts"] == ["refused"] * 4
+    assert out["counts"] == [1, 0, 0, 1] and out["toasts"] == ["refused"] * 5
+    assert out["last"] == {"action": "pin", "px": [1, 2],
+                           "shown": {"vacuum": "vacuum.robo", "map_entity": "image.m0", "floor": "F"}}
 
 
 @pytest.mark.parametrize("action", ["pin", "register"])
@@ -1885,6 +1896,21 @@ def test_picking_the_pair_a_line_up_was_made_for_keeps_it(tmp_path, monkeypatch)
         assert body["settings"]["map_entity"] is None and body["registration"], body["settings"]
         status, body = await env.post("settings", map_entity=MAP_EID)
         assert status == 200 and body["registration"] and line_up() == kept
+        # The panel showed a map BPS doesn't know just now: no change either.
+        env.hass.states.set("select.robo_selected_map", "unavailable")
+        status, body = await env.post("settings", map_entity=None)
+        status, answer = await env.post("settings", shown={"vacuum": VAC, "map_entity": MAP_EID},
+                                        tracker="phone")
+        assert status == 200 and line_up() == kept, answer
+        status, body = await env.post("settings", map_entity=MAP_EID)
+        # A line-up whose map isn't known (a store from before it said) is
+        # for no other map than any pick: kept.
+        env.mgr.data["fit_for"]["map_entity"] = None
+        status, answer = await env.post("settings", map_entity=UPSTAIRS_EID)
+        assert status == 200 and env.stored()["registration"] and env.stored()["pins"], answer
+        env.mgr.data["fit_for"]["map_entity"] = MAP_EID
+        status, body = await env.post("settings", map_entity=MAP_EID)
+        assert status == 200 and body["registration"]
         # Another map picked lets go of it.
         status, body = await env.post("settings", map_entity=UPSTAIRS_EID)
         assert status == 200 and body["registration"] is None and env.stored()["pins"] == []
