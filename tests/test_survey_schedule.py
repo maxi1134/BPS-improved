@@ -2203,7 +2203,8 @@ def test_a_robot_on_a_map_bps_has_no_image_of_is_elsewhere(tmp_path, monkeypatch
         await env.ready()
         assert (await env.post("settings", map_entity=MAP_EID))[0] == 200
         assert survey.robot_on_another_map(env.hass, VAC, MAP_EID) is None
-        env.hass.states.set("select.robo_selected_map", "Basement")      # no image of it
+        maps = ["Map 0", "Upstairs", "Basement"]
+        env.hass.states.set("select.robo_selected_map", "Basement", options=maps)   # no image of it
         env.mgr._candidates = None
         elsewhere = f"The robot is on its 'Basement' map, not on {MAP_EID}, the map picked here"
         status, answer = await env.post("pin", px=[300, 100])
@@ -2211,9 +2212,13 @@ def test_a_robot_on_a_map_bps_has_no_image_of_is_elsewhere(tmp_path, monkeypatch
         status, answer = await env.post("preflight")
         assert any(p.startswith(elsewhere) for p in answer["problems"]), answer
         # Not known (unavailable), or a map found by name: nothing to say.
-        env.hass.states.set("select.robo_selected_map", "unavailable")
+        env.hass.states.set("select.robo_selected_map", "unavailable", options=maps)
         assert survey.robot_on_another_map(env.hass, VAC, MAP_EID) is None
-        env.hass.states.set("select.robo_selected_map", "Basement")
+        env.hass.states.set("select.robo_selected_map", "Basement")      # its maps not known
+        assert survey.robot_on_another_map(env.hass, VAC, MAP_EID) is None
+        env.hass.states.set("select.robo_selected_map", "Basement", options="Map 0, Basement")
+        assert survey.robot_on_another_map(env.hass, VAC, MAP_EID) is None   # not a list
+        env.hass.states.set("select.robo_selected_map", "Basement", options=maps)
         assert survey.robot_on_another_map(env.hass, VAC, "image.robo_by_name") is None
         assert survey.robot_on_another_map(env.hass, VAC, None) is None
         assert survey.robot_on_another_map(env.hass, None, MAP_EID) is None
@@ -2286,3 +2291,221 @@ console.log(JSON.stringify(out));
     out = _node(tmp_path, js)
     assert out[0] == ["0.9", "", 1, None, {"map_entity": "image.m0"}]   # Rotation's draft keeps its pair
     assert out[1] == ["0.5", "", 0, None, None]
+
+
+
+# --------------------------------------------------------------------------- #
+# Fourteenth round: the robot's own map, the pair a pick or a Line up is for
+# --------------------------------------------------------------------------- #
+def _line_up_of(env):
+    return {k: copy.deepcopy(env.stored()[k]) for k in survey._LINE_UP_KEYS}
+
+
+async def _robot_on(env, name, **attrs):
+    env.hass.states.set("select.robo_selected_map", name, **attrs)
+    env.mgr._candidates = None
+    return (await env.get())[1]
+
+
+def _shown(body):
+    return {k: body["settings"].get(k) for k in ("vacuum", "map_entity", "floor")}
+
+
+async def _following(env):
+    """Lined up, pinned, held and planned on Map 0 with the tag the only
+    pick: the robot and its map follow their defaults."""
+    await env.setup()
+    env.hass.states.set(UPSTAIRS_EID, "x", rooms=make_rooms(), friendly_name="Upstairs")
+    assert (await env.post("settings", tracker=TRACKER))[0] == 200
+    assert (await env.post("register"))[0] == 200
+    assert (await env.post("pin", px=[280, 480]))[0] == 200
+    assert (await env.post("register", rotation_deg=0.5))[0] == 200
+    assert (await env.post("plan", per_room=1))[0] == 200
+    assert env.stored()["settings"]["vacuum"] is None and env.stored()["settings"]["map_entity"] is None
+    kept = _line_up_of(env)
+    assert kept["registration"] and kept["pins"] and kept["plan"] and kept["fit"]["rotation_deg"] == 0.5
+    return kept
+
+
+def test_a_map_renamed_in_the_roborock_app_is_not_another_map(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        assert (await env.post("settings", map_entity=MAP_EID))[0] == 200
+        # 'Map 0' renamed: the select says so at once, its image keeps its id.
+        body = await _robot_on(env, "Ground floor", options=["Ground floor", "Upstairs"])
+        assert survey.robot_on_another_map(env.hass, VAC, MAP_EID) is None
+        assert (await env.post("pin", px=[300, 100]))[0] == 200
+        status, answer = await env.post("preflight")
+        assert not any("The robot is on" in p for p in answer.get("problems") or []), answer
+        # Another map renamed while the robot is on it: that one's elsewhere.
+        await _robot_on(env, "Second", options=["Map 0", "Second"])
+        assert survey.robot_on_another_map(env.hass, VAC, MAP_EID) == "its 'Second' map"
+    asyncio.run(main())
+
+
+def test_following_the_robot_onto_a_map_bps_has_no_image_of_sets_the_line_up_aside(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        kept = await _following(env)
+        maps = ["Map 0", "Upstairs", "Basement"]
+        body = await _robot_on(env, "Basement", options=maps)
+        assert body["settings"]["map_entity"] is None
+        assert body["registration"] is None and body["pins"] == [] and body["plan"] is None
+        assert env.mgr._robot_elsewhere(body["settings"]) == "its 'Basement' map"
+        assert env.mgr._elsewhere_text(body["settings"]).startswith(
+            f"The robot is on its 'Basement' map, not on {MAP_EID}, the map picked here")
+        for action in ("plan", "preflight", "start"):
+            status, answer = await env.post(action)
+            assert status == 400 and answer.get("look_again"), (action, answer)
+        with pytest.raises(survey.SurveyError, match="another map than the one lined up"):
+            await env.mgr.async_start_unattended({}, None, "the schedule")
+        assert _line_up_of(env) == kept
+        # Following, its map not known (unavailable): nothing moved, as before.
+        body = await _robot_on(env, "unavailable", options=maps)
+        assert body["registration"] is not None
+        body = await _robot_on(env, "Map 0", options=maps)
+        assert body["registration"] is not None and _line_up_of(env) == kept
+    asyncio.run(main())
+
+
+def test_a_line_up_with_the_map_or_floor_not_known_changes_nothing(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        kept = await _following(env)
+        body = await _robot_on(env, "Upstairs")                    # set aside
+        shown = _shown(body)
+        await _robot_on(env, "unavailable")                        # and then not known
+        for extra in ({"rotation_deg": 3.0}, {}, {"aliases": {"Kitchen": "Cuisine"}}):
+            status, answer = await env.post("register", shown=shown, **extra)
+            assert status == 400 and answer["error"] == "Pick the robot's map first.", answer
+            assert _line_up_of(env) == kept
+        assert env.stored()["aliases"] == {}
+        # The floor not known (a second one, none picked): the same.
+        await _robot_on(env, "Map 0")
+        layout = copy.deepcopy(bps.get_bps_data(env.hass))
+        layout["floor"].append({**copy.deepcopy(layout["floor"][0]), "name": "G"})
+        await bps.save_bps_data(env.hass, layout)
+        env.mgr._candidates = None
+        status, answer = await env.post("register", rotation_deg=3.0)
+        assert status == 400 and answer["error"] == "Pick the floor first."
+        assert _line_up_of(env) == kept
+    asyncio.run(main())
+
+
+def _second_robot(env):
+    from test_survey import _entry
+    for e in (_entry("vacuum.robo2", "roborock", "duid456"),
+              _entry("select.robo2_selected_map", "roborock", "selected_map_duid456"),
+              _entry("image.robo2_map", "roborock_custom_map", "duid456_custom_map_Home")):
+        env.registry.entities[e.entity_id] = e
+    env.hass.states.set("vacuum.robo2", "docked")
+    env.hass.states.set("select.robo2_selected_map", "Home")
+    env.hass.states.set("image.robo2_map", "x", rooms=make_rooms())
+    env.mgr._candidates = None
+
+
+def test_picking_the_line_ups_own_robot_among_two_keeps_it(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        kept = await _following(env)
+        _second_robot(env)
+        body = await _robot_on(env, "Upstairs")
+        assert body["settings"]["vacuum"] is None and body["registration"] is not None
+        status, body = await env.post("settings", vacuum=VAC, shown=_shown(body))
+        assert status == 200 and body["settings"]["map_entity"] == UPSTAIRS_EID
+        assert body["registration"] is None                       # set aside, not let go
+        assert _line_up_of(env) == kept
+        body = await _robot_on(env, "Map 0")
+        assert body["registration"] is not None and _line_up_of(env) == kept
+        # The other robot is another pick: it goes.
+        status, body = await env.post("settings", vacuum="vacuum.robo2", shown=_shown(body))
+        assert status == 200 and env.stored()["registration"] is None and env.stored()["pins"] == []
+    asyncio.run(main())
+
+
+def test_a_map_picked_while_no_robot_was_known_stays_for_its_robot(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        _second_robot(env)
+        await env.mgr.async_ensure_loaded()
+        env.mgr.data["settings"].update(tracker=TRACKER, vacuum=None, map_entity=MAP_EID)
+        assert (await env.post("settings", vacuum=VAC))[0] == 200
+        assert env.stored()["settings"]["map_entity"] == MAP_EID          # Map 0 is this robot's
+        env.mgr.data["settings"].update(vacuum=None, map_entity=MAP_EID)
+        assert (await env.post("settings", vacuum="vacuum.robo2"))[0] == 200
+        assert env.stored()["settings"]["map_entity"] is None             # not robo2's
+        env.mgr.data["settings"].update(vacuum=None, map_entity=None)
+        assert (await env.post("settings", vacuum=VAC))[0] == 200
+        assert env.stored()["settings"]["map_entity"] is None             # follows
+        env.mgr.data["settings"].update(vacuum=VAC, map_entity="image.robo2_map")
+        assert (await env.post("settings", vacuum="vacuum.robo2"))[0] == 200
+        assert env.stored()["settings"]["map_entity"] is None             # the old robot's pick goes
+    asyncio.run(main())
+
+
+def test_pins_from_before_fit_for_with_no_line_up(tmp_path):
+    pin = {"mm": [16000.0, 19000.0], "px": [280.0, 480.0]}
+    state = survey._normalize_state({"settings": {"tracker": TRACKER}, "pins": [pin]})
+    assert state["pins"] == [] and state["fit_for"] is None              # no map says where
+    state = survey._normalize_state({"settings": {"tracker": TRACKER, "map_entity": MAP_EID},
+                                     "pins": [pin]})
+    assert state["pins"] == [] and state["fit_for"] is None              # nor a floor
+    state = survey._normalize_state({"settings": {"tracker": TRACKER, "vacuum": VAC, "map_entity": MAP_EID,
+                                                  "floor": "F"}, "pins": [pin]})
+    assert state["pins"] == [pin] and state["fit_for"] == {"vacuum": VAC, "map_entity": MAP_EID, "floor": "F"}
+    state = survey._normalize_state({"settings": {}, "pins": [pin],
+                                     "registration": {"map_entity": MAP_EID, "floor": "F"}})
+    assert state["pins"] == [pin] and state["fit_for"] == {"vacuum": None, "map_entity": MAP_EID, "floor": "F"}
+    state = survey._normalize_state({"settings": {"map_entity": MAP_EID, "floor": "F"}, "pins": [pin],
+                                     "fit_for": {"vacuum": VAC, "map_entity": UPSTAIRS_EID, "floor": "F"}})
+    assert state["fit_for"]["map_entity"] == UPSTAIRS_EID                # its own, when it has one
+
+
+
+def test_a_pin_is_armed_for_the_floor_picked_not_the_one_drawn(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = _fn("surveyPinFloor") + _fn("surveyPinModeClick") + r"""
+let surveyStatus = null, surveyPinMode = false, SelMapName = "F";
+const toasts = [], armed = [];
+function surveyFloorName() { return "F"; }                // the floor drawn on
+function sameFloorName(a, b) { return a === b; }
+function bpsToast(t) { toasts.push(t); }
+function surveySetPinMode(on) { armed.push(on); surveyPinMode = on; }
+const out = [surveyPinFloor()];
+surveyStatus = {settings: {floor: null}, registration: {floor: "F"}, candidates: {floors: ["F", "G"]}};
+out.push(surveyPinFloor());
+surveyPinModeClick();                                     // no floor picked: not armed
+surveyStatus = {settings: {floor: "G"}, registration: {floor: "F"}};
+out.push(surveyPinFloor());
+surveyPinModeClick();                                     // picked G, F shown: not armed
+surveyStatus = {settings: {floor: "F"}};
+surveyPinModeClick();                                     // armed
+surveyPinModeClick();                                     // and cancelled
+console.log(JSON.stringify({out, toasts, armed}));
+"""
+    res = _node(tmp_path, js)
+    assert res["out"] == [None, None, "G"]
+    assert res["armed"] == [True, False]
+    assert [x.startswith("Pick the robot's floor first") for x in res["toasts"][:2]] == [True, True]
+    assert res["toasts"][2].startswith("Click where the robot is")
+
+
+
+def test_picking_the_line_ups_robot_after_another_robots_map_keeps_it(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        kept = await _following(env)
+        _second_robot(env)
+        await _robot_on(env, "Upstairs")
+        env.mgr.data["settings"]["map_entity"] = "image.robo2_map"        # robo2's, no robot known
+        status, body = await env.post("settings", vacuum=VAC)
+        assert status == 200 and env.stored()["settings"]["map_entity"] is None
+        assert body["registration"] is None and _line_up_of(env) == kept   # set aside
+        body = await _robot_on(env, "Map 0")
+        assert body["registration"] is not None and _line_up_of(env) == kept
+    asyncio.run(main())

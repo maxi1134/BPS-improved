@@ -326,8 +326,10 @@ def robot_on_another_map(hass, vacuum, map_entity, ent_reg=None):
     """Where the robot's Roborock selected-map select says it is, when that's
     known and another map than map_entity: that map's image (entity id), or
     its name when BPS has no image of it. None when it's map_entity, or not
-    known (no select, unavailable, or a map found by name, which has no
-    unique id to compare with)."""
+    known (no select, unavailable, a map found by name, which has no unique
+    id to compare with, or map_entity's name no longer among the robot's
+    maps: one renamed in the Roborock app keeps its image's old unique id
+    until Home Assistant restarts)."""
     ent_reg = ent_reg or er.async_get(hass)
     slug = _vacuum_slug(ent_reg, vacuum)
     entry = ent_reg.async_get(map_entity) if slug and map_entity else None
@@ -335,11 +337,16 @@ def robot_on_another_map(hass, vacuum, map_entity, ent_reg=None):
     uid = str(getattr(entry, "unique_id", "") or "")
     if entry is None or not uid.startswith(prefix):     # (only roborock_custom_map's have it)
         return None
-    current = _state(hass, ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}"))
+    select = ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}")
+    st = hass.states.get(select) if select else None
+    current = None if st is None else st.state
     if current in (None, "unknown", "unavailable") or uid == prefix + current:
         return None
     on = next((m["entity_id"] for m in vacuum_maps(hass, vacuum, ent_reg) if m["selected"]), None)
-    return on or f"its '{current}' map"
+    if on:
+        return on
+    options = (st.attributes or {}).get("options")
+    return f"its '{current}' map" if isinstance(options, list) and uid[len(prefix):] in options else None
 
 
 def vacuum_maps(hass, vacuum, ent_reg=None):
@@ -1326,6 +1333,14 @@ def _normalize_state(raw):
         # A store from before fit_for: the fit names its map and floor (not
         # its robot, which then counts as unknown).
         known = {k: state["registration"].get(k) for k in ("map_entity", "floor")}
+    if not isinstance(known, dict) and state["pins"]:
+        # Pins with no line-up (a re-fit that failed): their pair is the one
+        # picked then, if it was; else nothing says which map they're on.
+        picked = {k: state["settings"].get(k) for k in _PAIR}
+        if picked["map_entity"] and picked["floor"]:
+            known = picked
+        else:
+            state["pins"] = []
     if isinstance(known, dict):
         state["fit_for"] = {k: known.get(k) if isinstance(known.get(k), str) and known.get(k)
                             else None for k in _PAIR}
@@ -1632,21 +1647,30 @@ class SurveyManager:
         was = self.data["fit_for"]
         if not was or self.active:
             return False
-        return any(was.get(k) and settings.get(k) and was[k] != settings[k] for k in _PAIR)
+        if any(was.get(k) and settings.get(k) and was[k] != settings[k] for k in _PAIR):
+            return True
+        # Following the robot's map, and it's on one BPS has no image of:
+        # no map known just now, but known not to be the one lined up.
+        return bool(not settings.get("map_entity") and was.get("map_entity") and settings.get("vacuum")
+                    and robot_on_another_map(self.hass, settings["vacuum"], was["map_entity"]))
 
     def _robot_elsewhere(self, settings):
         """The map the robot says it's using, when that's known and another
         than settings' (one picked in the panel while the robot is on
         another, or one BPS has no image of): its pins, its dock and a run
         would be read in the other map's millimetres. Else None. Read now,
-        from the robot's own select (robot_on_another_map)."""
-        return robot_on_another_map(self.hass, settings.get("vacuum"), settings.get("map_entity"))
+        from the robot's own select (robot_on_another_map), against the map
+        lined up when no map is known just now."""
+        return robot_on_another_map(self.hass, settings.get("vacuum"), self._map_for(settings))
+
+    def _map_for(self, settings):
+        return settings.get("map_entity") or (self.data["fit_for"] or {}).get("map_entity")
 
     def _elsewhere_text(self, settings):
         on = self._robot_elsewhere(settings)
         if on is None:
             return None
-        return (f"The robot is on {on}, not on {settings['map_entity']}, the map picked here: switch "
+        return (f"The robot is on {on}, not on {self._map_for(settings)}, the map picked here: switch "
                 "the robot to that map first (or pick the one it's on).")
 
     def _clear_line_up(self):
@@ -1674,9 +1698,13 @@ class SurveyManager:
             if value is not None and not isinstance(value, str):
                 raise SurveyError(f"{key} must be a string")
             new[key] = value.strip() if isinstance(value, str) and value.strip() else None
-        if "vacuum" in body and new["vacuum"] != before["vacuum"] and "map_entity" not in body:
-            new["map_entity"] = None   # the old robot's map is not this one's
         vacuums = {v["entity_id"]: v for v in cand["vacuums"]}
+        if "vacuum" in body and new["vacuum"] != before["vacuum"] and "map_entity" not in body:
+            # The old robot's map is not this one's. One picked while no robot
+            # was known (two of them) stays if it's this one's.
+            mine = {m["entity_id"] for m in (vacuums.get(new["vacuum"]) or {}).get("maps") or []}
+            if new["map_entity"] and (before["vacuum"] or new["map_entity"] not in mine):
+                new["map_entity"] = None
         if "vacuum" in body and new["vacuum"] and new["vacuum"] not in vacuums:
             raise SurveyError(f"{new['vacuum']} is not a Roborock vacuum Home Assistant can send to a "
                               "spot (it needs the Roborock integration's go-to and position actions)")
@@ -1697,7 +1725,11 @@ class SurveyManager:
         self.data["settings"] = new
         after = self.effective_settings(cand)
         was = self.data["fit_for"]
-        changed = [k for k in _PAIR if before[k] != after[k]]
+        # Picked: a value in the body. Not one that changed only by following
+        # (the robot's map, once its robot is known, or another robot's map
+        # let go with it): that's no pick, and _moved sets the line-up aside
+        # for it. (A robot picked that isn't the line-up's is a pick itself.)
+        changed = [k for k in _PAIR if before[k] != after[k] and k in body]
         if changed and (not was or any(after[k] and was.get(k) != after[k] for k in changed)):
             # Pins are robot mm on that map and px on that floor, and the
             # registration and the plan are made of them: none of it carries
@@ -1714,8 +1746,15 @@ class SurveyManager:
         number holds it, null lets the rooms decide, absent keeps what's
         held), or the older fix_scale flag. All checked before any is kept."""
         self._refuse_while_running()
+        settings = self.effective_settings()
+        # Nothing to line up on, and the holds typed are for no known pair:
+        # refused before the line-up kept (maybe another map's) is touched.
+        if not settings["map_entity"]:
+            raise SurveyError("Pick the robot's map first.")
+        if not settings["floor"]:
+            raise SurveyError("Pick the floor first.")
         kept = None
-        if self._moved(self.effective_settings()):
+        if self._moved(settings):
             # A Line up on the map the robot switched to starts afresh, with
             # nothing of the old map's pins or holds; refused, it changes
             # nothing of the old one, kept for the robot coming back to it.

@@ -8356,21 +8356,27 @@ document.addEventListener('DOMContentLoaded', async () => {
         surveyRegister(aliases);
     });
 
+    // The floor a pin is for: the one picked (or the only one), known as the
+    // backend needs it, not the one the survey falls back to drawing on.
+    function surveyPinFloor() {
+        return (surveyStatus && surveyStatus.settings && surveyStatus.settings.floor) || null;
+    }
     function surveySetPinMode(on) {
         surveyPinMode = !!on;
         renderSurvey();
         canvas.style.cursor = surveyPinArmed() ? "crosshair" : "";
     }
-    surveyPinModeBtn.addEventListener("click", () => {
+    function surveyPinModeClick() {
         if (surveyPinMode) { surveySetPinMode(false); return; }
-        const floor = surveyFloorName() || ((surveyStatus && surveyStatus.candidates && surveyStatus.candidates.floors) || [])[0];
+        const floor = surveyPinFloor();
         if (!floor || !sameFloorName(floor, SelMapName)) {
             bpsToast("Pick the robot's floor first (Robot → Floor).");
             return;
         }
         surveySetPinMode(true);
         bpsToast("Click where the robot is on the map (Esc cancels). It must be standing still or on its dock.");
-    });
+    }
+    surveyPinModeBtn.addEventListener("click", surveyPinModeClick);
     document.addEventListener("keydown", (e) => {
         if (e.key !== "Escape" || !surveyPinMode) return;
         if (document.querySelector(".bps-modal-overlay")) return;
