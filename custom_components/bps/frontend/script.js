@@ -7415,21 +7415,26 @@ document.addEventListener('DOMContentLoaded', async () => {
         surveyRotationIn.placeholder = surveyNum(rotAuto) ? `auto (${surveySigned(rotAuto, 2)})` : "auto";
         surveyScaleIn.placeholder = surveyNum(scaleAuto) ? `auto (${scaleAuto.toFixed(3)})` : "auto";
         const mine = surveyFitTimer !== null || surveyFitSending || surveyFitKeep;
-        if (!mine) {
-            surveyFitFields.forEach(({ key }, el) => {
-                if (document.activeElement === el) return;   // being edited: leave it be
-                el.value = surveyFitText(held[key]);
-                surveyFitLastText.set(el, el.value);
-                surveyFitDraft.delete(el);
-                // It shows the stored hold again: a refusal of it no longer applies.
-                if (surveyFitError && surveyFitError.el === el) surveyFitError = null;
-            });
-            surveyFitPairDone();
-        }
+        if (!mine) surveyFitShowStored(held);
         // The toggle is Scale ×1: the stored hold, or the Scale entry the user has.
         const typed = String(surveyScaleIn.value || "").trim();
         surveyFixScale.checked = surveyFitDraft.has(surveyScaleIn) || document.activeElement === surveyScaleIn
             ? typed !== "" && Number(typed) === 1 : held.scale === 1;
+    }
+
+    // Nothing of the user's pending: the fields show the stored holds again
+    // (but one being edited), and the pair a typed hold was typed under goes
+    // with the last of it.
+    function surveyFitShowStored(held) {
+        surveyFitFields.forEach(({ key }, el) => {
+            if (document.activeElement === el) return;   // being edited: leave it be
+            el.value = surveyFitText(held[key]);
+            surveyFitLastText.set(el, el.value);
+            surveyFitDraft.delete(el);
+            // It shows the stored hold again: a refusal of it no longer applies.
+            if (surveyFitError && surveyFitError.el === el) surveyFitError = null;
+        });
+        surveyFitPairDone();
     }
 
     function renderSurveyRegistration(st, lock) {

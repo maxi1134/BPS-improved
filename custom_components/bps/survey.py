@@ -333,7 +333,7 @@ def robot_on_another_map(hass, vacuum, map_entity, ent_reg=None):
     entry = ent_reg.async_get(map_entity) if slug and map_entity else None
     prefix = f"{slug}_custom_map_"
     uid = str(getattr(entry, "unique_id", "") or "")
-    if entry is None or getattr(entry, "platform", None) != "roborock_custom_map" or not uid.startswith(prefix):
+    if entry is None or not uid.startswith(prefix):     # (only roborock_custom_map's have it)
         return None
     current = _state(hass, ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}"))
     if current in (None, "unknown", "unavailable") or uid == prefix + current:

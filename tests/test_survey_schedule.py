@@ -2243,3 +2243,46 @@ for (const [timer, sending, keep, drafts] of [[null, false, false, 0], [1, false
 console.log(JSON.stringify(out));
 """
     assert _node(tmp_path, js) == [True, False, False, False, False]
+
+
+
+def test_a_pin_with_the_map_not_known_is_refused_before_the_robot_is_read(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        kept = copy.deepcopy({k: env.stored()[k] for k in survey._LINE_UP_KEYS})
+        env.hass.states.set("select.robo_selected_map", "unavailable")   # two maps, none known
+        env.mgr._candidates = None
+        reads = len([c for c in env.world.commands if c[1] == "position"])
+        status, answer = await env.post("pin", px=[300, 100])
+        assert status == 400 and answer["error"] == "Pick the robot's map first."
+        assert len([c for c in env.world.commands if c[1] == "position"]) == reads
+        assert {k: env.stored()[k] for k in survey._LINE_UP_KEYS} == kept
+    asyncio.run(main())
+
+
+def test_the_fields_showing_the_stored_holds_let_the_typed_pair_go(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = _fn("surveyFitPairDone") + _fn("surveyFitShowStored") + r"""
+const rot = {value: "0.9"}, scale = {value: "5"};
+const surveyFitFields = new Map([[rot, {key: "rotation_deg"}], [scale, {key: "scale"}]]);
+const surveyFitLastText = new Map(), surveyFitDraft = new Map([[rot, {}], [scale, {}]]);
+let surveyFitTimer = null, surveyFitSending = false, surveyFitKeep = false;
+let surveyFitShownAt = {map_entity: "image.m0"}, surveyFitError = {el: scale, text: "Scale must be..."};
+const document = {activeElement: null};
+function surveyFitText(v) { return v == null ? "" : String(v); }
+const out = [];
+document.activeElement = rot;                           // still typing in Rotation
+surveyFitShowStored({rotation_deg: 0.5, scale: null});
+out.push([rot.value, scale.value, surveyFitDraft.size, surveyFitError, surveyFitShownAt]);
+document.activeElement = null;
+surveyFitShowStored({rotation_deg: 0.5, scale: null});
+out.push([rot.value, scale.value, surveyFitDraft.size, surveyFitError, surveyFitShownAt]);
+console.log(JSON.stringify(out));
+"""
+    out = _node(tmp_path, js)
+    assert out[0] == ["0.9", "", 1, None, {"map_entity": "image.m0"}]   # Rotation's draft keeps its pair
+    assert out[1] == ["0.5", "", 0, None, None]
