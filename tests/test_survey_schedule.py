@@ -860,6 +860,7 @@ def test_a_schedule_edit_queued_ahead_of_its_look_calls_the_start_off(tmp_path, 
         await settle()
         edit = asyncio.ensure_future(env.post("schedule", enabled=False))
         await settle()
+        assert [b.get("enabled") for b in env.mgr._schedule_queued] == [False]     # sent, not landed
         look = asyncio.ensure_future(env.mgr.schedule_tick())         # due, as the schedule still says
         await settle()
         gate.set()
@@ -868,6 +869,7 @@ def test_a_schedule_edit_queued_ahead_of_its_look_calls_the_start_off(tmp_path, 
         assert last["run"] is None and last["why"] == survey._SCHEDULE_CHANGED, last
         sent = [c[1] for c in env.hass.services.calls[calls:]]
         assert not env.mgr.active and "set_vacuum_goto_position" not in sent, sent
+        assert env.mgr._schedule_queued == []
     asyncio.run(main())
 
 
@@ -905,6 +907,10 @@ def test_a_refused_or_same_schedule_edit_calls_no_start_off(tmp_path, monkeypatc
         assert not env.mgr._schedule_change({"every_days": 31})
         env.mgr._schedule_queued = [{"every_days": 3}]
         assert env.mgr._schedule_change({"every_days": 7}) and not env.mgr._schedule_change({"enabled": False})
+        # A change of the schedule now counts even when one queued ahead
+        # makes the same: that one may never land (its sender gone).
+        env.mgr._schedule_queued = [{"enabled": True}]
+        assert env.mgr._schedule_change({"enabled": True})
     asyncio.run(main())
 
 
