@@ -791,6 +791,49 @@ def test_a_stop_while_the_schedule_starts_holds_it_until_its_next_turn(tmp_path,
         now[0] += datetime.timedelta(minutes=15)
         assert await env.mgr.schedule_tick() is None and not env.mgr.active
         assert env.mgr._last_started() == last["at"]
+        # Stopped again its next turn: saved too (the same words), so a
+        # restart doesn't make that turn due again.
+        now[0] += datetime.timedelta(days=7)
+        again = await env.mgr.schedule_tick()
+        assert calls == [1, 1] and again["stopped"] is True and again["at"] > last["at"]
+        assert env.stored()["schedule_last"]["at"] == again["at"]
+    asyncio.run(main())
+
+
+def test_a_stop_calls_off_a_start_waiting_behind_another(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env)
+        gate = asyncio.Event()
+        real_read = survey._read_on_dock
+
+        async def slow_read(link, when):
+            await gate.wait()
+            return await real_read(link, when)
+        monkeypatch.setattr(survey, "_read_on_dock", slow_read)
+        calls = len(env.hass.services.calls)
+        for second in ("schedule", "panel"):
+            gate.clear()
+            first = asyncio.ensure_future(env.post("start", max_spots=1) if second == "schedule"
+                                          else env.mgr.async_start_unattended({}, None, "the schedule"))
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert env.mgr._lock.locked()
+            queued = asyncio.ensure_future(env.mgr.async_start_unattended({}, None, "the schedule")
+                                           if second == "schedule" else env.post("start", max_spots=1))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            await _service(env, "stop_survey")
+            gate.set()
+            done = await asyncio.gather(first, queued, return_exceptions=True)
+            for d in done:
+                assert isinstance(d, survey.SurveyError) or (isinstance(d, tuple) and d[0] == 400), (second, d)
+            sent = [c[1] for c in env.hass.services.calls[calls:]]
+            assert not env.mgr.active and "set_vacuum_goto_position" not in sent, (second, sent)
+        # A Stop before a start was asked for doesn't call it off.
+        status, body = await env.post("start", max_spots=1)
+        assert status == 200 and env.mgr.active, body
     asyncio.run(main())
 
 
@@ -1924,7 +1967,7 @@ def test_picking_the_pair_a_line_up_was_made_for_keeps_it(tmp_path, monkeypatch)
         # The panel showed a map BPS doesn't know just now: no change either.
         env.hass.states.set("select.robo_selected_map", "unavailable")
         status, body = await env.post("settings", map_entity=None)
-        status, answer = await env.post("settings", shown={"vacuum": VAC, "map_entity": MAP_EID},
+        status, answer = await env.post("settings", shown={"vacuum": VAC, "map_entity": MAP_EID, "floor": "F"},
                                         tracker="phone")
         assert status == 200 and line_up() == kept, answer
         status, body = await env.post("settings", map_entity=MAP_EID)
@@ -2580,6 +2623,87 @@ def test_a_map_renamed_or_deleted_while_following_sets_the_line_up_aside(tmp_pat
     asyncio.run(main())
 
 
+def test_the_set_aside_refusal_asks_about_the_lined_up_maps_rename(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await _following(env)
+        # Map 0 renamed while the robot is on Upstairs (an image): the
+        # refusals ask about Map 0, the line-up's map, not Upstairs.
+        await _robot_on(env, "Upstairs", options=["Ground floor", "Upstairs"])
+        for action in ("plan", "preflight", "start"):
+            status, answer = await env.post(action)
+            assert status == 400 and answer.get("look_again"), (action, answer)
+            assert f"(Renamed {MAP_EID}'s map in the Roborock app? Restart Home Assistant" in answer["error"]
+        with pytest.raises(survey.SurveyError, match="Restart Home Assistant"):
+            await env.mgr.async_start_unattended({}, None, "the schedule")
+        # After the restart: 'Ground floor' has its image, Map 0's is
+        # orphaned. No restart to ask for: the map is gone.
+        from test_survey import _entry
+        e = _entry("image.robo_ground_floor_custom", "roborock_custom_map", f"{survey_slug(env)}_custom_map_Ground floor")
+        env.registry.entities[e.entity_id] = e
+        env.hass.states.set(e.entity_id, "x", rooms=make_rooms(), friendly_name="Ground floor")
+        env.mgr._candidates = None
+        assert survey.maps_without_image(env.hass, VAC) == []
+        status, answer = await env.post("start")
+        assert status == 400 and "Restart" not in answer["error"], answer
+        assert f"({MAP_EID}'s map is no longer among the robot's maps" in answer["error"], answer
+        # Picked by hand, the same.
+        assert (await env.post("settings", map_entity=MAP_EID))[0] == 200
+        status, answer = await env.post("preflight")
+        assert any("is no longer among the robot's maps" in p and "Restart" not in p
+                   for p in answer["problems"]), answer
+    asyncio.run(main())
+
+
+def survey_slug(env):
+    return env.registry.async_get(VAC).unique_id
+
+
+def test_a_disabled_image_of_the_robots_map_says_enable_it(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await _following(env)
+        from test_survey import _entry
+        e = _entry("image.robo_basement_custom", "roborock_custom_map", f"{survey_slug(env)}_custom_map_Basement")
+        env.registry.entities[e.entity_id] = e          # two images left: no default map
+        env.hass.states.set(e.entity_id, "x", rooms=make_rooms(), friendly_name="Basement")
+        env.registry.entities[MAP_EID].disabled_by = "user"
+        body = await _robot_on(env, "Map 0", options=["Map 0", "Upstairs", "Basement"])
+        assert body["settings"]["map_entity"] is None
+        assert survey.robot_map_image_disabled(env.hass, VAC) and survey.robot_map_without_image(env.hass, VAC) == "Map 0"
+        assert "Map 0" not in survey.maps_without_image(env.hass, VAC)
+        for action in ("register", "pin"):
+            status, answer = await env.post(action, **({"px": [300, 100]} if action == "pin" else {}))
+            assert status == 400 and answer["error"].startswith(
+                "BPS's image of the robot's map 'Map 0' is disabled in Home Assistant: enable it"), answer
+        env.registry.entities[MAP_EID].disabled_by = None
+        await _robot_on(env, "Cellar", options=["Map 0", "Upstairs", "Basement", "Cellar"])
+        assert not survey.robot_map_image_disabled(env.hass, VAC)
+        assert survey.maps_without_image(env.hass, VAC) == ["Cellar"]
+        status, answer = await env.post("register")
+        assert answer["error"].startswith("BPS has no image of the robot's map 'Cellar'"), answer
+    asyncio.run(main())
+
+
+def test_a_line_up_shown_set_aside_and_back_in_force_refuses_a_line_up(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        kept = await _following(env)
+        body = await _robot_on(env, "Basement", options=["Map 0", "Upstairs", "Basement"])
+        assert body["settings"]["map_entity"] is None and body["fit"] in (None, {}) or body["registration"] is None
+        shown = _shown(body)
+        env.hass.states.set("select.robo_selected_map", "Map 0", options=["Map 0", "Upstairs", "Basement"])
+        env.mgr._candidates = None
+        # The panel hadn't caught up: its empty Rotation isn't the line-up's.
+        status, answer = await env.post("register", shown=shown, rotation_deg=None, scale=None)
+        assert status == 400 and answer.get("look_again"), answer
+        assert _line_up_of(env) == kept
+        status, body = await env.get()
+        status, answer = await env.post("register", shown=_shown(body))
+        assert status == 200, answer
+    asyncio.run(main())
+
+
 def test_a_beta_line_up_record_with_its_map_not_known_takes_the_line_ups(tmp_path):
     pin = {"mm": [16000.0, 19000.0], "px": [280.0, 480.0]}
     reg = {"map_entity": MAP_EID, "floor": "F"}
@@ -2822,4 +2946,11 @@ def test_the_places_switched_off_and_earlier_stops_go_by_bps_floor_names(tmp_pat
         assert (await env.post("plan", per_room=1))[0] == 200
         assert not any(t["px"] == target["px"] and t.get("enabled", True) is not False
                        and not t.get("off_near") for t in env.mgr.data["plan"]["targets"]), "kept clear"
+        # And Forget lets them go, one or all, as it does the ones it shows.
+        env.mgr.data["off_places"] = [{"floor": "f", "px": [10.0, 20.0]}, {"floor": " F", "px": [30.0, 40.0]},
+                                      {"floor": "G", "px": [10.0, 20.0]}]
+        assert (await env.post("forget_places", px=[10.0, 20.0]))[0] == 200
+        assert env.mgr.data["off_places"] == [{"floor": " F", "px": [30.0, 40.0]}, {"floor": "G", "px": [10.0, 20.0]}]
+        assert (await env.post("forget_places"))[0] == 200
+        assert env.mgr.data["off_places"] == [{"floor": "G", "px": [10.0, 20.0]}]
     asyncio.run(main())

@@ -348,35 +348,63 @@ def robot_on_another_map(hass, vacuum, map_entity, ent_reg=None):
     return on or f"its '{current}' map"
 
 
+def _robot_maps(hass, vacuum, ent_reg):
+    """The robot's maps as its selected-map select and BPS's images have
+    them: (prefix, current option or None, options list or None,
+    {map name: image registry entry, disabled ones too}), or None for a
+    robot that isn't a Roborock."""
+    slug = _vacuum_slug(ent_reg, vacuum)
+    if not slug:
+        return None
+    prefix = f"{slug}_custom_map_"
+    select = ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}")
+    st = hass.states.get(select) if select else None
+    current = None if st is None or st.state in ("unknown", "unavailable") else st.state
+    options = (st.attributes or {}).get("options") if st is not None else None
+    images = {}
+    for entry in _registry_entries(ent_reg):
+        uid = str(getattr(entry, "unique_id", "") or "")
+        if getattr(entry, "platform", None) == "roborock_custom_map" \
+                and _domain(entry.entity_id) == "image" and uid.startswith(prefix):
+            images[uid[len(prefix):]] = entry
+    return prefix, current, options if isinstance(options, list) else None, images
+
+
 def robot_map_without_image(hass, vacuum, ent_reg=None):
     """The name of the map the robot's select says it's on, when BPS has no
     image of it (none, or disabled): a map new or renamed in the Roborock
     app, until Home Assistant restarts. Else None."""
-    ent_reg = ent_reg or er.async_get(hass)
-    slug = _vacuum_slug(ent_reg, vacuum)
-    if not slug:
+    maps = _robot_maps(hass, vacuum, ent_reg or er.async_get(hass))
+    if maps is None or maps[1] is None:
         return None
-    current = _state(hass, ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}"))
-    if current in (None, "unknown", "unavailable"):
-        return None
-    if any(m["selected"] for m in vacuum_maps(hass, vacuum, ent_reg)):
-        return None
-    return current
+    entry = maps[3].get(maps[1])
+    return maps[1] if entry is None or getattr(entry, "disabled_by", None) else None
+
+
+def robot_map_image_disabled(hass, vacuum, ent_reg=None):
+    """Whether BPS's image of the map the robot is on is disabled."""
+    maps = _robot_maps(hass, vacuum, ent_reg or er.async_get(hass))
+    entry = maps[3].get(maps[1]) if maps is not None and maps[1] is not None else None
+    return bool(entry is not None and getattr(entry, "disabled_by", None))
+
+
+def maps_without_image(hass, vacuum, ent_reg=None):
+    """The robot's maps (the select's options) BPS has no image entity of at
+    all: made or renamed in the Roborock app since Home Assistant started."""
+    maps = _robot_maps(hass, vacuum, ent_reg or er.async_get(hass))
+    return [] if maps is None else [o for o in maps[2] or [] if o not in maps[3]]
 
 
 def map_name_gone(hass, vacuum, map_entity, ent_reg=None):
     """Whether map_entity's map is no longer among the robot's maps by its
     name (the select's options): renamed (or deleted) in the Roborock app."""
     ent_reg = ent_reg or er.async_get(hass)
-    slug = _vacuum_slug(ent_reg, vacuum)
-    entry = ent_reg.async_get(map_entity) if slug and map_entity else None
-    prefix = f"{slug}_custom_map_"
+    maps = _robot_maps(hass, vacuum, ent_reg)
+    entry = ent_reg.async_get(map_entity) if maps is not None and map_entity else None
     uid = str(getattr(entry, "unique_id", "") or "")
-    if entry is None or not uid.startswith(prefix):
+    if entry is None or not uid.startswith(maps[0]):
         return False
-    st = hass.states.get(ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}") or "")
-    options = (st.attributes or {}).get("options") if st is not None else None
-    return isinstance(options, list) and uid[len(prefix):] not in options
+    return maps[2] is not None and uid[len(maps[0]):] not in maps[2]
 
 
 def vacuum_maps(hass, vacuum, ent_reg=None):
@@ -1428,10 +1456,14 @@ class SurveyManager:
         self._candidates = None
         # A Start awaits (preflight, the dock read, the hold, the marker save)
         # before its run exists. async_shutdown bumps _epoch even with no run,
-        # and a Stop in that window sets _stop_pending: the Start sees either
+        # and a Stop in that window moves _stops: the Start sees either
         # and refuses instead of launching a run nobody can stop.
         self._epoch = 0
-        self._stop_pending = False
+        # Stops counted: each start takes the count when it's asked for
+        # (_stops_seen, before it waits on the lock), so a Stop while it
+        # waits or starts calls it off, and one queued behind it too.
+        self._stops = 0
+        self._stops_seen = 0
         # (inputs, refusal) of the last plan BPS made by itself that came to
         # nothing: the same inputs plan the same spots, so they aren't planned
         # again (nor the robot read for them) until something changes.
@@ -1660,7 +1692,9 @@ class SurveyManager:
         if action == "stop" or action in _CALIBRATE_ACTIONS:
             # Never queued behind a slow action: a stop has to land now.
             return await handler(body, context)
+        stops = self._stops
         async with self._lock:
+            self._stops_seen = stops   # (a Start checks it: _refuse_if_called_off)
             if action in _SET_ASIDE_ACTIONS or action in _SHOWN_ACTIONS:
                 # Read now, not from the status's cache: the robot may have
                 # switched maps since (and the handlers act on this pair).
@@ -1669,13 +1703,13 @@ class SurveyManager:
                     # look_again: the panel looks again (it showed the line-up).
                     raise SurveyError("The robot is on another map than the one lined up (or another "
                                       "robot or floor is chosen): look again, then switch it back or "
-                                      "line it up." + self._rename_hint(settings), look_again=True)
+                                      "line it up." + self._set_aside_hint(settings), look_again=True)
                 shown = body.get("shown")
                 if action in _SHOWN_ACTIONS and isinstance(shown, dict) and any(
-                        settings.get(k) and (shown[k] != settings[k] if shown.get(k) else self._moved(settings))
-                        for k in _PAIR):
-                    # Another value than shown, or one it showed unknown that
-                    # now sets the line-up it showed aside.
+                        settings.get(k) and shown.get(k) != settings[k] for k in _PAIR):
+                    # A value known now that the panel showed otherwise (or
+                    # unknown): what it showed set aside may be in force now,
+                    # or the other way round, and its holds were for that.
                     raise SurveyError("The robot, its map or the floor has changed since the panel "
                                       "showed it: look again.", look_again=True)
             return await handler(body, context)
@@ -1718,22 +1752,32 @@ class SurveyManager:
         if on is None:
             return None
         return (f"The robot is on {on}, not on {self._map_for(settings)}, the map picked here: switch "
-                "the robot to that map first (or pick the one it's on)." + self._rename_hint(settings))
+                "the robot to that map first (or pick the one it's on)."
+                + self._rename_hint(settings.get("vacuum"), self._map_for(settings)))
 
-    def _rename_hint(self, settings):
-        """For a refusal over the robot being on another map: when the map
-        lined up (or picked) is gone from the robot's maps by its name, it was
-        renamed (or deleted) in the Roborock app, and switching back can't
-        help until Home Assistant restarts."""
-        vacuum, map_entity = settings.get("vacuum"), self._map_for(settings)
+    def _rename_hint(self, vacuum, map_entity):
+        """For a refusal over the robot being on another map than map_entity
+        (the one picked, or lined up): when that map's name is gone from the
+        robot's maps, it was renamed or deleted in the Roborock app, and
+        switching back can't help. A restart can, while some map of the
+        robot's has no image yet."""
         if not map_name_gone(self.hass, vacuum, map_entity):
             return ""
-        return (f" (Renamed {map_entity}'s map in the Roborock app? Restart Home Assistant: its image "
-                "takes the new name then, and you line up again on it.)")
+        if maps_without_image(self.hass, vacuum):
+            return (f" (Renamed {map_entity}'s map in the Roborock app? Restart Home Assistant: its "
+                    "image takes the new name then, and you line up again on it.)")
+        return (f" ({map_entity}'s map is no longer among the robot's maps: renamed or deleted in the "
+                "Roborock app. Pick the map it's on, and line up again.)")
+
+    def _set_aside_hint(self, settings):
+        return self._rename_hint(settings.get("vacuum"), (self.data["fit_for"] or {}).get("map_entity"))
 
     def _no_map_text(self, settings):
         """Why no map is known just now, and what to do."""
         name = robot_map_without_image(self.hass, settings.get("vacuum"))
+        if name and robot_map_image_disabled(self.hass, settings.get("vacuum")):
+            return (f"BPS's image of the robot's map '{name}' is disabled in Home Assistant: enable it, "
+                    "or switch the robot to a map BPS has.")
         if name:
             return (f"BPS has no image of the robot's map '{name}' (a map made or renamed in the "
                     "Roborock app gets one when Home Assistant restarts): switch the robot to a map BPS "
@@ -2141,12 +2185,13 @@ class SurveyManager:
         _number(start_body, "dwell", core.SURVEY_DWELL_S, DWELL_MIN_S, DWELL_MAX_S)
         if allow_night:
             start_body["allow_night"] = True
+        stops = self._stops
         async with self._lock:
             if self.active:
                 raise SurveyError("A survey is already running.")
             # From here on (the plan awaits the robot, the planner, a save), a
             # Stop or an unload calls it off, as during the panel's Start.
-            self._stop_pending = False
+            self._stops_seen = stops
             epoch = self._epoch
             now = self.effective_settings(self.candidates(fresh=True))
             if self.data["registration"] and self._moved(now):
@@ -2156,7 +2201,7 @@ class SurveyManager:
                 # Start below says so.)
                 raise SurveyError("Not starting: the robot is on another map than the one lined up "
                                   "(or another robot or floor is chosen): switch it back, or line it "
-                                  "up again in the panel." + self._rename_hint(now))
+                                  "up again in the panel." + self._set_aside_hint(now))
             vacuum = self.effective_settings()["vacuum"]
             if new_plan and vacuum and self.data["registration"] \
                     and (not self.data["plan"] or self._plan_driven()):
@@ -2280,11 +2325,12 @@ class SurveyManager:
         now = self.schedule_options.get("now", dt_util.now)()
         if not schedule_due(schedule, now, self._last_started()):
             return None
+        stops = self._stops
         try:
             await self.async_start_unattended({}, None, STARTED_BY_SCHEDULE)
         except SurveyError as e:
             last = {"at": now.timestamp(), "run": None, "why": str(e)}
-            if self._stop_pending:
+            if self._stops != stops:
                 # Stopped while starting: as a run stopped once it had
                 # started, it waits for its next turn.
                 last.update(stopped=True, why="Stopped while starting: it waits for its next turn.")
@@ -2294,8 +2340,10 @@ class SurveyManager:
         before = self.data["schedule_last"] or {}
         self.data["schedule_last"] = last
         # The same refusal look after look is kept in memory only (the card
-        # shows its latest time): no Store write every 15 minutes.
-        if last["run"] or before.get("run") or before.get("why") != last["why"]:
+        # shows its latest time): no Store write every 15 minutes. A turn
+        # stopped while starting is always saved: it counts as the turn's run
+        # (_last_started), and comes once a turn at most.
+        if last["run"] or before.get("run") or before.get("why") != last["why"] or last.get("stopped"):
             await self._save()
         return last
 
@@ -2379,7 +2427,7 @@ class SurveyManager:
             if not one:
                 raise SurveyError("px must be a place's [x, y]")
         self.data["off_places"] = [p for p in self.data["off_places"]
-                                   if p["floor"] != floor or (one is not None and p["px"] != one)]
+                                   if not _same_floor(p["floor"], floor) or (one is not None and p["px"] != one)]
         if self.data["plan"]:
             self._recheck_left_out(self.data["plan"])
         await self._save()
@@ -2514,8 +2562,8 @@ class SurveyManager:
         if self.active:
             raise SurveyError("A survey is already running.")
         # Anything that happens from here on, while this Start awaits, must
-        # stop it: an unload/reload/HA stop (the epoch moves) or a Stop.
-        self._stop_pending = False
+        # stop it: an unload/reload/HA stop (the epoch moves) or a Stop (since
+        # it was asked for: _stops_seen).
         epoch = self._epoch
         problems, warnings, notes, prep = await self._prepare(body, context, preflight=False,
                                                               unattended=unattended)
@@ -2556,7 +2604,7 @@ class SurveyManager:
         (async_shutdown moved the epoch), Home Assistant is stopping, BPS is
         not running, or a Stop came in while it was starting."""
         hass = self.hass
-        if (self._epoch != epoch or self._stop_pending or self._ha_stopping
+        if (self._epoch != epoch or self._stops != self._stops_seen or self._ha_stopping
                 or getattr(hass, "is_stopping", False) or not hass.data.get("bps_initialized")):
             raise SurveyError("BPS was unloaded or stopped while starting; the robot was not "
                               "sent anywhere.")
@@ -2671,15 +2719,14 @@ class SurveyManager:
         return run_id
 
     async def _act_stop(self, body, context, by=None):
+        # A Start in flight, or waiting to be: it checks this before the
+        # robot gets a command, and refuses.
+        self._stops += 1
         if self.active and self.link is not None:
             self.link.request_stop()
             self.run["stopping"] = True
             self.run["phase"] = "stopping"
             self._say(self.run, f"stop asked for by {by}" if by else "stop asked for from the panel")
-        elif self._lock.locked():
-            # A Start may be in flight (the lock is the panel's actions'): it
-            # checks this before the robot gets a command, and refuses.
-            self._stop_pending = True
 
     async def _act_home(self, body, context):
         if self.active:
