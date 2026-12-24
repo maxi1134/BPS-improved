@@ -1721,11 +1721,12 @@ class SurveyManager:
                 "the robot to that map first (or pick the one it's on)." + self._rename_hint(settings))
 
     def _rename_hint(self, settings):
-        """For a refusal over the robot being on another map: when that's one
-        BPS has no image of, and the map lined up (or picked) is gone from the
-        robot's maps by its name, it was most likely renamed."""
+        """For a refusal over the robot being on another map: when the map
+        lined up (or picked) is gone from the robot's maps by its name, it was
+        renamed (or deleted) in the Roborock app, and switching back can't
+        help until Home Assistant restarts."""
         vacuum, map_entity = settings.get("vacuum"), self._map_for(settings)
-        if not (robot_map_without_image(self.hass, vacuum) and map_name_gone(self.hass, vacuum, map_entity)):
+        if not map_name_gone(self.hass, vacuum, map_entity):
             return ""
         return (f" (Renamed {map_entity}'s map in the Roborock app? Restart Home Assistant: its image "
                 "takes the new name then, and you line up again on it.)")

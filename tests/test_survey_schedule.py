@@ -2243,6 +2243,9 @@ def test_a_robot_on_a_map_bps_has_no_image_of_is_elsewhere(tmp_path, monkeypatch
         assert survey.robot_map_without_image(env.hass, None) is None
         assert not survey.map_name_gone(env.hass, VAC, "image.robo_by_name")
         assert not survey.map_name_gone(env.hass, VAC, None)
+        env.hass.states.set("select.robo_selected_map", "Basement", options=["Upstairs", "Basement"])
+        assert survey.map_name_gone(env.hass, VAC, MAP_EID)
+        assert not survey.map_name_gone(env.hass, VAC, "image.other_map_0_custom")   # another robot's
     asyncio.run(main())
 
 
@@ -2370,6 +2373,12 @@ def test_a_map_renamed_in_the_roborock_app_waits_for_a_restart(tmp_path, monkeyp
         await _robot_on(env, "Second", options=["Map 0", "Second"])
         status, answer = await env.post("pin", px=[300, 100])
         assert status == 400 and "its 'Second' map" in answer["error"] and "Renamed" not in answer["error"]
+        # Map 0 renamed, the robot on Upstairs (an image): switching back
+        # can't help till a restart either, so the hint stays.
+        await _robot_on(env, "Upstairs", options=["Ground floor", "Upstairs"])
+        status, answer = await env.post("pin", px=[300, 100])
+        assert status == 400 and answer["error"].startswith(f"The robot is on {UPSTAIRS_EID}"), answer
+        assert "Restart Home Assistant" in answer["error"]
     asyncio.run(main())
 
 
@@ -2799,6 +2808,15 @@ def test_the_places_switched_off_and_earlier_stops_go_by_bps_floor_names(tmp_pat
         assert env.mgr._earlier_stops("F") == [[1.0, 2.0]]
         assert survey._same_floor("F", " f ") and not survey._same_floor("F", "G")
         assert not survey._same_floor(None, None) and not survey._same_floor("F", None)
+        # A spot left out for a place under another spelling stays out when
+        # another place goes; one left out for no place left goes back on.
+        scale = survey.core.layout_snapshot(survey._layout(env.hass))["floors"]["F"]["scale"]
+        near, far = plan["targets"][0], plan["targets"][-1]
+        assert math.hypot(near["px"][0] - far["px"][0], near["px"][1] - far["px"][1]) / scale > 1.5
+        near["off_near"] = far["off_near"] = True
+        env.mgr.data["off_places"] = [{"floor": "f", "px": list(near["px"])}]
+        env.mgr._recheck_left_out(plan)
+        assert near["off_near"] is True and far["off_near"] is False
         # A plan keeps a metre clear of a place switched off under another spelling.
         env.mgr.data["off_places"] = [{"floor": "f", "px": list(target["px"])}]
         assert (await env.post("plan", per_room=1))[0] == 200
