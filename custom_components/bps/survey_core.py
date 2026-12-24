@@ -1639,17 +1639,23 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
     room may have had more new spots); with earlier stops, zone-1 can be
     somewhere else than last time.
 
-    avoid_px: places to keep away from as if measured already (the ones the
-    user switched off), apart from the earlier stops: near_m and the drawn
-    stops leave them out, and a target nearer than SURVEY_NEW_SPOT_M to one
-    carries off_near (never new), judged as the planner judges new.
+    avoid_px: places to keep a metre clear of (the ones the user switched
+    off): a room plans from its candidates at least SURVEY_NEW_SPOT_M from
+    every one of them, as if the others weren't there (one they narrow
+    searches for as many spots as it can fit). Only a room with no such
+    candidate plans from all of its own, and its targets nearer than
+    SURVEY_NEW_SPOT_M to one carry off_near (never new). With avoid_px
+    given, every target carries off_near. They count for nothing else:
+    near_m and new go by the earlier stops alone.
     """
     scale = floor_info["scale"]
     zones = {z["name"]: z for z in floor_info.get("zones") or [] if not z.get("no_go")}
     boxes = {r["name"]: r["box"] for r in robot_rooms(rooms)}
     visited = [(float(p[0]), float(p[1])) for p in visited_px]
     avoid = [(float(p[0]), float(p[1])) for p in avoid_px]
-    away = visited + avoid             # what the planner keeps away from
+
+    def too_near(pt):
+        return any(math.hypot(pt[0] - v[0], pt[1] - v[1]) / scale < SURVEY_NEW_SPOT_M for v in avoid)
     targets, skipped, planned = [], [], []
     for pair in reg.get("pairs", []):
         if "room" not in pair:
@@ -1683,9 +1689,14 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
                                   "robot's room: mark it by hand"))
             continue
         cands.sort(key=lambda c: (-c[0], c[1]))
+        # A metre clear of the places switched off, when the room has room.
+        clear = [c for c in cands if not too_near(c[1])] if avoid else cands
+        # Fewer candidates than it had: worth the search for as many spots.
+        narrowed = bool(clear) and len(clear) < len(cands)
+        cands = clear or cands
         # Per candidate, in pixels: to the nearest earlier stop, and whether
         # that makes it new.
-        near = [min((math.hypot(c[1][0] - v[0], c[1][1] - v[1]) for v in away),
+        near = [min((math.hypot(c[1][0] - v[0], c[1][1] - v[1]) for v in visited),
                     default=math.inf) for c in cands]
         fresh = [d / scale >= SURVEY_NEW_SPOT_M for d in near]
         # The first pick: the deepest new spot, else the one farthest from
@@ -1693,32 +1704,30 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
         order = [i for i in range(len(cands)) if fresh[i]] + sorted(
             (i for i in range(len(cands)) if not fresh[i]), key=lambda i: -near[i])
         chosen = _spread_spots(cands, near, fresh, scale, spacing_m, per_room, order[0])
-        planned.append([name, pair["room"], cands, near, fresh, order, chosen, False])
+        planned.append([name, pair["room"], cands, near, fresh, order, chosen, False, narrowed])
     # Rooms short of spots or of new ones look for better ones, sharing one
     # budget (what a room doesn't spend goes to the rooms after it).
     cap = max(per_room, 1)
-    hunt = [r for r in planned if away and not (len(r[6]) >= cap and all(r[4][i] for i in r[6]))]
+    hunt = [r for r in planned if (visited or r[8]) and not (len(r[6]) >= cap and all(r[4][i] for i in r[6]))]
     budget = [SURVEY_PLAN_BUDGET]
     for k, r in enumerate(hunt):
         share = [max(budget[0], 0) // (len(hunt) - k)]
         budget[0] -= share[0]
         r[6], r[7] = _best_spots(r[2], r[3], r[4], scale, spacing_m, per_room, r[5], r[6], share)
         budget[0] += share[0]           # what it left, or less what it overran
-    for name, room, cands, near, fresh, _order, chosen, cut in planned:
+    for name, room, cands, near, fresh, _order, chosen, cut, _narrowed in planned:
         for n, i in enumerate(chosen, 1):
             edge, pt, mm = cands[i]
-            to_earlier = near[i] if not avoid else min(
-                (math.hypot(pt[0] - v[0], pt[1] - v[1]) for v in visited), default=math.inf)
+            off = bool(avoid) and too_near(pt)
             target = {"label": f"{_slug(name)}-{n}", "zone": name, "room": room,
                       "px": [round(pt[0], 1), round(pt[1], 1)],
                       "mm": [int(round(mm[0])), int(round(mm[1]))],
                       "edge_m": round(edge, 2),
                       # Rounded down, so a spot short of the metre never reads 1.00.
-                      "near_m": math.floor(to_earlier / scale * 100) / 100 if visited else None,
-                      "new": fresh[i], "cut": cut}
+                      "near_m": math.floor(near[i] / scale * 100) / 100 if visited else None,
+                      "new": fresh[i] and not off, "cut": cut}
             if avoid:
-                target["off_near"] = any(math.hypot(pt[0] - v[0], pt[1] - v[1]) / scale
-                                         < SURVEY_NEW_SPOT_M for v in avoid)
+                target["off_near"] = off
             targets.append(target)
     return targets, skipped
 
@@ -2017,7 +2026,7 @@ def build_plan(reg, floor_info, rooms, *, dock_mm=None, spacing=SURVEY_SPACING_M
 
     visited_px: earlier runs' stops on this floor, for new spots (see
     plan_targets); the plan keeps them as earlier_px, to draw. avoid_px:
-    places to keep away from besides (plan_targets), not drawn.
+    places to keep a metre clear of (plan_targets), not drawn.
 
     With no spot qualifying anywhere, targets is empty and skipped says why
     for every room; refusing that plan is the caller's call. So is checking

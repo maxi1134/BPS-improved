@@ -749,7 +749,11 @@ and inside the robot's own idea of that room, and orders them into a short
 tour from the dock. They show up on the map, numbered.
 
 Zones know nothing about furniture, so click any spot that sits under a bed,
-a table or a sofa to leave it out. Rooms too narrow for a spot are listed.
+a table or a sofa to leave it out. BPS remembers that place: every plan after
+it keeps a metre clear of it, on that floor, until you click the spot back on
+or press **Forget them** under **Plan spots**. A room with nowhere a metre
+clear still gets its spots, left out, and the plan line says how many. Rooms
+too narrow for a spot are listed.
 
 **New spots** is on by default. It keeps the new plan at least a metre away
 from the stops your earlier runs kept (the runs in the list, on this floor),
@@ -1023,18 +1027,15 @@ Assistant starts.
 If a run has already driven the plan, BPS plans again first, with the
 [new spots](#4-plan-the-spots) planner and the last plan's settings (spacing,
 per room, edge margin; the planner's defaults until you've planned once in
-2.8.0). That way every run adds places the calibration hasn't seen. The places
-you switched off stay off in the plans it makes by itself, the ones you
-switched off before 2.8.0 too: it plans away from them, and a spot it still
-puts nearer than a metre to one starts switched off. The plan line says how
-many it left out that way. Switch one back on and the places near it are fine
-again; switch it off again and they're back. A plan you make in the panel
-starts with every spot on, as before. It only plans with the robot on its dock,
-once it has read where the dock is, so a robot out cleaning (or a Roborock map
-that won't load) isn't planned for at every look; nor is a plan that came to
-nothing, until something it's made from changes. Then it drives every spot,
-and step 7 takes it from there. If the start is refused after all (the
-battery, say), the new plan stays for the next one.
+2.8.0). That way every run adds places the calibration hasn't seen. Like
+every plan, it keeps a metre clear of the [places you left out](#4-plan-the-spots),
+the ones you left out before 2.8.0 too. It only plans with the robot on its
+dock, once it has read where the dock is, so a robot out cleaning (or a
+Roborock map that won't load) isn't planned for at every look; nor is a plan
+that came to nothing, until something it's made from changes. A look while the
+robot is on another map is refused, and the line-up kept for when it's back.
+Then it drives every spot, and step 7 takes it from there. If the start is
+refused after all (the battery, say), the new plan stays for the next one.
 
 A **Stop** while it's starting counts as a run it made: it waits for its next
 turn, same as a run you stop halfway.

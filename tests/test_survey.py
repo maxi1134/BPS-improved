@@ -481,7 +481,7 @@ def test_rooms_from_dataclass_objects_become_plain_dicts(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 STATUS_KEYS = {"state", "is_admin", "settings", "candidates", "registration", "pins", "aliases",
                "fit", "plan", "calibration_hold", "interrupted", "run", "runs", "robot_calibration",
-               "schedule"}
+               "schedule", "off_places"}
 
 
 def test_status_payload_shape(tmp_path, monkeypatch):
@@ -540,7 +540,7 @@ def test_admin_gating(tmp_path, monkeypatch):
         assert set(admin_actions) == {"settings", "register", "pin", "unpin", "plan", "spot",
                                       "preflight", "start", "dismiss", "delete_run",
                                       "calibrate_check", "calibrate_undo", "calibrate_enable",
-                                      "schedule"}
+                                      "schedule", "forget_places"}
         for action in admin_actions:
             for user in (USER, None):
                 status, body = await env.post(action, user=user)

@@ -84,7 +84,7 @@ _TARGET_LINE_RE = re.compile(r"^\[(\d+)/(\d+)\]\s+(\S+)")
 
 ACTIONS = ("settings", "register", "pin", "unpin", "plan", "spot", "preflight", "start",
            "stop", "home", "dismiss", "delete_run", "calibrate_check", "calibrate_undo",
-           "calibrate_enable", "schedule")
+           "calibrate_enable", "schedule", "forget_places")
 # Robot calibration's own (robot_calibration.py): not queued behind the
 # survey's lock, which a check (seconds in the executor) has no need of.
 _CALIBRATE_ACTIONS = ("calibrate_check", "calibrate_undo", "calibrate_enable")
@@ -1202,6 +1202,14 @@ def schedule_due(schedule, now_local, last_started):
     return now_local.timestamp() - last_started >= schedule["every_days"] * 86400 - slack
 
 
+def _now_the_users(target):
+    """A spot BPS left out (off_near) that is on now: new or not by the
+    earlier stops alone, as near_m measures them."""
+    target["off_near"] = False
+    near_m = target.get("near_m")
+    target["new"] = not _is_num(near_m) or near_m >= core.SURVEY_NEW_SPOT_M
+
+
 def _plan_inputs(reg, info, rooms, options, visited, keep_off):
     """What a plan is made from, as one key (see SurveyManager._refused_plan)."""
     blob = json.dumps([reg, info, rooms, options, [list(p) for p in visited],
@@ -1467,6 +1475,8 @@ class SurveyManager:
             "runs": [self._run_list_item(r) for r in self.data["runs"] if r.get("id") != active_id],
             "robot_calibration": robot_cal.get_robot_calibration(self.hass).view(
                 (reg or {}).get("floor") or settings.get("floor")),
+            "off_places": sum(1 for p in self.data["off_places"]
+                              if p["floor"] == ((reg or {}).get("floor") or settings.get("floor"))),
             "schedule": {**self.data["schedule"], "last": self.data["schedule_last"],
                          "look_min": SCHEDULE_LOOK_S // 60, "days_max": SCHEDULE_DAYS_MAX,
                          "day": [_hhmm(SCHEDULE_DAY_START_MIN), _hhmm(SCHEDULE_DAY_END_MIN)],
@@ -1583,7 +1593,8 @@ class SurveyManager:
 
     def _clear_line_up(self):
         """Let go of everything made for one robot, map and floor (see _PAIR)."""
-        self.data.update(registration=None, plan=None, pins=[], disabled_spots=[], off_places=[],
+        # Not the places switched off: floor-plan pixels, whichever robot map.
+        self.data.update(registration=None, plan=None, pins=[], disabled_spots=[],
                          fit=_empty_fit(), fit_for=None)
 
     def _make_link(self, vacuum, context, entities=None):
@@ -1794,11 +1805,12 @@ class SurveyManager:
 
     async def _act_plan(self, body, context, unattended=False, read_dock=None):
         """A new plan. read_dock: reads where the docked robot is (else, when
-        it's docked, it's read here). A plan made in the panel starts with
-        every spot on. An unattended one keeps the places the user switched
-        off (off_places) off: the planner keeps away from them as from
-        measured places, and a spot it still puts nearer than
-        SURVEY_NEW_SPOT_M to one starts switched off (its off_near)."""
+        it's docked, it's read here). Every plan keeps a metre clear of the
+        places the user switched off on its floor (off_places); a room with
+        no space for that plans anyway, and its spots nearer than
+        SURVEY_NEW_SPOT_M to one start switched off (their off_near).
+        unattended: a plan BPS makes by itself, which a refusal is kept for
+        (see _refused_plan)."""
         self._refuse_while_running()
         reg, info, rooms = self._plan_basis()
         spacing = _number(body, "spacing", core.SURVEY_SPACING_M, 0.5, 10.0)
@@ -1806,7 +1818,7 @@ class SurveyManager:
         edge_margin = _number(body, "edge_margin", core.SURVEY_EDGE_MARGIN_M, 0.0, 5.0)
         visited = self._earlier_stops(reg.get("floor")) if _flag(body, "new_spots") else []
         floor = reg.get("floor")
-        keep_off = [p["px"] for p in self.data["off_places"] if p["floor"] == floor] if unattended else []
+        keep_off = [p["px"] for p in self.data["off_places"] if p["floor"] == floor]
         inputs = None
         if unattended:
             # The planner's search is counted, not timed: the same inputs plan
@@ -1846,13 +1858,12 @@ class SurveyManager:
         off = [t["label"] for t in plan["targets"] if t.get("off_near")]
         if off and len(off) == len(plan["targets"]):
             refuse(message="Every spot the planner found is within a metre of a place you switched "
-                           "off: plan in the panel, or switch one of those spots back on.")
+                           "off: forget those places (Forget them, under Plan spots) to plan there "
+                           "again.")
         # Kept with the plan: a run started by an automation or the schedule
         # plans again with them (new spots on) once a run has driven this one.
         plan["options"] = {"spacing": spacing, "per_room": per_room, "edge_margin": edge_margin,
                            "new_spots": _flag(body, "new_spots")}
-        if not unattended:
-            self.data["off_places"] = [p for p in self.data["off_places"] if p["floor"] != floor]
         # Also kept apart: they outlive the plan (a pin or a map switch drops it).
         self.data.update(plan=plan, disabled_spots=off, plan_options=_plan_options(plan["options"]))
         await self._save()
@@ -1883,7 +1894,7 @@ class SurveyManager:
         bps.start_survey or the schedule. Plans again first (with the last
         plan's settings and new spots) when there is no plan or a run has
         driven it, unless body's new_plan is false: from the dock only, and
-        with the places switched off before still off. Then starts as the
+        a metre clear of the places switched off. Then starts as the
         panel's Start does, with every check it makes. A start refused after
         that keeps the new plan, so the next one doesn't plan again. Raises
         SurveyError with why not."""
@@ -1907,8 +1918,12 @@ class SurveyManager:
             self._stop_pending = False
             epoch = self._epoch
             if self._moved(self.effective_settings()):
-                self._clear_line_up()
-                await self._save()
+                # Set aside, as the panel shows it, not let go: the robot may
+                # switch back to its map by itself, and lining up again on
+                # another one is the user's call.
+                raise SurveyError("Not starting: the robot is on another map than the one lined up "
+                                  "(or another robot or floor is chosen): switch it back, or line it "
+                                  "up again in the panel.")
             vacuum = self.effective_settings()["vacuum"]
             if new_plan and vacuum and self.data["registration"] \
                     and (not self.data["plan"] or self._plan_driven()):
@@ -2067,52 +2082,54 @@ class SurveyManager:
         await self._save()
 
     def _note_off_place(self, plan, label, enabled):
-        """The places the user switched off, for the plans BPS makes by
-        itself (off_places). Switched off, a spot's place is one, with any
-        its switching on let go. Switched on, the places nearer than
-        SURVEY_NEW_SPOT_M to it go (it may have been off because of one),
-        but not those of spots still off; the plan keeps what went, in its
-        freed, so switching the spot off again puts them back (bar those near
-        a spot switched on since). A spot BPS left out (off_near) and the
-        user switched on is theirs from then on."""
+        """The places the user switched off (off_places), which every plan on
+        the floor keeps a metre clear of: a spot switched off is one, and
+        switched back on it isn't. A spot BPS left out (off_near) that the
+        user switches on is theirs from then on; one left out only for a
+        place that's gone now goes back on."""
         target = next((t for t in plan.get("targets") or [] if t.get("label") == label), {})
         px, floor = _xy(target.get("px")), plan.get("floor")
         if not px or not isinstance(floor, str):
             return
-        info = core.layout_snapshot(_layout(self.hass))["floors"].get(floor) or {}
-        scale = info.get("scale") if _is_num(info.get("scale")) and info.get("scale") > 0 else None
         places = self.data["off_places"]
-        freed = plan.setdefault("freed", {})
-        def close(q):
-            d = math.hypot(q[0] - px[0], q[1] - px[1])
-            return d == 0 or (scale is not None and d / scale < core.SURVEY_NEW_SPOT_M)
         if enabled:
-            still_off = {tuple(p) for p in (_xy(t.get("px")) for t in plan.get("targets") or []
-                                            if t.get("label") in self.data["disabled_spots"]) if p}
-
-            def near(p):
-                return p["floor"] == floor and tuple(p["px"]) not in still_off and close(p["px"])
-            gone = [p for p in places if near(p)]
-            # Fine now, whoever let them go first: another spot switched off
-            # again doesn't bring them back.
-            for other in [k for k in freed if k != label]:
-                freed[other] = [q for q in freed[other] if not close(q)]
-                if not freed[other]:
-                    del freed[other]
-            if gone:
-                freed[label] = freed.get(label, []) + [p["px"] for p in gone]
-            self.data["off_places"] = [p for p in places if not near(p)]
-            # Switched on by the user, it's no longer one BPS left out: new
-            # or not by the earlier stops alone, as near_m measures.
+            self.data["off_places"] = [p for p in places if not (p["floor"] == floor and p["px"] == px)]
             if target.get("off_near"):
-                target["off_near"] = False
-                target["new"] = target.get("near_m") is None or target["near_m"] >= core.SURVEY_NEW_SPOT_M
+                _now_the_users(target)
+            self._recheck_left_out(plan)
+        elif not any(p["floor"] == floor and p["px"] == px for p in places):
+            self.data["off_places"] = places + [{"floor": floor, "px": px}]
+
+    def _recheck_left_out(self, plan):
+        """Spots of `plan` BPS left out for a place switched off that's gone
+        now: back on, as plans made from here on would have them."""
+        floor = plan.get("floor")
+        info = core.layout_snapshot(_layout(self.hass))["floors"].get(floor) or {}
+        scale = info.get("scale")
+        if not (_is_num(scale) and scale > 0):
             return
-        back = [list(p) for p in freed.pop(label, []) if _xy(p)] + [list(px)]
-        for p in back:
-            if not any(q["floor"] == floor and q["px"] == p for q in places):
-                places = places + [{"floor": floor, "px": p}]
-        self.data["off_places"] = places
+        places = [p["px"] for p in self.data["off_places"] if p["floor"] == floor]
+        back = []
+        for t in plan.get("targets") or []:
+            px = _xy(t.get("px"))
+            if t.get("off_near") and px and t.get("label") in self.data["disabled_spots"] and not any(
+                    math.hypot(px[0] - q[0], px[1] - q[1]) / scale < core.SURVEY_NEW_SPOT_M for q in places):
+                _now_the_users(t)
+                back.append(t["label"])
+        if back:
+            self.data["disabled_spots"] = [s for s in self.data["disabled_spots"] if s not in back]
+
+    async def _act_forget_places(self, body, context):
+        """Forget the places switched off on the floor in use: plans from here
+        on may put spots there again, and this plan's spots BPS left out for
+        them go back on. The spots switched off in it stay as they are."""
+        reg = self.data["registration"] or {}
+        floor = reg.get("floor") or self.effective_settings().get("floor")
+        self.data["off_places"] = [p for p in self.data["off_places"] if p["floor"] != floor]
+        plan = self.data["plan"]
+        if plan and plan.get("floor") == floor:
+            self._recheck_left_out(plan)
+        await self._save()
 
     def _targets(self, plan, max_spots, revisit):
         """The spots a run drives: the plan's, minus the switched-off ones,

@@ -6440,6 +6440,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     const surveyPlanBtn = document.getElementById('surveyPlan');
     const surveyPlanStatus = document.getElementById('surveyPlanStatus');
     const surveyPlanSkipped = document.getElementById('surveyPlanSkipped');
+    const surveyOffPlaces = document.getElementById('surveyOffPlaces');
+    const surveyOffPlacesText = document.getElementById('surveyOffPlacesText');
+    const surveyForgetPlaces = document.getElementById('surveyForgetPlaces');
     const surveyDwell = document.getElementById('surveyDwell');
     const surveyMaxSpots = document.getElementById('surveyMaxSpots');
     const surveyRevisit = document.getElementById('surveyRevisit');
@@ -7531,6 +7534,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             + (cut ? `, except maybe in ${rooms}` : "") + also;
     }
 
+    function surveyOffPlacesLine(n) {
+        if (!n) return "";
+        return `${n} place${n === 1 ? "" : "s"} you switched off ${n === 1 ? "is" : "are"} kept out of `
+            + "every plan on this floor, a metre clear. Forget them to plan there again.";
+    }
+
     function renderSurveyPlan(st, lock) {
         const reg = st.registration;
         const plan = st.plan;
@@ -7560,6 +7569,12 @@ document.addEventListener('DOMContentLoaded', async () => {
                 + (plan.dock_mm ? "" : " The dock's position wasn't known when planning: the tour starts at the first spot.");
         }
         surveyPlanStatus.textContent = line;
+        // The places switched off on this floor, which every plan keeps a
+        // metre clear of until they're forgotten.
+        const offN = surveyNum(st.off_places) ? st.off_places : 0;
+        surveyOffPlaces.style.display = offN && st.is_admin ? "" : "none";
+        surveyOffPlacesText.textContent = surveyOffPlacesLine(offN);
+        surveyForgetPlaces.disabled = lock;
         const skipped = (plan && Array.isArray(plan.skipped)) ? plan.skipped : [];
         const key = JSON.stringify(skipped);
         if (surveyRendered.skipped !== key) {
@@ -8293,6 +8308,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         body.new_spots = surveyNewSpots.checked;
         if (!(await surveyFitSettle())) return;
         surveyAction(Object.assign({ action: "plan" }, body));
+    });
+    surveyForgetPlaces.addEventListener("click", async () => {
+        const n = surveyStatus && surveyNum(surveyStatus.off_places) ? surveyStatus.off_places : 0;
+        const ok = await bpsConfirm(`Forget the ${n} place${n === 1 ? "" : "s"} you switched off? `
+            + "Plans from now on may put spots there again; the spots switched off in this plan stay off.",
+            { confirmText: "Forget", danger: true });
+        if (ok) surveyAction({ action: "forget_places" });
     });
     [surveyDwell, surveyMaxSpots].forEach(el => el.addEventListener("input", () => {
         if (el === surveyMaxSpots) surveyMaxTouched = true;
