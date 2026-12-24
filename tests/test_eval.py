@@ -1291,6 +1291,19 @@ def test_a_full_room_still_looks_for_more_new_spots():
     assert _gap_m(plan[0], [plan[1]["px"]]) >= 1.5
 
 
+def test_a_place_exactly_a_metre_off_is_clear_of_it():
+    # One candidate only (the middle, 0.875 m from the walls): a place a metre
+    # off leaves it on, one short of the metre leaves it out.
+    reg, rooms, info = _rect_rooms({"Box": (0, 0, 140, 140)}, FLOOR_SCALE)
+    kw = dict(spacing_m=1.5, per_room=1, edge_margin_m=0.75)
+    alone, _ = ev.plan_targets(reg, info, rooms, **kw)
+    assert [t["px"] for t in alone] == [[70.0, 70.0]]
+    plan, _ = ev.plan_targets(reg, info, rooms, avoid_px=[[70.0 + FLOOR_SCALE, 70.0]], **kw)
+    assert plan[0]["off_near"] is False and plan[0]["new"] is True
+    plan, _ = ev.plan_targets(reg, info, rooms, avoid_px=[[70.0 + FLOOR_SCALE - 0.5, 70.0]], **kw)
+    assert plan[0]["px"] == [70.0, 70.0] and plan[0]["off_near"] is True and plan[0]["new"] is False
+
+
 def test_a_room_plans_a_metre_clear_of_the_places_switched_off():
     # The room above with its first standard spot switched off: its two
     # spots go elsewhere, a metre clear of it, both on.

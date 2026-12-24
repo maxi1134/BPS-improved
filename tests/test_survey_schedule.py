@@ -1376,3 +1376,122 @@ console.log(JSON.stringify([surveyOffPlacesLine(0), surveyOffPlacesLine(1), surv
     assert out[1] == ("1 place you switched off is kept out of every plan on this floor, a metre clear. "
                       "Forget them to plan there again.")
     assert out[2].startswith("3 places you switched off are kept out of every plan")
+
+
+
+def test_a_place_let_go_puts_back_the_spots_only_it_kept_out(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await _driven(env, per_room=2)
+        kept = env.mgr.data["plan"]["targets"][-1]
+        await env.post("spot", label=kept["label"], enabled=False)
+        x, y = kept["px"]
+        scale = bps.get_bps_data(env.hass)["floor"][0]["scale"]
+        gone = [x + scale, y + 0.5 * scale]          # a place a spot of the next plan sits on
+        env.mgr.data["off_places"].append({"floor": env.mgr.data["plan"]["floor"], "px": list(gone)})
+        where = [gone,                               # on it: switched back on below
+                 [x + scale, y + scale],             # 0.5 m from it, 1.41 m from the kept one
+                 [x + scale, y],                     # 0.5 m from it, exactly 1 m from the kept one
+                 [x + 0.5 * scale, y]]               # 0.5 m from the kept one
+        real_build = survey.core.build_plan
+
+        def build(*a, **k):
+            plan = real_build(*a, **k)
+            for target, px in zip(plan["targets"], where):
+                target["px"] = list(px)
+                target["off_near"], target["new"] = True, False
+            return plan
+        monkeypatch.setattr(survey.core, "build_plan", build)
+        env.world.battery = 20.0                     # refused: the plan stays as made
+        env.world.publish_states()
+        with pytest.raises(HomeAssistantError):
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        labels = [t["label"] for t in env.mgr.data["plan"]["targets"][:4]]
+        assert len(labels) == 4 and set(labels) <= set(env.mgr.data["disabled_spots"])
+        status, body = await env.post("spot", label=labels[0], enabled=True)
+        assert status == 200
+        assert [p["px"] for p in env.mgr.data["off_places"]] == [kept["px"]]
+        assert [s for s in body["plan"]["disabled"] if s in labels] == [labels[3]]
+        shown = {t["label"]: t["off_near"] for t in body["plan"]["targets"]}
+        assert [shown[l] for l in labels] == [False, False, False, True]
+    asyncio.run(main())
+
+
+def test_forgetting_with_no_line_up_forgets_the_floor_in_use(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        floor = env.mgr.data["plan"]["floor"]
+        await env.post("spot", label=env.mgr.data["plan"]["targets"][0]["label"], enabled=False)
+        env.mgr.data["off_places"].append({"floor": "Elsewhere", "px": [3.0, 4.0]})
+        env.mgr.data.update(registration=None, plan=None, disabled_spots=[])
+        assert env.mgr.effective_settings()["floor"] == floor
+        status, body = await env.post("forget_places")
+        assert status == 200 and body["off_places"] == 0
+        assert env.stored()["off_places"] == [{"floor": "Elsewhere", "px": [3.0, 4.0]}]
+    asyncio.run(main())
+
+
+def test_a_spot_switched_with_its_floor_gone_or_its_place_junk(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        plan = env.mgr.data["plan"]
+        first, second = plan["targets"][:2]
+        # Junk from a hand-edited Store: no place is made of it.
+        first["px"] = None
+        status, _ = await env.post("spot", label=first["label"], enabled=False)
+        assert status == 200 and env.mgr.data["off_places"] == []
+        real_floor = plan["floor"]
+        plan["floor"] = None
+        status, _ = await env.post("spot", label=second["label"], enabled=False)
+        assert status == 200 and env.mgr.data["off_places"] == []
+        plan["floor"] = real_floor
+        status, _ = await env.post("spot", label=second["label"], enabled=False)
+        assert status == 200 and len(env.mgr.data["off_places"]) == 1
+        # The floor's scale gone from the layout: switching on still works,
+        # with a spot BPS left out to look at again and a place it'd measure.
+        third = plan["targets"][2]
+        third["off_near"] = True
+        env.mgr.data["disabled_spots"].append(third["label"])
+        env.mgr.data["off_places"].append({"floor": real_floor, "px": [1.0, 2.0]})
+        for f in bps.get_bps_data(env.hass)["floor"]:
+            f["scale"] = None
+        status, body = await env.post("spot", label=second["label"], enabled=True)
+        assert status == 200, body
+        assert env.mgr.data["off_places"] == [{"floor": real_floor, "px": [1.0, 2.0]}]
+        assert third["off_near"] is True                # not judged without a scale
+    asyncio.run(main())
+
+
+def test_the_forget_row_shows_for_admins_with_places_and_asks_first(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = (_fn("surveyNum") + _fn("surveyOffPlacesShown") + _fn("surveyForgetPlacesClick") + r"""
+let surveyStatus = null, answer = false;
+const asked = [], sent = [];
+async function bpsConfirm(msg, opts) { asked.push([msg, opts.confirmText]); return answer; }
+async function surveyAction(body) { sent.push(body); }
+(async () => {
+  const shown = [null, {is_admin: true}, {is_admin: true, off_places: 0}, {is_admin: false, off_places: 2},
+                 {is_admin: true, off_places: "2"}, {is_admin: true, off_places: 2}]
+      .map(st => surveyOffPlacesShown(st));
+  await surveyForgetPlacesClick();                       // nothing to forget: no question
+  surveyStatus = {is_admin: true, off_places: 1};
+  await surveyForgetPlacesClick();                       // asked, declined
+  answer = true;
+  surveyStatus = {is_admin: true, off_places: 3};
+  await surveyForgetPlacesClick();                       // asked, yes
+  console.log(JSON.stringify({shown, asked, sent}));
+})();
+""")
+    out = _node(tmp_path, js)
+    assert out["shown"] == [0, 0, 0, 0, 0, 2]
+    assert [a[1] for a in out["asked"]] == ["Forget", "Forget"]
+    assert out["asked"][0][0].startswith("Forget the 1 place you switched off?")
+    assert out["asked"][1][0].startswith("Forget the 3 places you switched off?")
+    assert out["sent"] == [{"action": "forget_places"}]

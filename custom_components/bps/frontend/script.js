@@ -7534,6 +7534,20 @@ document.addEventListener('DOMContentLoaded', async () => {
             + (cut ? `, except maybe in ${rooms}` : "") + also;
     }
 
+    // How many places switched off to show Forget for: admins only.
+    function surveyOffPlacesShown(st) {
+        return st && st.is_admin && surveyNum(st.off_places) && st.off_places > 0 ? st.off_places : 0;
+    }
+
+    async function surveyForgetPlacesClick() {
+        const n = surveyOffPlacesShown(surveyStatus);
+        if (!n) return;
+        const ok = await bpsConfirm(`Forget the ${n} place${n === 1 ? "" : "s"} you switched off? `
+            + "Plans from now on may put spots there again; the spots switched off in this plan stay off.",
+            { confirmText: "Forget", danger: true });
+        if (ok) await surveyAction({ action: "forget_places" });
+    }
+
     function surveyOffPlacesLine(n) {
         if (!n) return "";
         return `${n} place${n === 1 ? "" : "s"} you switched off ${n === 1 ? "is" : "are"} kept out of `
@@ -7571,8 +7585,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         surveyPlanStatus.textContent = line;
         // The places switched off on this floor, which every plan keeps a
         // metre clear of until they're forgotten.
-        const offN = surveyNum(st.off_places) ? st.off_places : 0;
-        surveyOffPlaces.style.display = offN && st.is_admin ? "" : "none";
+        const offN = surveyOffPlacesShown(st);
+        surveyOffPlaces.style.display = offN ? "" : "none";
         surveyOffPlacesText.textContent = surveyOffPlacesLine(offN);
         surveyForgetPlaces.disabled = lock;
         const skipped = (plan && Array.isArray(plan.skipped)) ? plan.skipped : [];
@@ -8309,13 +8323,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!(await surveyFitSettle())) return;
         surveyAction(Object.assign({ action: "plan" }, body));
     });
-    surveyForgetPlaces.addEventListener("click", async () => {
-        const n = surveyStatus && surveyNum(surveyStatus.off_places) ? surveyStatus.off_places : 0;
-        const ok = await bpsConfirm(`Forget the ${n} place${n === 1 ? "" : "s"} you switched off? `
-            + "Plans from now on may put spots there again; the spots switched off in this plan stay off.",
-            { confirmText: "Forget", danger: true });
-        if (ok) surveyAction({ action: "forget_places" });
-    });
+    surveyForgetPlaces.addEventListener("click", surveyForgetPlacesClick);
     [surveyDwell, surveyMaxSpots].forEach(el => el.addEventListener("input", () => {
         if (el === surveyMaxSpots) surveyMaxTouched = true;
         renderSurvey();

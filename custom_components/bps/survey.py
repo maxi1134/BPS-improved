@@ -2112,7 +2112,7 @@ class SurveyManager:
         back = []
         for t in plan.get("targets") or []:
             px = _xy(t.get("px"))
-            if t.get("off_near") and px and t.get("label") in self.data["disabled_spots"] and not any(
+            if t.get("off_near") and px and not any(
                     math.hypot(px[0] - q[0], px[1] - q[1]) / scale < core.SURVEY_NEW_SPOT_M for q in places):
                 _now_the_users(t)
                 back.append(t["label"])
@@ -2126,9 +2126,8 @@ class SurveyManager:
         reg = self.data["registration"] or {}
         floor = reg.get("floor") or self.effective_settings().get("floor")
         self.data["off_places"] = [p for p in self.data["off_places"] if p["floor"] != floor]
-        plan = self.data["plan"]
-        if plan and plan.get("floor") == floor:
-            self._recheck_left_out(plan)
+        if self.data["plan"]:
+            self._recheck_left_out(self.data["plan"])
         await self._save()
 
     def _targets(self, plan, max_spots, revisit):
