@@ -1787,3 +1787,26 @@ async function surveyRequest() { const e = new Error("refused"); e.data = answer
 """
     out = _node(tmp_path, js)
     assert out["counts"] == [1, 0, 0] and out["toasts"] == ["refused"] * 3
+
+
+@pytest.mark.parametrize("action", ["pin", "register"])
+def test_a_pin_or_line_up_on_the_new_map_lets_the_old_one_go(tmp_path, monkeypatch, action):
+    # Set-up on the map the robot switched to starts afresh: nothing of the
+    # old map's pins or holds goes into it.
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        env.hass.states.set(UPSTAIRS_EID, "x", rooms=make_rooms(), friendly_name="Upstairs")
+        await env.ready()
+        assert (await env.post("pin", px=[280, 480]))[0] == 200
+        holds = {"rotation_deg": 2.0, "scale": 1.01}
+        assert (await env.post("register", **holds))[0] == 200
+        env.hass.states.set("select.robo_selected_map", "Upstairs")
+        env.mgr._candidates = None
+        body = {"px": [300, 100]} if action == "pin" else {}
+        status, answer = await env.post(action, **body)
+        assert status == 200, answer
+        stored = env.stored()
+        assert stored["fit"]["rotation_deg"] is None and stored["fit"]["scale"] is None
+        assert len(stored["pins"]) == (1 if action == "pin" else 0)
+    asyncio.run(main())
