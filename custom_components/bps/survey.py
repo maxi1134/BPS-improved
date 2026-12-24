@@ -344,7 +344,7 @@ def robot_on_another_map(hass, vacuum, map_entity, ent_reg=None):
         return None
     on = next((m["entity_id"] for m in vacuum_maps(hass, vacuum, ent_reg) if m["selected"]), None)
     if on:
-        return on
+        return on if on != map_entity else None
     options = (st.attributes or {}).get("options")
     return f"its '{current}' map" if isinstance(options, list) and uid[len(prefix):] in options else None
 
@@ -355,23 +355,37 @@ def vacuum_maps(hass, vacuum, ent_reg=None):
     They sit on another device than the vacuum since HA's 2026 device split,
     so they are matched on unique id (f"{duid_slug}_custom_map_{map name}"),
     and the one whose name is the Roborock "selected map" select's current
-    option is the map the robot is using now."""
+    option is the map the robot is using now. A map renamed in the Roborock
+    app keeps its image's old name until Home Assistant restarts: when the
+    robot's map is the only one of its maps with no image, and one image's
+    name is the only one no longer among them, that image is the one."""
     ent_reg = ent_reg or er.async_get(hass)
     slug = _vacuum_slug(ent_reg, vacuum)
     maps = []
     if slug:
         prefix = f"{slug}_custom_map_"
         select = ent_reg.async_get_entity_id("select", "roborock", f"selected_map_{slug}")
-        current = _state(hass, select)
+        st = hass.states.get(select) if select else None
+        current = None if st is None else st.state
+        known = current not in (None, "unknown", "unavailable")
+        names = {}                      # map name -> its image, disabled ones too (None)
         for entry in _registry_entries(ent_reg):
             uid = str(getattr(entry, "unique_id", "") or "")
             if getattr(entry, "platform", None) != "roborock_custom_map" \
-                    or _domain(entry.entity_id) != "image" or not uid.startswith(prefix) \
-                    or getattr(entry, "disabled_by", None):
+                    or _domain(entry.entity_id) != "image" or not uid.startswith(prefix):
+                continue
+            names[uid[len(prefix):]] = None if getattr(entry, "disabled_by", None) else entry.entity_id
+            if getattr(entry, "disabled_by", None):
                 continue
             maps.append({"entity_id": entry.entity_id, "name": _friendly(hass, entry.entity_id, entry),
-                         "selected": current not in (None, "unknown", "unavailable")
-                         and uid == prefix + current})
+                         "selected": known and uid == prefix + current})
+        options = (st.attributes or {}).get("options") if st is not None else None
+        if known and isinstance(options, list) and not any(m["selected"] for m in maps):
+            no_image = [o for o in options if o not in names]
+            gone = [n for n in names if n not in options]
+            if no_image == [current] and len(gone) == 1 and names[gone[0]]:
+                for m in maps:
+                    m["selected"] = m["entity_id"] == names[gone[0]]
     if not maps and vacuum:
         # Nothing in the registry (no roborock_custom_map entries for this
         # robot): image entities named after the vacuum that carry rooms.
@@ -1344,6 +1358,15 @@ def _normalize_state(raw):
     if isinstance(known, dict):
         state["fit_for"] = {k: known.get(k) if isinstance(known.get(k), str) and known.get(k)
                             else None for k in _PAIR}
+        # The betas wrote it before checking the map and floor were known:
+        # the line-up names its own, and pins with neither name no map.
+        reg = state["registration"] or {}
+        if all(not state["fit_for"][k] or reg.get(k) == state["fit_for"][k] for k in ("map_entity", "floor")):
+            for k in ("map_entity", "floor"):
+                if not state["fit_for"][k] and isinstance(reg.get(k), str) and reg[k]:
+                    state["fit_for"][k] = reg[k]
+        if not (state["fit_for"]["map_entity"] and state["fit_for"]["floor"]):
+            state["pins"] = []
     if isinstance(raw.get("active_run"), str):
         state["active_run"] = raw["active_run"]
     state["schedule"] = _schedule_from(raw.get("schedule"), _default_schedule(), strict=False)
@@ -1901,7 +1924,14 @@ class SurveyManager:
             mm = await link.position()
         except Exception as e:  # noqa: BLE001
             raise SurveyError(f"Couldn't read where the robot is: {e}") from e
-        if self._moved(self.effective_settings()):
+        # The read can take half a minute: a robot that switched maps (or a
+        # pair no longer known) meanwhile was read on another map than the
+        # one checked. Nothing is touched then.
+        now = self.effective_settings(self.candidates(fresh=True))
+        if any(now[k] != settings[k] for k in _PAIR) or self._robot_elsewhere(now):
+            raise SurveyError("The robot's map (or the floor) changed while the robot was read: look "
+                              "again, then add the pin.", look_again=True)
+        if self._moved(now):
             # Taken on the map the robot switched to: its line-up starts
             # afresh, with nothing of the old map's pins or holds.
             self._clear_line_up()

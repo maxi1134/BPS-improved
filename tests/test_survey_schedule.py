@@ -2082,7 +2082,7 @@ const SURVEY_FIT_DEBOUNCE_MS = 400;
 let surveyStatus = {settings: {vacuum: "vacuum.robo", map_entity: "image.m0", floor: "F"}};
 let surveyBusy = "", surveyFitTimer = null, surveyFitShownAt = null, surveyFitError = null;
 let surveyFitSending = false, surveyFitKeep = false, surveyRegError = "", surveyRegFail = null;
-const surveyFitDraft = new Map([["el", {}]]);
+const surveyFitDraft = new Map([["el", {}]]), surveyFitTyping = new Set();
 const surveyRendered = {regTable: "x"};
 const sent = [], noted = [];
 let refuse = null, during = null;
@@ -2233,7 +2233,7 @@ def test_the_typed_holds_pair_lives_as_long_as_the_typed_hold(tmp_path):
     if NODE is None:
         pytest.skip("node not installed")
     js = _fn("surveyFitPairDone") + r"""
-let surveyFitTimer = null, surveyFitSending = false, surveyFitKeep = false, surveyFitShownAt = null;
+const surveyFitTyping = new Set(); let surveyFitTimer = null, surveyFitSending = false, surveyFitKeep = false, surveyFitShownAt = null;
 const surveyFitDraft = new Map();
 const out = [];
 for (const [timer, sending, keep, drafts] of [[null, false, false, 0], [1, false, false, 0],
@@ -2275,7 +2275,7 @@ def test_the_fields_showing_the_stored_holds_let_the_typed_pair_go(tmp_path):
 const rot = {value: "0.9"}, scale = {value: "5"};
 const surveyFitFields = new Map([[rot, {key: "rotation_deg"}], [scale, {key: "scale"}]]);
 const surveyFitLastText = new Map(), surveyFitDraft = new Map([[rot, {}], [scale, {}]]);
-let surveyFitTimer = null, surveyFitSending = false, surveyFitKeep = false;
+const surveyFitTyping = new Set(); let surveyFitTimer = null, surveyFitSending = false, surveyFitKeep = false;
 let surveyFitShownAt = {map_entity: "image.m0"}, surveyFitError = {el: scale, text: "Scale must be..."};
 const document = {activeElement: null};
 function surveyFitText(v) { return v == null ? "" : String(v); }
@@ -2339,9 +2339,10 @@ def test_a_map_renamed_in_the_roborock_app_is_not_another_map(tmp_path, monkeypa
         assert (await env.post("pin", px=[300, 100]))[0] == 200
         status, answer = await env.post("preflight")
         assert not any("The robot is on" in p for p in answer.get("problems") or []), answer
-        # Another map renamed while the robot is on it: that one's elsewhere.
+        # Another map renamed while the robot is on it: that one's elsewhere,
+        # found through its image (the only one whose name is gone).
         await _robot_on(env, "Second", options=["Map 0", "Second"])
-        assert survey.robot_on_another_map(env.hass, VAC, MAP_EID) == "its 'Second' map"
+        assert survey.robot_on_another_map(env.hass, VAC, MAP_EID) == UPSTAIRS_EID
     asyncio.run(main())
 
 
@@ -2509,3 +2510,152 @@ def test_picking_the_line_ups_robot_after_another_robots_map_keeps_it(tmp_path, 
         body = await _robot_on(env, "Map 0")
         assert body["registration"] is not None and _line_up_of(env) == kept
     asyncio.run(main())
+
+
+# --------------------------------------------------------------------------- #
+# Fifteenth round
+# --------------------------------------------------------------------------- #
+def test_a_map_renamed_while_following_the_robot_is_found_through_its_image(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        kept = await _following(env)
+        body = await _robot_on(env, "Ground floor", options=["Ground floor", "Upstairs"])
+        assert body["settings"]["map_entity"] == MAP_EID and body["registration"] is not None
+        assert [m["selected"] for v in body["candidates"]["vacuums"] if v["entity_id"] == VAC
+                for m in v["maps"]] == [True, False]
+        assert survey.robot_on_another_map(env.hass, VAC, MAP_EID) is None
+        status, answer = await env.post("preflight")
+        assert not any("another map" in p or "The robot is on" in p for p in answer.get("problems") or [])
+        assert (await env.post("pin", px=[300, 100]))[0] == 200
+        assert env.stored()["fit_for"]["map_entity"] == MAP_EID
+        # Not sure which (a map with no image besides): nothing picked for it.
+        body = await _robot_on(env, "Ground floor", options=["Ground floor", "Upstairs", "Basement"])
+        assert body["settings"]["map_entity"] is None
+        # The robot on the map with no image: not the renamed one either.
+        body = await _robot_on(env, "Basement", options=["Ground floor", "Upstairs", "Basement"])
+        assert body["settings"]["map_entity"] is None
+        # Nothing let go meanwhile.
+        assert _line_up_of(env)["registration"] is not None
+    asyncio.run(main())
+
+
+def test_a_renamed_maps_image_disabled_is_not_the_robots(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.registry.entities[MAP_EID].disabled_by = "user"
+        env.hass.states.set("select.robo_selected_map", "Ground floor", options=["Ground floor", "Upstairs"])
+        maps = survey.vacuum_maps(env.hass, VAC, env.registry)
+        assert [m["entity_id"] for m in maps] == [UPSTAIRS_EID] and not maps[0]["selected"]
+        # And two images with their names gone: neither.
+        env.registry.entities[MAP_EID].disabled_by = None
+        env.hass.states.set("select.robo_selected_map", "Ground floor", options=["Ground floor", "Second"])
+        assert not any(m["selected"] for m in survey.vacuum_maps(env.hass, VAC, env.registry))
+    asyncio.run(main())
+
+
+def test_a_beta_line_up_record_with_its_map_not_known_takes_the_line_ups(tmp_path):
+    pin = {"mm": [16000.0, 19000.0], "px": [280.0, 480.0]}
+    reg = {"map_entity": MAP_EID, "floor": "F"}
+    state = survey._normalize_state({"fit_for": {"vacuum": VAC, "map_entity": None, "floor": "F"},
+                                     "registration": reg, "pins": [pin]})
+    assert state["fit_for"] == {"vacuum": VAC, "map_entity": MAP_EID, "floor": "F"} and state["pins"] == [pin]
+    state = survey._normalize_state({"fit_for": {"vacuum": VAC, "map_entity": MAP_EID, "floor": None},
+                                     "registration": reg, "pins": [pin]})
+    assert state["fit_for"]["floor"] == "F" and state["pins"] == [pin]
+    # No line-up to say: the pins name no map.
+    state = survey._normalize_state({"fit_for": {"vacuum": VAC, "map_entity": None, "floor": "F"},
+                                     "pins": [pin]})
+    assert state["fit_for"]["map_entity"] is None and state["pins"] == []
+    state = survey._normalize_state({"fit_for": {"vacuum": VAC, "map_entity": MAP_EID, "floor": None},
+                                     "pins": [pin]})
+    assert state["pins"] == []
+    # A line-up for another map doesn't fill it.
+    state = survey._normalize_state({"fit_for": {"vacuum": VAC, "map_entity": UPSTAIRS_EID, "floor": None},
+                                     "registration": reg, "pins": [pin]})
+    assert state["fit_for"]["floor"] is None and state["pins"] == []
+
+
+def test_a_pin_read_while_the_robot_switched_maps_changes_nothing(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        kept = await _following(env)
+        switch = {"to": None}
+        real = env.mgr._make_link
+
+        def make(vacuum, context, entities=None):
+            link = real(vacuum, context, entities)
+            position = link.position
+
+            async def read():
+                mm = await position()
+                if switch["to"]:
+                    env.hass.states.set("select.robo_selected_map", switch["to"], **switch.get("attrs", {}))
+                return mm
+            link.position = read
+            return link
+        env.mgr._make_link = make
+        cases = (("Upstairs", {}), ("unavailable", {}),
+                 ("Basement", {"options": ["Map 0", "Upstairs", "Basement"]}))
+        for to, attrs in cases:
+            env.hass.states.set("select.robo_selected_map", "Map 0")
+            env.mgr._candidates = None
+            switch.update(to=to, attrs=attrs)
+            status, answer = await env.post("pin", px=[300, 100])
+            assert status == 400 and answer.get("look_again"), (to, answer)
+            assert _line_up_of(env) == kept, to
+        # The robot's map unchanged by the read: pinned.
+        env.hass.states.set("select.robo_selected_map", "Map 0")
+        switch.update(to=None)
+        assert (await env.post("pin", px=[300, 100]))[0] == 200
+    asyncio.run(main())
+
+
+def test_a_hold_names_the_pair_shown_when_typing_started(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    fns = ("surveyShown", "surveyFitCommit", "surveyFitTypingStarts", "surveyFitChanged",
+           "surveyFitPairDone", "surveyFitShowStored")
+    js = "".join(_fn(f) for f in fns) + r"""
+const SURVEY_SHOWN_ACTIONS = new Set(["settings", "register", "pin"]);
+const SURVEY_FIT_DEBOUNCE_MS = 400;
+const rot = {value: "0.5"}, scale = {value: ""};
+const surveyFitFields = new Map([[rot, {key: "rotation_deg"}], [scale, {key: "scale"}]]);
+const surveyFitLastText = new Map(), surveyFitDraft = new Map(), surveyFitTyping = new Set();
+let surveyFitTimer = null, surveyFitSending = false, surveyFitKeep = false, surveyFitShownAt = null;
+let surveyFitError = null;
+const document = {activeElement: null};
+function surveyFitText(v) { return v == null ? "" : String(v); }
+function surveyFitFlush() {}
+const m0 = {settings: {vacuum: "vacuum.robo", map_entity: "image.m0", floor: "F"}};
+const up = {settings: {vacuum: "vacuum.robo", map_entity: "image.up", floor: "F"}};
+const out = {};
+let surveyStatus = m0;
+document.activeElement = rot;
+rot.value = "1.2"; surveyFitTypingStarts(rot);            // typing under Map 0
+surveyStatus = up;                                          // a poll shows the switch
+surveyFitShowStored({rotation_deg: null, scale: null});     // the field being typed in is left be
+out.whileTyping = [rot.value, surveyFitShownAt && surveyFitShownAt.map_entity];
+surveyFitChanged(rot);                                      // Enter
+out.committed = surveyFitShownAt && surveyFitShownAt.map_entity;
+clearTimeout(surveyFitTimer); surveyFitTimer = null;
+// Typing given up (left the field, no change): the pair goes with it.
+surveyFitDraft.clear(); surveyFitShownAt = null; surveyStatus = m0;
+surveyFitTypingStarts(scale);
+out.started = surveyFitShownAt && surveyFitShownAt.map_entity;
+surveyFitTyping.delete(scale); document.activeElement = null;
+surveyFitShowStored({rotation_deg: null, scale: null});
+out.leftAlone = surveyFitShownAt;
+// A field shown from the status again isn't being typed in any more.
+surveyFitTyping.add(scale);
+surveyFitShowStored({rotation_deg: null, scale: null});
+out.typingAfter = surveyFitTyping.size;
+console.log(JSON.stringify(out));
+"""
+    out = _node(tmp_path, js)
+    assert out["whileTyping"] == ["1.2", "image.m0"]
+    assert out["committed"] == "image.m0"
+    assert out["started"] == "image.m0" and out["leftAlone"] is None
+    assert out["typingAfter"] == 0

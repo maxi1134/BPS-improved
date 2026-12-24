@@ -6526,6 +6526,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // The robot, map and floor the panel showed when a hold not sent yet was
     // typed: the send names them, not the ones a poll since may show.
     let surveyFitShownAt = null;
+    const surveyFitTyping = new Set();  // fields typed in since their last commit
     let surveyFitSending = false;  // a Line up carrying the typed holds is in flight
     let surveyFitKeep = false;     // the last send failed: keep the fields as typed
     // What a field read when the user last committed it (Enter, leaving it, a
@@ -7356,6 +7357,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             badInput: !!(el.validity && el.validity.badInput),
         });
         surveyFitLastText.set(el, String(el.value || ""));
+        surveyFitTyping.delete(el);
+    }
+    // Typing starts: the hold is for the robot, map and floor shown now, not
+    // the ones a poll may show by the time it's committed.
+    function surveyFitTypingStarts(el) {
+        if (surveyFitShownAt === null) surveyFitShownAt = surveyShown({ action: "register" }).shown || null;
+        surveyFitTyping.add(el);
     }
     // An empty field shows the fitted value as its placeholder, but the
     // browser steps it from 0 (Scale: from its minimum, 0.5): a nudge would
@@ -7431,6 +7439,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             el.value = surveyFitText(held[key]);
             surveyFitLastText.set(el, el.value);
             surveyFitDraft.delete(el);
+            surveyFitTyping.delete(el);
             // It shows the stored hold again: a refusal of it no longer applies.
             if (surveyFitError && surveyFitError.el === el) surveyFitError = null;
         });
@@ -8319,7 +8328,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // The pair a typed hold was typed under goes with the last of it: nothing
     // waiting to go, going, kept after a refusal, or typed and not sent.
     function surveyFitPairDone() {
-        if (surveyFitTimer === null && !surveyFitSending && !surveyFitKeep && !surveyFitDraft.size) {
+        if (surveyFitTimer === null && !surveyFitSending && !surveyFitKeep && !surveyFitDraft.size
+            && !surveyFitTyping.size) {
             surveyFitShownAt = null;
         }
     }
@@ -8335,9 +8345,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (e.key === "Enter") surveyFitChanged(el);
             else if (e.key === "ArrowUp" || e.key === "ArrowDown") surveyFitSeed(el);
         });
-        el.addEventListener("input", (e) => surveyFitStepped(el, e));
-        // Leaving a field shows the stored holds again if nothing of the user's is pending.
-        el.addEventListener("blur", () => renderSurvey());
+        el.addEventListener("input", (e) => { surveyFitTypingStarts(el); surveyFitStepped(el, e); });
+        // Leaving a field shows the stored holds again if nothing of the
+        // user's is pending (a change was committed just before).
+        el.addEventListener("blur", () => { surveyFitTyping.delete(el); renderSurvey(); });
     });
     // The toggle is Scale ×1: on holds the floor's own scale, off lets the
     // rooms fit it again.
