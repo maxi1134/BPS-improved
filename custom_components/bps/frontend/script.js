@@ -6791,6 +6791,23 @@ document.addEventListener('DOMContentLoaded', async () => {
             ctx.strokeStyle = "#ffffff";
             ctx.stroke();
         });
+        // The places switched off, which every plan keeps a metre clear of:
+        // red crosses under the plan, while setting up (an admin's click
+        // forgets one).
+        ((onTab && !active) ? surveyOffPlacesPx(st) : []).forEach(([x, y]) => {
+            const s = 6 / z;
+            ctx.beginPath();
+            ctx.moveTo(x - s, y - s); ctx.lineTo(x + s, y + s);
+            ctx.moveTo(x + s, y - s); ctx.lineTo(x - s, y + s);
+            ctx.lineCap = "round";
+            ctx.lineWidth = 4.5 / z;
+            ctx.strokeStyle = "#ffffff";
+            ctx.stroke();
+            ctx.lineWidth = 2.5 / z;
+            ctx.strokeStyle = "#c92a2a";
+            ctx.stroke();
+            ctx.lineCap = "butt";
+        });
 
         // The plan: the tour from the dock (plan_svg's colours), then the
         // spots on top, numbered in driving order.
@@ -6940,7 +6957,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         ctx.restore();
     }
 
-    // The plan spot under a map click, when clicking one would toggle it:
+    // The plan spot under a map click, when clicking one would toggle it, or
+    // else the place switched off under it ({place: [x, y]}: forget it):
     // survey tab, admin, no run, nothing in flight, on the plan's floor.
     function surveyHitSpot(pos) {
         if (!surveyReady || !surveyStatus || !surveyTabShown() || !pos) return null;
@@ -6952,7 +6970,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             const d = Math.hypot(s.t.px[0] - pos.x, s.t.px[1] - pos.y);
             if (d <= hitR && d < bestD) { best = s; bestD = d; }
         });
-        return best ? best.t.label : null;
+        if (best) return best.t.label;
+        const placeR = 14 / (view.zoom || 1);
+        let place = null, placeD = Infinity;
+        surveyOffPlacesPx(surveyStatus).forEach(p => {
+            const d = Math.hypot(p[0] - pos.x, p[1] - pos.y);
+            if (d <= placeR && d < placeD) { place = p; placeD = d; }
+        });
+        return place ? { place } : null;
     }
     function surveyPinArmed() {
         return !!surveyReady && surveyPinMode && surveyTabShown();
@@ -6964,6 +6989,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!surveyReady || !surveyTabShown()) return false;
         if (surveyPinMode && pos) {
             surveyPlacePin(pos);
+            return true;
+        }
+        if (spotLabel && spotLabel.place) {
+            surveyForgetPlace(spotLabel.place);
             return true;
         }
         if (spotLabel) {
@@ -7534,9 +7563,20 @@ document.addEventListener('DOMContentLoaded', async () => {
             + (cut ? `, except maybe in ${rooms}` : "") + also;
     }
 
+    // The places switched off on the floor in view, as the status gives them.
+    function surveyOffPlacesPx(st) {
+        return st && Array.isArray(st.off_places) ? st.off_places.filter(surveyPt) : [];
+    }
+
     // How many places switched off to show Forget for: admins only.
     function surveyOffPlacesShown(st) {
-        return st && st.is_admin && surveyNum(st.off_places) && st.off_places > 0 ? st.off_places : 0;
+        return st && st.is_admin ? surveyOffPlacesPx(st).length : 0;
+    }
+
+    async function surveyForgetPlace(px) {
+        const ok = await bpsConfirm("Forget this place you switched off? Plans from now on may put a "
+            + "spot here again.", { confirmText: "Forget", danger: true });
+        if (ok) await surveyAction({ action: "forget_places", px });
     }
 
     async function surveyForgetPlacesClick() {
@@ -7551,7 +7591,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     function surveyOffPlacesLine(n) {
         if (!n) return "";
         return `${n} place${n === 1 ? "" : "s"} you switched off ${n === 1 ? "is" : "are"} kept out of `
-            + "every plan on this floor, a metre clear. Forget them to plan there again.";
+            + "every plan on this floor, a metre clear (the crosses on the map). Click one to "
+            + "forget it, or forget them all to plan there again.";
     }
 
     function renderSurveyPlan(st, lock) {
@@ -8282,7 +8323,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         const plan = surveyStatus && surveyStatus.plan;
         if (!plan) return;
         const off = new Set(Array.isArray(plan.disabled) ? plan.disabled : []);
-        surveyAction({ action: "spot", label, enabled: off.has(label) });
+        // Named by the plan shown: one BPS made since is refused, and looked at.
+        surveyAction({ action: "spot", label, enabled: off.has(label), plan: plan.id || null },
+                     { onError: () => pollSurvey() });
     }
 
     // Buttons inside the JS-built survey HTML, from the page's single

@@ -1708,12 +1708,34 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
     # Rooms short of spots or of new ones look for better ones, sharing one
     # budget (what a room doesn't spend goes to the rooms after it).
     cap = max(per_room, 1)
+    # A room the places narrow searches for as many spots as it fits. With
+    # earlier stops, what it gets without them comes first, worked out as a
+    # plan without them would (its own budget): the least it may end with.
+    least = {}
+    if visited:
+        alone = []
+        for r in planned:
+            if r[8]:
+                n = len(r[2])
+                inf, every = [math.inf] * n, [True] * n
+                first = _spread_spots(r[2], inf, every, scale, spacing_m, per_room, 0)
+                least[id(r)] = first
+                if len(first) < cap:
+                    alone.append((r, inf, every, first))
+        budget = [SURVEY_PLAN_BUDGET]
+        for k, (r, inf, every, first) in enumerate(alone):
+            share = [max(budget[0], 0) // (len(alone) - k)]
+            budget[0] -= share[0]
+            least[id(r)] = _best_spots(r[2], inf, every, scale, spacing_m, per_room,
+                                       list(range(len(r[2]))), first, share)[0]
+            budget[0] += share[0]
     hunt = [r for r in planned if (visited or r[8]) and not (len(r[6]) >= cap and all(r[4][i] for i in r[6]))]
     budget = [SURVEY_PLAN_BUDGET]
     for k, r in enumerate(hunt):
         share = [max(budget[0], 0) // (len(hunt) - k)]
         budget[0] -= share[0]
-        r[6], r[7] = _best_spots(r[2], r[3], r[4], scale, spacing_m, per_room, r[5], r[6], share)
+        r[6], r[7] = _best_spots(r[2], r[3], r[4], scale, spacing_m, per_room, r[5], r[6], share,
+                                 least=least.get(id(r)))
         budget[0] += share[0]           # what it left, or less what it overran
     for name, room, cands, near, fresh, _order, chosen, cut, _narrowed in planned:
         for n, i in enumerate(chosen, 1):
@@ -1732,22 +1754,24 @@ def plan_targets(reg, floor_info, rooms, spacing_m=SURVEY_SPACING_M, per_room=SU
     return targets, skipped
 
 
-def _best_spots(cands, near, fresh, scale, spacing_m, per_room, order, chosen, budget):
+def _best_spots(cands, near, fresh, scale, spacing_m, per_room, order, chosen, budget, least=None):
     """A room whose spread from its deepest new spot came up short of spots or
     of new ones. Keep the plan that has, in this order of importance: at
-    least as many spots as the room gets without earlier stops, the most new
-    spots, the most spots, and the farthest from the earlier stops. Tried, out
-    of budget (a one-item list, spent in place): every other first pick with
-    up to half of it (ties: the earlier one), then a search over sets of spots
-    (_more_new_spots). Last, every spot that still isn't new moves to the
-    candidate farthest from the earlier stops that keeps the spacing.
+    least as many spots as the room gets without earlier stops (least, when
+    given: the spots it gets then; else the spread from its deepest
+    candidate), the most new spots, the most spots, and the farthest from the
+    earlier stops. Tried, out of budget (a one-item list, spent in place):
+    every other first pick with up to half of it (ties: the earlier one),
+    least, then a search over sets of spots (_more_new_spots). Last, every
+    spot that still isn't new moves to the candidate farthest from the
+    earlier stops that keeps the spacing.
     Returns (spots, cut): cut when the search ran out of budget before it had
     weighed every set and more new spots could fit than it found (_cells)."""
     n = len(cands)
     cap = max(per_room, 1)
     standard = _spread_spots(cands, [math.inf] * n, [True] * n, scale, spacing_m, per_room, 0)
     budget[0] -= n * cap
-    want = len(standard)
+    want = max(len(standard), len(least or ()))
     fits = min(cap, _cells(cands, range(n), scale, spacing_m))
 
     def score(spots):
@@ -1771,6 +1795,8 @@ def _best_spots(cands, near, fresh, scale, spacing_m, per_room, order, chosen, b
             best, top = alt, got
     if score(standard) > top:
         best, top = standard, score(standard)
+    if least and score(least) > top:
+        best, top = least, score(least)
     cut = False
     if not unbeatable(best):
         more, cut = _more_new_spots(cands, near, fresh, scale, spacing_m, cap, want, top[1:], budget)

@@ -1475,8 +1475,9 @@ class SurveyManager:
             "runs": [self._run_list_item(r) for r in self.data["runs"] if r.get("id") != active_id],
             "robot_calibration": robot_cal.get_robot_calibration(self.hass).view(
                 (reg or {}).get("floor") or settings.get("floor")),
-            "off_places": sum(1 for p in self.data["off_places"]
-                              if p["floor"] == ((reg or {}).get("floor") or settings.get("floor"))),
+            # Where the places switched off are, on the floor in view.
+            "off_places": [list(p["px"]) for p in self.data["off_places"]
+                           if p["floor"] == ((reg or {}).get("floor") or settings.get("floor"))],
             "schedule": {**self.data["schedule"], "last": self.data["schedule_last"],
                          "look_min": SCHEDULE_LOOK_S // 60, "days_max": SCHEDULE_DAYS_MAX,
                          "day": [_hhmm(SCHEDULE_DAY_START_MIN), _hhmm(SCHEDULE_DAY_END_MIN)],
@@ -1864,6 +1865,9 @@ class SurveyManager:
         # plans again with them (new spots on) once a run has driven this one.
         plan["options"] = {"spacing": spacing, "per_room": per_room, "edge_margin": edge_margin,
                            "new_spots": _flag(body, "new_spots")}
+        # Which plan a spot click is about: one made by itself may have
+        # replaced the one the panel shows.
+        plan["id"] = os.urandom(6).hex()
         # Also kept apart: they outlive the plan (a pin or a map switch drops it).
         self.data.update(plan=plan, disabled_spots=off, plan_options=_plan_options(plan["options"]))
         await self._save()
@@ -1917,10 +1921,11 @@ class SurveyManager:
             # Stop or an unload calls it off, as during the panel's Start.
             self._stop_pending = False
             epoch = self._epoch
-            if self._moved(self.effective_settings()):
+            if self.data["registration"] and self._moved(self.effective_settings()):
                 # Set aside, as the panel shows it, not let go: the robot may
                 # switch back to its map by itself, and lining up again on
-                # another one is the user's call.
+                # another one is the user's call. (Nothing lined up: the
+                # Start below says so.)
                 raise SurveyError("Not starting: the robot is on another map than the one lined up "
                                   "(or another robot or floor is chosen): switch it back, or line it "
                                   "up again in the panel.")
@@ -2066,9 +2071,15 @@ class SurveyManager:
         await robot_cal.get_robot_calibration(self.hass).async_set_enabled(enabled)
 
     async def _act_spot(self, body, context):
+        self._refuse_while_running()
         plan = self.data["plan"]
         if not plan:
             raise SurveyError("There is no plan yet.")
+        # The panel names the plan it showed: a click on a plan since replaced
+        # (BPS plans by itself) would switch off a spot nobody saw there.
+        if "plan" in body and body["plan"] != plan.get("id"):
+            raise SurveyError("The plan has changed since the panel showed it: look again, then "
+                              "click the spot.")
         label, enabled = body.get("label"), body.get("enabled")
         if not isinstance(label, str) or label not in {t.get("label") for t in plan.get("targets") or []}:
             raise SurveyError("label must be one of the plan's spots")
@@ -2120,12 +2131,20 @@ class SurveyManager:
             self.data["disabled_spots"] = [s for s in self.data["disabled_spots"] if s not in back]
 
     async def _act_forget_places(self, body, context):
-        """Forget the places switched off on the floor in use: plans from here
-        on may put spots there again, and this plan's spots BPS left out for
-        them go back on. The spots switched off in it stay as they are."""
+        """Forget the places switched off on the floor in use, or only the one
+        at body's px: plans from here on may put spots there again, and this
+        plan's spots BPS left out only for them go back on. The spots
+        switched off in it stay as they are. A place already gone is no
+        error."""
         reg = self.data["registration"] or {}
         floor = reg.get("floor") or self.effective_settings().get("floor")
-        self.data["off_places"] = [p for p in self.data["off_places"] if p["floor"] != floor]
+        one = None
+        if "px" in body:
+            one = _xy(body["px"])
+            if not one:
+                raise SurveyError("px must be a place's [x, y]")
+        self.data["off_places"] = [p for p in self.data["off_places"]
+                                   if p["floor"] != floor or (one is not None and p["px"] != one)]
         if self.data["plan"]:
             self._recheck_left_out(self.data["plan"])
         await self._save()

@@ -749,9 +749,11 @@ and inside the robot's own idea of that room, and orders them into a short
 tour from the dock. They show up on the map, numbered.
 
 Zones know nothing about furniture, so click any spot that sits under a bed,
-a table or a sofa to leave it out. BPS remembers that place: every plan after
-it keeps a metre clear of it, on that floor, until you click the spot back on
-or press **Forget them** under **Plan spots**. A room with nowhere a metre
+a table or a sofa to leave it out. BPS remembers that place, and shows it as a
+small red cross: every plan after it keeps a metre clear of it, on that floor.
+Changed your mind, or moved the sofa? Click the spot back on while it's still
+in the plan, or click the cross later on to forget that one place. **Forget
+them**, under **Plan spots**, forgets them all. A room with nowhere a metre
 clear still gets its spots, left out, and the plan line says how many. Rooms
 too narrow for a spot are listed.
 
@@ -775,8 +777,9 @@ you.
 
 For a before-and-after comparison, don't plan again: start the same plan, and
 the robot goes back to the same spots. Turning **New spots** off gives you the
-standard spots instead: the same ones every time for the same settings, the
-ones your very first plan picked.
+standard spots instead: the same ones every time for the same settings and the
+same crosses. Your very first plan picked them, unless a cross sits near one:
+that room then gets spots a metre clear of it.
 
 #### 5: Drive, one spot first
 

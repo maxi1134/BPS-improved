@@ -1291,6 +1291,34 @@ def test_a_full_room_still_looks_for_more_new_spots():
     assert _gap_m(plan[0], [plan[1]["px"]]) >= 1.5
 
 
+def test_a_room_the_places_narrow_never_gets_fewer_spots_for_earlier_stops():
+    # Narrowed, it fits 2 spots where its plain spread has 1. Earlier stops on
+    # exactly those 2 left one new spot to find: never 1 new over 2 old.
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 266.7, 278.8)}, FLOOR_SCALE)
+    kw = dict(spacing_m=2.0, per_room=3, edge_margin_m=0.75)
+    avoid = [[149.5, 252.9], [244.8, 76.7]]
+    plain, _ = ev.plan_targets(reg, info, rooms, **kw)
+    alone, _ = ev.plan_targets(reg, info, rooms, avoid_px=avoid, **kw)
+    assert len(plain) == 1 and len(alone) == 2
+    after, _ = ev.plan_targets(reg, info, rooms, avoid_px=avoid, visited_px=[t["px"] for t in alone], **kw)
+    assert len(after) >= 2 and not any(t["off_near"] for t in after)
+    assert all(_gap_m(t, avoid) >= 1.0 for t in after)
+
+
+def test_rooms_the_places_narrow_keep_their_count_whatever_the_earlier_stops():
+    import random
+    rng = random.Random(11)
+    for _ in range(40):
+        w, h = rng.uniform(150, 420), rng.uniform(150, 420)
+        reg, rooms, info = _rect_rooms({"Den": (0, 0, w, h)}, FLOOR_SCALE)
+        kw = dict(spacing_m=rng.choice([1.0, 1.5, 2.0]), per_room=rng.choice([2, 3, 4]), edge_margin_m=0.75)
+        avoid = [[rng.uniform(0, w), rng.uniform(0, h)] for _ in range(rng.randint(1, 3))]
+        alone, _ = ev.plan_targets(reg, info, rooms, avoid_px=avoid, **kw)
+        visited = [t["px"] for t in alone] + [[rng.uniform(0, w), rng.uniform(0, h)] for _ in range(rng.randint(0, 3))]
+        after, _ = ev.plan_targets(reg, info, rooms, avoid_px=avoid, visited_px=visited, **kw)
+        assert len(after) >= len(alone), (w, h, kw, avoid, visited)
+
+
 def test_a_place_exactly_a_metre_off_is_clear_of_it():
     # One candidate only (the middle, 0.875 m from the walls): a place a metre
     # off leaves it on, one short of the metre leaves it out.
@@ -1534,13 +1562,13 @@ def test_the_rooms_share_one_search_budget(monkeypatch):
         return run
     rooms_seen = []
 
-    def spy(*a):
+    def spy(*a, **kw):
         share, done = a[-1], Counting.n
         given = share[0]
         monkeypatch.setattr(core, "_spread_spots", counted("_spread_spots"))
         monkeypatch.setattr(core, "_more_new_spots", counted("_more_new_spots"))
         try:
-            out = real["_best_spots"](*a)
+            out = real["_best_spots"](*a, **kw)
         finally:
             monkeypatch.setattr(core, "_spread_spots", real["_spread_spots"])
             monkeypatch.setattr(core, "_more_new_spots", real["_more_new_spots"])
