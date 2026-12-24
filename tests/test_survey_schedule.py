@@ -2605,6 +2605,15 @@ def test_a_pin_read_while_the_robot_switched_maps_changes_nothing(tmp_path, monk
             status, answer = await env.post("pin", px=[300, 100])
             assert status == 400 and answer.get("look_again"), (to, answer)
             assert _line_up_of(env) == kept, to
+        # Map 0 picked by hand: the robot switching meanwhile changes no
+        # setting, but it was read on Upstairs.
+        env.hass.states.set("select.robo_selected_map", "Map 0")
+        env.mgr._candidates = None
+        assert (await env.post("settings", map_entity=MAP_EID))[0] == 200
+        kept = _line_up_of(env)
+        switch.update(to="Upstairs", attrs={})
+        status, answer = await env.post("pin", px=[300, 100])
+        assert status == 400 and answer.get("look_again") and _line_up_of(env) == kept, answer
         # The robot's map unchanged by the read: pinned.
         env.hass.states.set("select.robo_selected_map", "Map 0")
         switch.update(to=None)
@@ -2640,6 +2649,7 @@ surveyFitShowStored({rotation_deg: null, scale: null});     // the field being t
 out.whileTyping = [rot.value, surveyFitShownAt && surveyFitShownAt.map_entity];
 surveyFitChanged(rot);                                      // Enter
 out.committed = surveyFitShownAt && surveyFitShownAt.map_entity;
+out.typingAfterCommit = surveyFitTyping.size;
 clearTimeout(surveyFitTimer); surveyFitTimer = null;
 // Typing given up (left the field, no change): the pair goes with it.
 surveyFitDraft.clear(); surveyFitShownAt = null; surveyStatus = m0;
@@ -2656,6 +2666,6 @@ console.log(JSON.stringify(out));
 """
     out = _node(tmp_path, js)
     assert out["whileTyping"] == ["1.2", "image.m0"]
-    assert out["committed"] == "image.m0"
+    assert out["committed"] == "image.m0" and out["typingAfterCommit"] == 0
     assert out["started"] == "image.m0" and out["leftAlone"] is None
     assert out["typingAfter"] == 0

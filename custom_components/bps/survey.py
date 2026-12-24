@@ -368,22 +368,24 @@ def vacuum_maps(hass, vacuum, ent_reg=None):
         st = hass.states.get(select) if select else None
         current = None if st is None else st.state
         known = current not in (None, "unknown", "unavailable")
-        names = {}                      # map name -> its image, disabled ones too (None)
+        names = {}                      # map name -> its image, disabled ones too
         for entry in _registry_entries(ent_reg):
             uid = str(getattr(entry, "unique_id", "") or "")
             if getattr(entry, "platform", None) != "roborock_custom_map" \
                     or _domain(entry.entity_id) != "image" or not uid.startswith(prefix):
                 continue
-            names[uid[len(prefix):]] = None if getattr(entry, "disabled_by", None) else entry.entity_id
+            names[uid[len(prefix):]] = entry.entity_id
             if getattr(entry, "disabled_by", None):
                 continue
             maps.append({"entity_id": entry.entity_id, "name": _friendly(hass, entry.entity_id, entry),
                          "selected": known and uid == prefix + current})
         options = (st.attributes or {}).get("options") if st is not None else None
-        if known and isinstance(options, list) and not any(m["selected"] for m in maps):
+        if isinstance(options, list):
+            # (The robot's map having no image, none was selected above; a
+            # disabled image isn't listed, so then none is.)
             no_image = [o for o in options if o not in names]
             gone = [n for n in names if n not in options]
-            if no_image == [current] and len(gone) == 1 and names[gone[0]]:
+            if no_image == [current] and len(gone) == 1:
                 for m in maps:
                     m["selected"] = m["entity_id"] == names[gone[0]]
     if not maps and vacuum:
