@@ -7041,9 +7041,22 @@ document.addEventListener('DOMContentLoaded', async () => {
     // behind. Any answer shaped like a status replaces the shown one;
     // preflight's {ok, problems, notes} goes back to the caller. A refusal's
     // JSON body rides on the error as e.data (surveyRequest).
+    // The set-up actions name the robot, map and floor the panel showed: one
+    // changed since (the robot switched maps by itself) is refused, to look
+    // again, rather than taken as meant for the new one.
+    const SURVEY_SHOWN_ACTIONS = new Set(["settings", "register", "pin"]);
+    function surveyShown(body) {
+        const s = surveyStatus && surveyStatus.settings;
+        if (!SURVEY_SHOWN_ACTIONS.has(body.action) || !s || "shown" in body) return body;
+        return Object.assign({}, body, {
+            shown: { vacuum: s.vacuum || null, map_entity: s.map_entity || null, floor: s.floor || null },
+        });
+    }
+
     async function surveyAction(body, opts = {}) {
         const stop = body.action === "stop";
         if (stop ? surveyStopping : surveyBusy) return null;
+        body = surveyShown(body);
         if (stop) surveyStopping = true;
         else surveyBusy = body.action;
         renderSurvey();
@@ -7053,9 +7066,11 @@ document.addEventListener('DOMContentLoaded', async () => {
             return data;
         } catch (e) {
             if (opts.onError) opts.onError(e);
-            // Refused for a line-up since set aside: show it gone now, not
-            // at the next poll, so the buttons on it go grey.
-            if (e && e.data && e.data.set_aside) pollSurvey();
+            // Refused for what the panel showed (a line-up since set aside, a
+            // robot or map since changed): look again now, not at the next
+            // poll, so the buttons on it go grey. An onError that polls
+            // anyway says so (surveyToggleSpot's).
+            if (e && e.data && e.data.look_again && !opts.polls) pollSurvey();
             bpsToast(e.message);
             return null;
         } finally {
@@ -8351,7 +8366,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         // Named by the plan shown: one BPS made since is refused, and looked at.
         surveyAction({ action: "spot", label, enabled: off.has(label),
                        plan: shownPlan === undefined ? (plan.id || null) : shownPlan },
-                     { onError: () => pollSurvey() });
+                     { onError: () => pollSurvey(), polls: true });
     }
 
     // Buttons inside the JS-built survey HTML, from the page's single

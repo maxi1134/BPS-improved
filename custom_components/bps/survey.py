@@ -1092,9 +1092,14 @@ _FIT_HOLDS = (("rotation_deg", core.held_rotation_deg), ("scale", core.held_scal
 # floor, holds an angle and a size between the two, and the line-up and the
 # plan are made of them. fit_for in the state is the pair they were made for.
 _PAIR = ("vacuum", "map_entity", "floor")
-# The set-up actions, which first let go of a line-up made for another pair
-# (SurveyManager._moved). Not Stop, Home and the run list's: they don't use it.
-_LINE_UP_ACTIONS = ("settings", "register", "pin")
+# What a line-up for one pair is made of (SurveyManager._clear_line_up).
+_LINE_UP_KEYS = ("registration", "plan", "pins", "disabled_spots", "fit", "fit_for")
+# The set-up actions, which may make a line-up for another pair than the one
+# kept (SurveyManager._moved): a new pick (settings), a pin taken on the map
+# the robot is on now, a Line up there. Each lets go of the one set aside only
+# once its own checks pass. The panel names the pair it showed (body
+# "shown"): one since changed is refused, to look again first.
+_SHOWN_ACTIONS = ("settings", "register", "pin")
 # Actions on what the panel showed of a line-up since set aside (the status
 # shows it gone), none of which can do anything without it: refused, and
 # it's kept for the robot coming back to it.
@@ -1574,15 +1579,20 @@ class SurveyManager:
             # Never queued behind a slow action: a stop has to land now.
             return await handler(body, context)
         async with self._lock:
-            if action in _SET_ASIDE_ACTIONS and self._moved(self.effective_settings()):
-                # set_aside: the panel looks again (it showed the line-up).
-                raise SurveyError("The robot is on another map than the one lined up (or another robot "
-                                  "or floor is chosen): look again, then switch it back or line it up.",
-                                  set_aside=True)
-            if action in _LINE_UP_ACTIONS and self._moved(self.effective_settings()):
-                # The status already shows it gone; nothing uses it from here.
-                self._clear_line_up()
-                await self._save()
+            if action in _SET_ASIDE_ACTIONS or action in _SHOWN_ACTIONS:
+                # Read now, not from the status's cache: the robot may have
+                # switched maps since (and the handlers act on this pair).
+                settings = self.effective_settings(self.candidates(fresh=True))
+                if action in _SET_ASIDE_ACTIONS and self._moved(settings):
+                    # look_again: the panel looks again (it showed the line-up).
+                    raise SurveyError("The robot is on another map than the one lined up (or another "
+                                      "robot or floor is chosen): look again, then switch it back or "
+                                      "line it up.", look_again=True)
+                shown = body.get("shown")
+                if action in _SHOWN_ACTIONS and isinstance(shown, dict) and any(
+                        shown.get(k) and settings.get(k) and shown[k] != settings[k] for k in _PAIR):
+                    raise SurveyError("The robot, its map or the floor has changed since the panel "
+                                      "showed it: look again.", look_again=True)
             return await handler(body, context)
 
     def _refuse_while_running(self):
@@ -1602,7 +1612,8 @@ class SurveyManager:
         return any(was.get(k) and settings.get(k) and was[k] != settings[k] for k in _PAIR)
 
     def _clear_line_up(self):
-        """Let go of everything made for one robot, map and floor (see _PAIR)."""
+        """Let go of everything made for one robot, map and floor (see _PAIR,
+        _LINE_UP_KEYS)."""
         # Not the places switched off: floor-plan pixels, whichever robot map.
         self.data.update(registration=None, plan=None, pins=[], disabled_spots=[],
                          fit=_empty_fit(), fit_for=None)
@@ -1647,10 +1658,14 @@ class SurveyManager:
             raise SurveyError(f"There is no floor named '{new['floor']}' in the BPS layout")
         self.data["settings"] = new
         after = self.effective_settings(cand)
-        if any(before[k] != after[k] for k in _PAIR):
+        was = self.data["fit_for"]
+        changed = [k for k in _PAIR if before[k] != after[k]]
+        if changed and (not was or any(was.get(k) and after[k] and was[k] != after[k] for k in changed)):
             # Pins are robot mm on that map and px on that floor, and the
             # registration and the plan are made of them: none of it carries
-            # over. Nor does a rotation or scale held for the old pair.
+            # over. Nor does a rotation or scale held for the old pair. A
+            # pick of the pair they were made for (one not known just now, or
+            # the map the robot left) keeps them, as does any other pick.
             self._clear_line_up()
         await self._save()
 
@@ -1659,8 +1674,20 @@ class SurveyManager:
         number holds it, null lets the rooms decide, absent keeps what's
         held), or the older fix_scale flag. All checked before any is kept."""
         self._refuse_while_running()
-        aliases = _aliases(body.get("aliases")) if "aliases" in body else self.data["aliases"]
-        fit = self._fit_holds(body)
+        kept = None
+        if self._moved(self.effective_settings()):
+            # A Line up on the map the robot switched to starts afresh, with
+            # nothing of the old map's pins or holds; refused, it changes
+            # nothing of the old one, kept for the robot coming back to it.
+            kept = {k: copy.deepcopy(self.data[k]) for k in _LINE_UP_KEYS}
+            self._clear_line_up()
+        try:
+            aliases = _aliases(body.get("aliases")) if "aliases" in body else self.data["aliases"]
+            fit = self._fit_holds(body)
+        except SurveyError:
+            if kept is not None:
+                self.data.update(kept)
+            raise
         held_before = self.data["fit"]
         self.data["aliases"], self.data["fit"] = aliases, fit
         try:
@@ -1670,7 +1697,9 @@ class SurveyManager:
             # made without the holds now kept (or one the rooms can't take at
             # these holds at all) goes, and the plan made through it: Plan and
             # Start must not go ahead on a line-up the holds no longer describe.
-            if isinstance(e, _HoldNoFit) or fit != held_before:
+            if kept is not None:
+                self.data.update(kept)   # the aliases stay as typed
+            elif isinstance(e, _HoldNoFit) or fit != held_before:
                 self._drop_fit(e)
             await self._save()
             raise
@@ -1774,6 +1803,10 @@ class SurveyManager:
             mm = await link.position()
         except Exception as e:  # noqa: BLE001
             raise SurveyError(f"Couldn't read where the robot is: {e}") from e
+        if self._moved(self.effective_settings()):
+            # Taken on the map the robot switched to: its line-up starts
+            # afresh, with nothing of the old map's pins or holds.
+            self._clear_line_up()
         self.data["pins"].append({"mm": [mm[0], mm[1]], "px": px})
         await self._reregister()
 
@@ -1930,7 +1963,7 @@ class SurveyManager:
             # Stop or an unload calls it off, as during the panel's Start.
             self._stop_pending = False
             epoch = self._epoch
-            if self.data["registration"] and self._moved(self.effective_settings()):
+            if self.data["registration"] and self._moved(self.effective_settings(self.candidates(fresh=True))):
                 # Set aside, as the panel shows it, not let go: the robot may
                 # switch back to its map by itself, and lining up again on
                 # another one is the user's call. (Nothing lined up: the

@@ -918,14 +918,13 @@ def test_a_robot_that_switches_maps_by_itself_leaves_the_old_maps_line_up_behind
         assert body["fit"] == holds and body["pins"] and body["registration"]["map_entity"] == MAP_EID
 
         await robot_on("Upstairs")
-        # Any set-up action lets go of it for good: here, another tag.
+        # A pick that makes no line-up for another pair (another tag) keeps it.
         status, body = await env.post("settings", tracker="phone")
         assert status == 200 and body["fit"] == NO_HOLDS and body["pins"] == [], body
         assert body["registration"] is None and body["plan"] is None
-        stored = env.stored()
-        assert (stored["fit"], stored["pins"], stored["registration"], stored["plan"]) == (
-            NO_HOLDS, [], None, None)
-        # A Line up there fits Upstairs alone, with nothing of Map 0's.
+        assert env.stored()["fit"] == holds and env.stored()["pins"] and env.stored()["registration"]
+        # A Line up there lets go of it for good, and fits Upstairs alone,
+        # with nothing of Map 0's.
         status, body = await env.post("register")
         reg = body["registration"]
         assert status == 200 and reg["map_entity"] == UPSTAIRS_EID, body
