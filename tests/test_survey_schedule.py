@@ -1281,6 +1281,10 @@ def test_the_planner_and_the_switch_agree_at_the_metre(tmp_path, monkeypatch):
             got, _ = survey.core.plan_targets(reg, floor, rooms, 1.0, 4, 0.5, avoid_px=avoid)
             assert got and all(t["off_near"] is (not t["new"]) for t in got), scale
             assert all(t["near_m"] is None for t in got)
+            # Kept away from as earlier stops are: the same spots, searched as hard.
+            as_stops, _ = survey.core.plan_targets(reg, floor, rooms, 1.0, 4, 0.5, visited_px=avoid)
+            assert [t["px"] for t in got] == [t["px"] for t in as_stops], scale
+            assert [t["new"] for t in got] == [t["new"] for t in as_stops]
             # With earlier stops: near_m and new for the rest go by them alone.
             got, _ = survey.core.plan_targets(reg, floor, rooms, 1.0, 4, 0.5, visited_px=earlier,
                                               avoid_px=avoid)
