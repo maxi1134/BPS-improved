@@ -2677,6 +2677,12 @@ def test_a_disabled_image_of_the_robots_map_says_enable_it(tmp_path, monkeypatch
             assert status == 400 and answer["error"].startswith(
                 "BPS's image of the robot's map 'Map 0' is disabled in Home Assistant: enable it"), answer
         env.registry.entities[MAP_EID].disabled_by = None
+        await _robot_on(env, "Map 0", options=["Map 0", "Upstairs", "Basement"])
+        assert not survey.robot_map_image_disabled(env.hass, VAC) and not survey.robot_map_without_image(env.hass, VAC)
+        # Only the map integration's images count: another entity with
+        # their unique-id shape isn't an image of 'Cellar'.
+        stray = _entry("sensor.robo_cellar_size", "other", f"{survey_slug(env)}_custom_map_Cellar")
+        env.registry.entities[stray.entity_id] = stray
         await _robot_on(env, "Cellar", options=["Map 0", "Upstairs", "Basement", "Cellar"])
         assert not survey.robot_map_image_disabled(env.hass, VAC)
         assert survey.maps_without_image(env.hass, VAC) == ["Cellar"]

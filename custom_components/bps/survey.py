@@ -375,9 +375,9 @@ def robot_map_without_image(hass, vacuum, ent_reg=None):
     image of it (none, or disabled): a map new or renamed in the Roborock
     app, until Home Assistant restarts. Else None."""
     maps = _robot_maps(hass, vacuum, ent_reg or er.async_get(hass))
-    if maps is None or maps[1] is None:
+    if maps is None:
         return None
-    entry = maps[3].get(maps[1])
+    entry = maps[3].get(maps[1])       # (None when the select isn't known)
     return maps[1] if entry is None or getattr(entry, "disabled_by", None) else None
 
 
