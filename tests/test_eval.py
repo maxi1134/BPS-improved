@@ -1291,6 +1291,19 @@ def test_a_full_room_still_looks_for_more_new_spots():
     assert _gap_m(plan[0], [plan[1]["px"]]) >= 1.5
 
 
+def test_places_kept_away_from_are_searched_for_as_earlier_stops_are():
+    # The room above with its first standard spot switched off instead of
+    # driven: no earlier stops, and the search still finds the other start.
+    reg, rooms, info = _rect_rooms({"Den": (0, 0, 240, 320)}, FLOOR_SCALE)
+    kw = dict(spacing_m=1.5, per_room=2, edge_margin_m=0.75)
+    standard, _ = ev.plan_targets(reg, info, rooms, **kw)
+    as_stops, _ = ev.plan_targets(reg, info, rooms, visited_px=[standard[0]["px"]], **kw)
+    avoided, _ = ev.plan_targets(reg, info, rooms, avoid_px=[standard[0]["px"]], **kw)
+    assert [t["px"] for t in avoided] == [t["px"] for t in as_stops]
+    assert len(avoided) == 2 and not any(t["off_near"] for t in avoided)
+    assert all(t["new"] and t["near_m"] is None for t in avoided)
+
+
 @pytest.mark.parametrize("per_room,spots", [(2, 2), (3, 3), (5, 4)])
 def test_a_room_short_of_spots_fills_up_with_new_ones(per_room, spots):
     # 3.8 m square: from its deepest spot nothing is 1.5 m away, so it plans
