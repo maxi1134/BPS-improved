@@ -933,8 +933,23 @@ def test_a_robot_whose_only_map_is_found_by_name_keeps_it_as_its_map(tmp_path, m
         env.hass.states.set("select.robo_selected_map", "Ground", options=["Ground"])
         env.mgr._candidates = None
         assert survey.robot_map_without_image(env.hass, VAC) == "Ground"
+        assert not survey.robot_has_map_images(env.hass, VAC)
         status, answer = await env.post("register")
-        assert status == 400 and answer["error"].startswith("BPS has no image of the robot's map 'Ground'"), answer
+        assert status == 400 and answer["error"].startswith(
+            "BPS has no image of the robot's map 'Ground': map images with rooms come from the Roborock "
+            "Custom Map integration"), answer
+        # Another robot named after this one (vacuum.robo_s8): its map
+        # image starts with image.robo_ too, and isn't this robot's.
+        from test_survey import _entry
+        other = _entry("image.robo_s8_map_0_custom", "roborock_custom_map", "s8slug_custom_map_Map 0")
+        env.registry.entities[other.entity_id] = other
+        env.hass.states.set(other.entity_id, "x", rooms=make_rooms())
+        env.mgr._candidates = None
+        assert survey.vacuum_maps(env.hass, VAC) == []
+        status, body = await env.get()
+        assert body["settings"]["map_entity"] is None, body["settings"]
+        status, answer = await env.post("register")
+        assert status == 400 and "Roborock Custom Map" in answer["error"], answer
     asyncio.run(main())
 
 

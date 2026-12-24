@@ -390,6 +390,13 @@ def robot_map_image_disabled(hass, vacuum, ent_reg=None):
     return bool(entry is not None and getattr(entry, "disabled_by", None))
 
 
+def robot_has_map_images(hass, vacuum, ent_reg=None):
+    """Whether the map integration made any image of the robot's maps
+    (enabled or not)."""
+    maps = _robot_maps(hass, vacuum, ent_reg or er.async_get(hass))
+    return bool(maps and maps[3])
+
+
 def maps_without_image(hass, vacuum, ent_reg=None):
     """The robot's maps (the select's options) BPS has no image entity of at
     all: made or renamed in the Roborock app since Home Assistant started."""
@@ -435,9 +442,12 @@ def vacuum_maps(hass, vacuum, ent_reg=None):
     if not maps and vacuum:
         # Nothing in the registry (no roborock_custom_map entries for this
         # robot): image entities named after the vacuum that carry rooms.
+        # Not another robot's map image (its unique id names its robot):
+        # vacuum.robo_2's images start with image.robo_ too.
         oid = vacuum.split(".", 1)[-1]
         for st in hass.states.async_all("image"):
-            if st.entity_id.startswith(f"image.{oid}_") and "rooms" in st.attributes:
+            if st.entity_id.startswith(f"image.{oid}_") and "rooms" in st.attributes \
+                    and getattr(ent_reg.async_get(st.entity_id), "platform", None) != "roborock_custom_map":
                 maps.append({"entity_id": st.entity_id, "name": _friendly(hass, st.entity_id),
                              "selected": False})
     return sorted(maps, key=lambda m: m["entity_id"])
@@ -1807,6 +1817,10 @@ class SurveyManager:
         if name and robot_map_image_disabled(self.hass, settings.get("vacuum")):
             return (f"BPS's image of the robot's map '{name}' is disabled in Home Assistant: enable it, "
                     "or switch the robot to a map BPS has.")
+        if name and not robot_has_map_images(self.hass, settings.get("vacuum")):
+            return (f"BPS has no image of the robot's map '{name}': map images with rooms come from the "
+                    "Roborock Custom Map integration. Install it if it isn't, and restart Home Assistant "
+                    "(a map made in the Roborock app gets its image then), then pick it.")
         if name:
             return (f"BPS has no image of the robot's map '{name}' (a map made or renamed in the "
                     "Roborock app gets one when Home Assistant restarts): switch the robot to a map BPS "
