@@ -1590,7 +1590,10 @@ class SurveyManager:
                                       "line it up.", look_again=True)
                 shown = body.get("shown")
                 if action in _SHOWN_ACTIONS and isinstance(shown, dict) and any(
-                        shown.get(k) and settings.get(k) and shown[k] != settings[k] for k in _PAIR):
+                        settings.get(k) and (shown[k] != settings[k] if shown.get(k) else self._moved(settings))
+                        for k in _PAIR):
+                    # Another value than shown, or one it showed unknown that
+                    # now sets the line-up it showed aside.
                     raise SurveyError("The robot, its map or the floor has changed since the panel "
                                       "showed it: look again.", look_again=True)
             return await handler(body, context)
@@ -1610,6 +1613,24 @@ class SurveyManager:
         if not was or self.active:
             return False
         return any(was.get(k) and settings.get(k) and was[k] != settings[k] for k in _PAIR)
+
+    def _robot_elsewhere(self, settings):
+        """The map the robot says it's using, when that's known and another
+        than settings' (one picked in the panel while the robot is on
+        another): its pins, its dock and a run would be read in the other
+        map's millimetres. Else None. The candidates as last read."""
+        if not settings.get("vacuum") or not settings.get("map_entity"):
+            return None
+        vac = next((v for v in self.candidates()["vacuums"] if v["entity_id"] == settings["vacuum"]), None)
+        on = [m["entity_id"] for m in (vac or {}).get("maps") or [] if m.get("selected")]
+        return on[0] if on and on[0] != settings["map_entity"] else None
+
+    def _elsewhere_text(self, settings):
+        on = self._robot_elsewhere(settings)
+        if on is None:
+            return None
+        return (f"The robot is on {on}, not on {settings['map_entity']}, the map picked here: switch "
+                "the robot to that map first (or pick the one it's on).")
 
     def _clear_line_up(self):
         """Let go of everything made for one robot, map and floor (see _PAIR,
@@ -1660,12 +1681,14 @@ class SurveyManager:
         after = self.effective_settings(cand)
         was = self.data["fit_for"]
         changed = [k for k in _PAIR if before[k] != after[k]]
-        if changed and (not was or any(was.get(k) and after[k] and was[k] != after[k] for k in changed)):
+        if changed and (not was or any(after[k] and was.get(k) != after[k] for k in changed)):
             # Pins are robot mm on that map and px on that floor, and the
             # registration and the plan are made of them: none of it carries
             # over. Nor does a rotation or scale held for the old pair. A
             # pick of the pair they were made for (one not known just now, or
-            # the map the robot left) keeps them, as does any other pick.
+            # the map the robot left: runs and pins then wait for the robot
+            # to be on it, _robot_elsewhere) keeps them, as does a pick of
+            # nothing (not known), or of a tag.
             self._clear_line_up()
         await self._save()
 
@@ -1684,7 +1707,7 @@ class SurveyManager:
         try:
             aliases = _aliases(body.get("aliases")) if "aliases" in body else self.data["aliases"]
             fit = self._fit_holds(body)
-        except SurveyError:
+        except BaseException:
             if kept is not None:
                 self.data.update(kept)
             raise
@@ -1702,6 +1725,12 @@ class SurveyManager:
             elif isinstance(e, _HoldNoFit) or fit != held_before:
                 self._drop_fit(e)
             await self._save()
+            raise
+        except BaseException:
+            # Not a refusal (a bug, a cancelled request): nothing saved, and
+            # the old line-up back in place of the cleared one.
+            if kept is not None:
+                self.data.update(kept)
             raise
 
     def _fit_holds(self, body):
@@ -1725,12 +1754,15 @@ class SurveyManager:
     async def _register(self):
         settings = self.effective_settings()
         floor, map_entity = settings["floor"], settings["map_entity"]
-        # The pins and holds, and this fit, are for this pair (see _moved).
-        self.data["fit_for"] = {k: settings[k] for k in _PAIR}
         if not map_entity:
             raise SurveyError("Pick the robot's map first.")
         if not floor:
             raise SurveyError("Pick the floor first.")
+        # The pins and holds, and this fit, are for this pair (see _moved).
+        # Written once the map and floor are known: a value not known just
+        # now never hides the one they were made for.
+        was = self.data["fit_for"] or {}
+        self.data["fit_for"] = {k: settings[k] or was.get(k) for k in _PAIR}
         info = core.layout_snapshot(_layout(self.hass))["floors"].get(floor)
         if info is None:
             raise SurveyError(f"There is no floor named '{floor}' in the BPS layout.")
@@ -1791,9 +1823,13 @@ class SurveyManager:
         px = _xy(body.get("px"))
         if px is None:
             raise SurveyError("px must be [x, y] on the floor plan")
-        vacuum = self.effective_settings()["vacuum"]
+        settings = self.effective_settings()
+        vacuum = settings["vacuum"]
         if not vacuum:
             raise SurveyError("Pick the robot vacuum first.")
+        elsewhere = self._elsewhere_text(settings)
+        if elsewhere:
+            raise SurveyError(elsewhere)
         link = self._make_link(vacuum, context)
         status = await link.state("status")
         if core._classify(status) not in ("stopped", "docked"):
@@ -1874,8 +1910,11 @@ class SurveyManager:
             dock_mm = await read_dock()
         else:
             dock_mm = None
-            vacuum = self.effective_settings()["vacuum"]
-            if vacuum:
+            settings = self.effective_settings()
+            vacuum = settings["vacuum"]
+            # On another map than the one picked, its dock reads in that
+            # map's millimetres: the tour is ordered from the first spot.
+            if vacuum and not self._robot_elsewhere(settings):
                 # The tour starts at the dock when the robot is on it; otherwise
                 # it is ordered from the first spot, as the CLI does without --robot.
                 link = self._make_link(vacuum, context)
@@ -1992,6 +2031,9 @@ class SurveyManager:
     async def _dock_for_plan(self, vacuum, context):
         """Where the docked robot is, in its millimetres, or SurveyError in
         preflight's words when it isn't on its dock or can't be read."""
+        elsewhere = self._elsewhere_text(self.effective_settings())
+        if elsewhere:
+            raise SurveyError(f"Not starting: {elsewhere}", problems=[elsewhere])
         link = self._make_link(vacuum, context)
         problem = core.robot_dock_problem(await link.state("status"), link.entities["status"])
         if problem:
@@ -2240,6 +2282,9 @@ class SurveyManager:
             problems.append(f"The map was lined up for {reg.get('map_entity')} on floor "
                             f"'{reg.get('floor')}', but another map or floor is picked now: line it "
                             "up again.")
+        elsewhere = self._elsewhere_text(settings)
+        if elsewhere:
+            problems.append(elsewhere)
         snap = core.layout_snapshot(_layout(self.hass))
         if reg.get("floor") not in snap["floors"]:
             problems.append(f"Floor '{reg.get('floor')}' is gone from the BPS layout.")

@@ -1881,9 +1881,29 @@ def test_picking_the_pair_a_line_up_was_made_for_keeps_it(tmp_path, monkeypatch)
         env = Env(tmp_path, monkeypatch)
         kept = await _lined_up_then_switched(env)
         line_up = lambda: {k: env.stored()[k] for k in survey._LINE_UP_KEYS}
-        # The map the robot left, picked in the panel: back, as it was.
+        # The map the robot left, picked in the panel: back, as it was. The
+        # robot is still on Upstairs, though: no pin, plan from its dock or
+        # run goes by Map 0 until it's on Map 0.
         status, body = await env.post("settings", map_entity=MAP_EID)
         assert status == 200 and body["registration"] and body["plan"] and body["pins"]
+        assert line_up() == kept
+        elsewhere = f"The robot is on {UPSTAIRS_EID}, not on {MAP_EID}, the map picked here"
+        status, answer = await env.post("pin", px=[300, 100])
+        assert status == 400 and answer["error"].startswith(elsewhere), answer
+        status, answer = await env.post("preflight")
+        assert any(p.startswith(elsewhere) for p in answer["problems"]), answer
+        status, answer = await env.post("start", max_spots=1)
+        assert status == 400 and elsewhere in answer["error"]
+        env.mgr.data["plan"]["created"] -= 10
+        env.mgr.data["runs"] = [{"started": env.mgr.data["plan"]["created"] + 1, "counts": {"kept": 1}}]
+        with pytest.raises(survey.SurveyError) as err:
+            await env.mgr.async_start_unattended({}, survey.Context(user_id=None), "schedule")
+        assert elsewhere in str(err.value)
+        env.mgr.data["runs"] = []
+        env.mgr.data["plan"] = copy.deepcopy(kept["plan"])
+        status, body = await env.post("plan")           # ordered from its first spot, no dock read
+        assert status == 200 and env.stored()["plan"]["dock_mm"] is None, body
+        env.mgr.data["plan"] = copy.deepcopy(kept["plan"])
         assert line_up() == kept
         # The robot's map not known just now (its select unavailable): back
         # to following it shows the line-up still, and a pick of that map
@@ -1903,17 +1923,35 @@ def test_picking_the_pair_a_line_up_was_made_for_keeps_it(tmp_path, monkeypatch)
                                         tracker="phone")
         assert status == 200 and line_up() == kept, answer
         status, body = await env.post("settings", map_entity=MAP_EID)
-        # A line-up whose map isn't known (a store from before it said) is
-        # for no other map than any pick: kept.
-        env.mgr.data["fit_for"]["map_entity"] = None
-        status, answer = await env.post("settings", map_entity=UPSTAIRS_EID)
-        assert status == 200 and env.stored()["registration"] and env.stored()["pins"], answer
-        env.mgr.data["fit_for"]["map_entity"] = MAP_EID
-        status, body = await env.post("settings", map_entity=MAP_EID)
-        assert status == 200 and body["registration"]
         # Another map picked lets go of it.
         status, body = await env.post("settings", map_entity=UPSTAIRS_EID)
         assert status == 200 and body["registration"] is None and env.stored()["pins"] == []
+
+
+def test_a_line_up_value_not_known_is_another_than_any_pick(tmp_path, monkeypatch):
+    # A refused Line up while the map isn't known keeps the map the line-up
+    # was made for; and a line-up whose robot isn't known (a store from
+    # before fit_for) goes with a pick of a robot, map or floor.
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        env.hass.states.set(UPSTAIRS_EID, "x", rooms=make_rooms(), friendly_name="Upstairs")
+        await env.ready()
+        assert (await env.post("pin", px=[280, 480]))[0] == 200
+        assert (await env.post("register", rotation_deg=0.5))[0] == 200
+        env.hass.states.set("select.robo_selected_map", "unavailable")
+        env.mgr._candidates = None
+        status, answer = await env.post("register")
+        assert status == 400 and answer["error"] == "Pick the robot's map first."
+        assert env.stored()["fit_for"]["map_entity"] == MAP_EID
+        env.hass.states.set("select.robo_selected_map", "Upstairs")
+        env.mgr._candidates = None
+        status, body = await env.get()
+        assert body["registration"] is None and body["pins"] == []       # set aside, not hidden
+        env.mgr.data["fit_for"]["map_entity"] = None                    # not known
+        status, body = await env.post("settings", map_entity=MAP_EID)    # even the one it was for
+        assert status == 200 and env.stored()["registration"] is None and env.stored()["pins"] == []
+    asyncio.run(main())
     asyncio.run(main())
 
 
@@ -1950,10 +1988,13 @@ def test_a_set_up_action_from_a_panel_showing_another_pair_looks_again(tmp_path,
             assert status == 400 and answer.get("look_again") is True, (action, answer)
             assert "has changed since the panel showed it" in answer["error"]
             assert line_up() == kept, action
-        # A value the panel didn't know (None) is no change; junk isn't a pair.
+        # A value the panel didn't know (None) that now sets the line-up it
+        # showed aside: refused too. Junk isn't a pair.
         status, answer = await env.post("settings", shown={"map_entity": None}, tracker="phone")
-        assert status == 200 and line_up() == kept
+        assert status == 400 and answer.get("look_again") is True and line_up() == kept
         assert (await env.post("settings", shown="junk", tracker="phone"))[0] == 200
+        for junk in ([1], 5, {"map_entity": [1]}, {"map_entity": {"a": 1}}):
+            assert (await env.post("settings", shown=junk, tracker="phone"))[0] in (200, 400), junk
         # Shown as it is now: a pin on the new map lets the old one go, and
         # starts afresh, with no hold.
         now = {"vacuum": VAC, "map_entity": UPSTAIRS_EID, "floor": "F"}
@@ -1986,3 +2027,88 @@ console.log(JSON.stringify(out));
         {"action": "register", "shown": "kept"},
         {"action": "settings", "floor": "G", "shown": {"vacuum": "vacuum.robo", "map_entity": None, "floor": None}},
         {"action": "settings", "floor": "G"}]
+
+
+@pytest.mark.parametrize("how", ["error", "cancelled"])
+def test_a_line_up_cut_short_puts_the_set_aside_one_back(tmp_path, monkeypatch, how):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        kept = await _lined_up_then_switched(env)
+
+        def boom(*a, **k):
+            raise RuntimeError("a bug in the fit")
+        if how == "error":
+            monkeypatch.setattr(survey.core, "register_floor", boom)
+            with pytest.raises(RuntimeError):
+                await env.post("register")
+        else:
+            gate = asyncio.Event()
+            real = env.hass.async_add_executor_job
+
+            async def held(job, *a):
+                await gate.wait()
+                return await real(job, *a)
+            env.hass.async_add_executor_job = held
+            task = asyncio.ensure_future(env.post("register"))
+            for _ in range(20):
+                await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            env.hass.async_add_executor_job = real
+        # In memory as in the Store: the old line-up, for the robot coming back.
+        assert {k: env.mgr.data[k] for k in survey._LINE_UP_KEYS} == kept
+        assert {k: env.stored()[k] for k in survey._LINE_UP_KEYS} == kept
+    asyncio.run(main())
+
+
+def test_a_hold_typed_names_the_pair_shown_when_it_was_typed(tmp_path):
+    from test_panel_js import NODE, _fn, _node
+    if NODE is None:
+        pytest.skip("node not installed")
+    js = _fn("surveyShown") + _fn("surveyRegister") + _fn("surveyFitChanged") + r"""
+const SURVEY_SHOWN_ACTIONS = new Set(["settings", "register", "pin"]);
+const SURVEY_FIT_DEBOUNCE_MS = 400;
+let surveyStatus = {settings: {vacuum: "vacuum.robo", map_entity: "image.m0", floor: "F"}};
+let surveyBusy = "", surveyFitTimer = null, surveyFitShownAt = null, surveyFitError = null;
+let surveyFitSending = false, surveyFitKeep = false, surveyRegError = "", surveyRegFail = null;
+const surveyFitDraft = new Map([["el", {}]]);
+const surveyRendered = {regTable: "x"};
+const sent = [], noted = [];
+let refuse = null;
+function surveyFitCommit() {}
+function surveyFitFlush() {}
+function surveyFitTyped() { return {rotation_deg: 0.9, scale: null}; }
+function surveyAliases() { return {}; }
+function surveyNoteFitFailure(e) { noted.push(e.message); surveyRegError = e.message; }
+function renderSurvey() {}
+function pollSurvey() {}
+async function surveyAction(body, opts) {
+  sent.push(body);
+  if (refuse) { const e = new Error("refused"); e.data = refuse; opts.onError(e); return null; }
+  return {state: "idle"};
+}
+(async () => {
+  surveyFitChanged("el");                                 // typed on Map 0
+  clearTimeout(surveyFitTimer); surveyFitTimer = null;
+  surveyStatus = {settings: {vacuum: "vacuum.robo", map_entity: "image.up", floor: "F"}};  // a poll since
+  refuse = {look_again: true};
+  await surveyRegister();
+  const afterRefusal = {shownAt: surveyFitShownAt, drafts: surveyFitDraft.size, keep: surveyFitKeep,
+                        regError: surveyRegError, noted: noted.length};
+  refuse = null;
+  await surveyRegister();                                 // the button, nothing typed: no shown of its own
+  surveyFitChanged("el");
+  clearTimeout(surveyFitTimer); surveyFitTimer = null;
+  await surveyRegister();                                 // typed on Upstairs, sent: cleared
+  console.log(JSON.stringify({sent, afterRefusal, shownAt: surveyFitShownAt}));
+})();
+"""
+    out = _node(tmp_path, js)
+    m0 = {"vacuum": "vacuum.robo", "map_entity": "image.m0", "floor": "F"}
+    up = {"vacuum": "vacuum.robo", "map_entity": "image.up", "floor": "F"}
+    assert out["sent"][0]["shown"] == m0 and out["sent"][0]["rotation_deg"] == 0.9
+    # Refused to look again: the hold typed for Map 0 goes, not shown as a line-up error.
+    assert out["afterRefusal"] == {"shownAt": None, "drafts": 0, "keep": False, "regError": "", "noted": 0}
+    assert "shown" not in out["sent"][1]
+    assert out["sent"][2]["shown"] == up and out["shownAt"] is None

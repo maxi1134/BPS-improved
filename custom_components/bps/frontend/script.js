@@ -6523,6 +6523,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         [surveyScaleIn, { key: "scale", digits: 3 }],
     ]);
     let surveyFitTimer = null;     // a debounced send of the holds is pending
+    // The robot, map and floor the panel showed when a hold not sent yet was
+    // typed: the send names them, not the ones a poll since may show.
+    let surveyFitShownAt = null;
     let surveyFitSending = false;  // a Line up carrying the typed holds is in flight
     let surveyFitKeep = false;     // the last send failed: keep the fields as typed
     // What a field read when the user last committed it (Enter, leaving it, a
@@ -8241,13 +8244,24 @@ document.addEventListener('DOMContentLoaded', async () => {
         surveyFitSending = true;
         let data = null;
         try {
-            data = await surveyAction({
+            const shown = surveyFitShownAt;
+            data = await surveyAction(Object.assign({
                 action: "register",
                 aliases: sent,
                 rotation_deg: holds.rotation_deg,
                 scale: holds.scale,
-            }, {
+            }, shown ? { shown } : {}), {
                 onError: (e) => {
+                    if (e && e.data && e.data.look_again) {
+                        // Typed for what the panel showed, which has changed
+                        // since: let it go, and show what's there now
+                        // (surveyAction looks again; the toast says why).
+                        surveyFitShownAt = null;
+                        surveyFitDraft.clear();
+                        surveyFitKeep = false;
+                        if (aliases) surveyRendered.regTable = null;
+                        return;
+                    }
                     surveyNoteFitFailure(e, sent);
                     surveyFitKeep = true;
                     // The backend let go of the old line-up and its plan:
@@ -8261,6 +8275,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (data) {
             surveyRegError = "";
             surveyRegFail = null;
+            surveyFitShownAt = null;
         }
         renderSurvey();
         return !!data;
@@ -8287,12 +8302,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         // is locked and the backend would refuse it, so the fields go back
         // to the stored holds instead.
         if (!surveyStatus || !surveyStatus.is_admin || surveyRunActive()) {
+            surveyFitShownAt = null;
             renderSurvey();
             return;
         }
         surveyRegister();
     }
     function surveyFitChanged(el) {
+        if (surveyFitShownAt === null) surveyFitShownAt = surveyShown({ action: "register" }).shown || null;
         surveyFitCommit(el);
         if (surveyFitTimer) clearTimeout(surveyFitTimer);
         surveyFitTimer = setTimeout(surveyFitFlush, SURVEY_FIT_DEBOUNCE_MS);

@@ -741,10 +741,14 @@ line-up until you clear it or type another.
 
 If the robot switches to another map by itself, the line-up, pins and held
 values made for the old map are set aside: line up again on the new one. Switch
-the robot back, or pick its old map in the panel, and they're all still there.
-They go only once a pin is taken on the new map, a **Line up** there works, or
-you pick another robot, map or floor. A click the panel sent before it caught
-up with the switch is refused, and the panel looks again.
+the robot back and they're all still there. They go only once a pin is taken
+on the new map, a **Line up** there works, or you pick another robot, map or
+floor. A click the panel sent before it caught up with the switch is refused,
+and the panel looks again.
+
+Picking a map in the panel doesn't move the robot. While the robot says it's
+on another map than the one picked, pins and runs wait for it, and a plan is
+ordered from its first spot instead of the dock.
 
 #### 4: Plan the spots
 
