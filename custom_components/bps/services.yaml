@@ -1,0 +1,54 @@
+start_survey:
+  name: Start a robot survey
+  description: >-
+    Sends the robot vacuum on a survey run, as Start survey in the BPS panel's
+    Robot survey tab does, with every check it makes first (docked, charged,
+    no error, not at night). The map has to be lined up in the panel. Plans
+    new spots first, with the last plan's settings, when a run has already
+    driven the current plan (only with the robot on its dock, and a metre
+    clear of the places left out). Fails, saying why, when the run can't
+    start.
+    Administrators only; automations may.
+  fields:
+    dwell:
+      name: Listen at each spot
+      description: Seconds the robot stands still at each spot while BPS listens. 90 when left out.
+      example: 90
+      selector:
+        number:
+          min: 60
+          max: 600
+          step: 10
+          unit_of_measurement: s
+    max_spots:
+      name: Only the first N spots
+      description: Drive only this many of the plan's spots. Every spot when left out.
+      example: 10
+      selector:
+        number:
+          min: 1
+          max: 1000
+          mode: box
+    new_plan:
+      name: Plan new spots first
+      description: >-
+        Plan again (new spots, the last plan's settings) when a run has driven
+        the current plan, or there is none yet. Off drives the current plan
+        as it is.
+      default: true
+      selector:
+        boolean:
+    allow_night:
+      name: Allow at night
+      description: >-
+        Start between 22:00 and 07:00 too, and keep going past 22:00, as the
+        panel's "Allow at night" box does. Off when left out.
+      default: false
+      selector:
+        boolean:
+stop_survey:
+  name: Stop the robot survey
+  description: >-
+    Stops a running survey and sends the robot home, as the panel's Stop and
+    send home does. Anyone may, as in the panel. Nothing happens when no
+    survey is running.

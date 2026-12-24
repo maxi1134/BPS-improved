@@ -238,7 +238,7 @@ is cramped and the map gets the space it deserves.
 
 Everyone in my house can open the BPS panel and the map card, and that's the point: they're there to see where things are. Changing BPS is another story. Up to 2.2.2, any Home Assistant account could save the floor plan, upload maps and tracker icons, tune a tracker, run calibration or clear the position history, not just the administrators.
 
-Now all of that is for Home Assistant administrators only. Anyone else still sees everything (the map, the history, the Debugging tab), with a **View only** note under the tabs, and if they try to change something the panel tells them why it didn't stick.
+Now all of that is for Home Assistant administrators only. Anyone else still sees everything (the map, the history, the Debugging tab), with a **View only** note under the tabs, and if they try to change something the panel tells them why it didn't stick. The one exception is the robot survey: anyone can **Stop** a run or send the robot home, because stopping a robot shouldn't need an admin.
 
 Tracker icon uploads also take images only now (PNG, JPEG, WebP or SVG, up to 5 MB). Home Assistant serves them to anyone from `/local/bps_icons/`, so a web page had no business landing there. If you ran 2.2.2 or earlier with non-admin accounts in your Home Assistant, have a quick look in `config/www/bps_icons` for files you didn't put there: the old upload took anything.
 
@@ -439,6 +439,10 @@ source. Corrections are **relative** (normalized so they never rescale all
 distances at once); the absolute scale stays with Bermuda's own
 `ref_power`/`attenuation`. **Reset corrections** removes them.
 
+The matrix is the last run's report, and it stays on screen after a reset. Its
+last two columns tell the two apart: **solved correction** is what that run came
+up with, **in use now** is what BPS multiplies by today (*none* after a reset).
+
 ### Auto calibration
 
 Toggle **Auto calibration** and it runs permanently: sampling every 30 seconds
@@ -450,6 +454,9 @@ latest solve and the rolling sample window are persisted separately in
 `bps_calibration_state.json`. So after a restart the toggle sticks, the matrix
 reappears immediately, and the window resumes warm instead of rebuilding from
 zero.
+
+Got a Roborock? Since 2.7.0 its survey runs calibrate BPS too, with auto
+calibration on or off: see [Let the runs calibrate BPS](#7-let-the-runs-calibrate-bps).
 
 ## Kalman position smoothing
 
@@ -658,6 +665,637 @@ value shows as a badge; leave it empty to keep the old flat behaviour):
 learned against the flat distances and would double-correct otherwise. (The
 panel reminds you, and blocks a calibration Apply while unsaved layout edits
 are pending.)
+
+## Measuring accuracy with a robot vacuum
+
+Every accuracy number BPS ever gave me came from the receivers finding each
+other. That's a fine bench test, but it's optimistic, and it never answered
+the question I actually cared about: when a tracker sits in my kitchen, how
+far off is the dot?
+
+Then it clicked. My Roborock knows where it is to a few centimetres, all day
+long. Stick a BLE tag on it, park it somewhere, and that's a tracker at a
+known spot. No tape measure, no guessing.
+
+BPS does that for you now, right from its own panel. The **Robot survey** tab
+lines the robot's map up with your floor plan, picks spots in every room,
+sends the robot to each one, and scores what BPS saw while it sat there. No
+token, no terminal. Idea credit goes to [padspanHA](https://github.com/gbroeckling/padspanHA),
+which does something similar; this is a separate implementation.
+
+| You need | Why |
+|---|---|
+| A Roborock on Home Assistant's own Roborock integration | Its `roborock.get_vacuum_current_position` action says where the robot is, and `roborock.set_vacuum_goto_position` sends it somewhere |
+| [Roborock Custom Map](https://github.com/Lash-L/RoborockCustomMap) | Its map entity lists the robot's rooms, used to line the two maps up |
+| A BLE tag on the robot, tracked by Bermuda and BPS | The thing being measured |
+
+### The Robot survey tab
+
+#### 1: Put a tag on the robot
+
+Glue it on top, as close to the middle as you can and off the lidar turret.
+Add it to Bermuda like any other tracker and check it shows up in BPS.
+
+Then, in **Map & Setup**, pick the tag and set its **Tracker height (m)** to
+about `0.1`, and give your receivers their **mount heights** if you haven't
+yet. Save. BPS assumes a tag is carried at 1 m, so a tag left at the default
+gets pulled toward every floor-level receiver it passes.
+
+One more thing: the tag makes the robot taller. If it used to just fit under
+your couch, it may not anymore.
+
+#### 2: Pick the robot
+
+Open **BPS → Robot survey**. Pick your vacuum, its map (the one Roborock
+Custom Map adds, ending in `_custom`) and the tag. If the tag's height isn't
+set, the tab tells you.
+
+#### 3: Line up the map
+
+Press **Line up**. Rooms are matched to BPS zones **by name**. Each room gets a
+row with how far off it lands, and the robot's rooms show up on your floor
+plan as dashed boxes, so you can see the fit for yourself. A room named
+differently (`Living room` vs `Salon`) gets a zone picked from its row.
+
+Half a metre is normal: the robot's rooms stop at the furniture, your zones
+run to the walls. It refuses a fit that doesn't hold up: fewer than 3 matched
+rooms, rooms disagreeing by more than 0.75 m, one room landing far off when
+fitted from the others (usually two names swapped), a scale more than 10%
+off your floor's, or a floor plan that looks mirrored. Until the fit holds
+up, Plan and Start stay off. Sure your floor's scale is right? Tick **Keep
+the floor's scale**.
+
+Want it tighter? Press **Add a pin** and click where the robot is on the map.
+Docked is the easiest: you know exactly where the dock is. Each pin pulls the
+fit toward a spot you're sure of. Pins at the two far ends of the house do
+the most for the angle; one near the middle mostly fixes where things sit.
+
+Know better than the rooms? Type it in **Rotation (°)** or **Scale (×)**, and
+the fit works out the rest around it. Empty means the rooms decide, and the
+empty field shows what they came up with. In my house the robot's own walls
+sit at about −1.6° against mine, and one line-up had the rooms saying −2.1°,
+so I typed `-1.6`. Scale is relative to your floor's: `1` is the same as
+**Keep the floor's scale**. A value that makes the rooms disagree still keeps
+Plan and Start off, and an angle the rooms can't take at all drops the
+line-up until you clear it or type another.
+
+If the robot switches to another map by itself, the line-up, pins and held
+values made for the old map are set aside: line up again on the new one. Switch
+the robot back and they're all still there. They go only once a pin is taken
+on the new map, a **Line up** there works, or you pick another robot, map or
+floor. A click the panel sent before it caught up with the switch is refused,
+and the panel looks again.
+
+Picking a map in the panel doesn't move the robot. While the robot says it's
+on another map than the one picked (one BPS has no image of too), pins and runs
+wait for it, and a plan is ordered from its first spot instead of the dock. A
+map you make or rename in the Roborock app has no image in BPS (by its new name)
+until Home Assistant restarts: till then the robot counts as on another map.
+After the restart, line up again on its image.
+
+#### 4: Plan the spots
+
+Press **Plan spots**. It picks up to two spots per room, deep inside each zone
+and inside the robot's own idea of that room, and orders them into a short
+tour from the dock. They show up on the map, numbered.
+
+Zones know nothing about furniture, so click any spot that sits under a bed,
+a table or a sofa to leave it out. BPS remembers that place, and shows it as a
+small red cross: every plan after it keeps a metre clear of it, on that floor.
+Changed your mind, or moved the sofa? Click the spot back on while it's still
+in the plan, or click the cross later on to forget that one place. **Forget
+them**, under **Plan spots**, forgets them all. A room with nowhere a metre
+clear still gets its spots, left out, and the plan line says how many. Rooms
+too narrow for a spot are listed.
+
+**New spots** is on by default. It keeps the new plan at least a metre away
+from the stops your earlier runs kept (the runs in the list, on this floor),
+wherever a room has the space, and shows those stops as grey dots. I learned
+this one from my own runs: four runs and 72 stops only covered about 20
+different spots, because the plan picked the same ones every time. A spot
+gives nearly the same readings on every visit, so going back mostly tells BPS
+what it already knows. The plan line tells you how many of its spots are new.
+Once no more new spots fit in a room, it still gets its spots, as far from the
+earlier stops as it can find, and never fewer than it would get without them.
+My house runs out after about one extra run at the default spacing. With lots
+of spots per room in big rooms, the search can run out of time before it's
+sure no more new ones fit; the plan line then says in how many rooms, and
+fewer spots per room lets it search deeper.
+
+A plan stays until you plan again, so press **Plan spots** before each run to
+get new ones. Once a run has driven the current plan, the plan line reminds
+you.
+
+For a before-and-after comparison, don't plan again: start the same plan, and
+the robot goes back to the same spots. Turning **New spots** off gives you the
+standard spots instead: the same ones every time for the same settings and the
+same crosses. Your very first plan picked them, unless a cross sits within a
+metre of one of a room's: that room then gets spots a metre clear of it.
+
+#### 5: Drive, one spot first
+
+The very first run only drives **1 spot**. Press **Check**, then **Start
+survey**, and **watch the robot**: it should leave the dock, get there, sit
+still, and not run its fan or mops. Once you've seen that, clear **Only the
+first N spots** and let it do the whole house.
+
+It only starts from the dock, charged to at least 60%, with no error on the
+robot or the dock, no cleaning job open, BPS already hearing the tag, the
+robot's map unchanged since you lined it up, and not at night (unless you
+tick **Allow at night**).
+
+**Check** also lists the receivers BPS can't hear the tag through. That one
+bit me. Bermuda names a sensor once, when it makes it, after the scanner's
+name at the time. A few of my probes had been renamed to `bermuda_*` since,
+so my phone's sensors carried the new names and the tag's still carried the
+old ones (and two were disabled). BPS only reads
+`sensor.<tag>_distance_to_<receiver>`, so those receivers never counted for
+the tag, and my Salon spots came out 4 to 5 m off. The box names the sensor
+to rename (and what to rename it to) or the one to enable. It also catches a
+sensor left over from another probe under the receiver's name (a board you
+swapped, a name you handed to a new probe), and a probe that's offline, where
+no tracker's sensor for it works and there's nothing to rename. It doesn't
+stop the run: that's how BPS tracks the tag today, and the results say which
+receivers were left out, or read with another probe's distances.
+
+Since 2.6.0, BPS fixes the renamed case by itself, for every tracker and not
+only during a survey. Bermuda's own ID for each sensor carries the probe's
+Bluetooth identity, whatever the sensor is called. So when the sensor named
+after a receiver is missing (or is another probe's), and the tracker has exactly
+one working sensor for that receiver's probe under another name, BPS reads
+that one. It only does it when there's no doubt: the other trackers have to
+agree on which probe the receiver is, and a disabled sensor or an offline
+probe stays a warning, because there's nothing to read. When a name moved to
+another probe (a new board took over "Salon" while the old one lives on as
+"Shed"), Bermuda's names for the sensors usually say which probe is called
+what now, and BPS goes by them; where they can't tell, it leaves things as
+they are, since a wrong guess puts another probe's distance at the receiver.
+Names like "Køkken" or "Салон" are compared the way Home Assistant turns them
+into entity IDs. One catch: Bermuda can keep a probe's first ESPHome name
+after you rename it in Home Assistant (three of mine still have theirs). If
+that old name is the receiver's while another board took its place, those
+names point at the wrong board, so after swapping boards, check the
+Debugging tab. **Check**
+then lists a relinked receiver as a note instead of a warning, and the
+Debugging tab's **Receiver linking** marks the sensor it reads with *other
+name*, *new board* (Bermuda gave it a `_2` name because a newer board took
+the probe's name) or *new tracker* (the tag was added to Bermuda again, and
+the old device's sensors kept their names). When the trackers disagree on a
+receiver's probe in a way only Bermuda's names could settle, **Check** says
+so and suggests no rename: as a note when those names back the tag's sensor,
+and as a warning when they don't. Renaming the sensor is still the tidy fix; it
+just doesn't cost you the receiver in the meantime. The command line's `survey drive` and `record --sensors` read the
+same sensors BPS does. I replayed my second survey run with my three renamed probes read
+this way: the tag's mean error went from 1.76 m to 1.02 m, and it landed in
+the right room at 16 of 18 spots instead of 11.
+
+You don't need to touch auto calibration. BPS pauses its own calibration for
+the length of the run and picks it back up after; the Calibration tab says
+so while it's paused.
+
+At each spot it waits for the robot to really stop, reads its position,
+listens for 90 seconds, reads it again, and keeps the stop only if the robot
+didn't move and BPS heard the tag. It never sends **Start** (that would clean
+the house). It sends the robot home at the end, when you press **Stop and send
+home**, on a low battery, when the run goes past its time limit, or after two
+spots in a row that didn't work out. If the robot reports an error, gets
+paused, or something else starts using it (a schedule, the app), it stops
+sending anything and tells you to check on it.
+
+The time limit used to be a flat 90 minutes, and my 43-spot run got sent home
+after 33 spots. Since 2.6.1 it comes from the plan: every spot gets its
+listening time plus 2 minutes (mine took about 1 extra minute, a bit over 2 at
+worst), and the run gets 15 minutes more for map reads that fail and get
+retried. 43 spots at 120 seconds gives just over 3 hours. It's checked before
+each spot, so the spot it's on always finishes, and no new spot is started
+after 6 hours, whatever the plan. Without **Allow at night**, no new spot is
+started after 22:00 either. **Check** tells you the limit along with the
+estimate.
+
+Reading the robot's position fails now and then ("Something went wrong
+creating the map"), sometimes for minutes. Two of my first three runs died
+on it. Now BPS tries again, further apart each time, for up to 6 minutes. If
+it never comes back, that one spot is skipped and the run moves on; two
+spots in a row like that and the robot goes home. When only the read at the
+end of a stop fails, the stop is kept on the first read, but only if the
+robot reported standing still the whole time. Results marks those with ¹.
+
+Only an admin can set up and start a survey. Anyone logged in can press
+**Stop**.
+
+If Home Assistant restarts in the middle of a run, BPS never sends the robot
+anywhere on its own afterwards. The tab tells you the run was cut short and
+gives you a **Send the robot home** button instead. Same thing when a run ends
+without BPS seeing the robot back on its dock (its status went missing, say).
+
+#### 6: Read the results
+
+Every finished spot gets an arrow on the map, from where the robot really was
+to where BPS put the tag, with the distance on it. **Results** has the rest:
+per spot, whether BPS got the floor, how far off it was and whether it named
+the right room; per receiver, how its readings compare with the true distance.
+**Download** saves the readings around each stop as JSON. The last 10 runs
+are kept.
+
+Since 2.5.1 the file also holds exactly what BPS's position math read for the
+tag, every second around each stop: each receiver's distance before its
+correction, how old that reading was (and whether BPS threw it out as too
+old), the corrections on each floor, the trim and the tag's height. If you
+save the layout while a run is going, it keeps the new one too, and the end of
+the file says the layout changed. That's what lets me replay a run later under
+other settings and know the answer is the one BPS would have given, not a
+guess from the 5-second sensor samples. I checked it on my three runs: from
+the settle time to the end of each stop, the replay lands within a millimetre
+of every one of BPS's 970 positions, on the same floor and in the same room.
+The 30 seconds kept before each stop are there for the math to warm up, so
+the replay's first few seconds of each window can differ.
+
+Run the same plan again later: the spots keep their names, so you can compare
+runs spot by spot.
+
+#### 7: Let the runs calibrate BPS
+
+For a while the robot only told me how wrong BPS was. I'd read the numbers,
+nod, and change nothing. That's backwards: every stop is a tracker at a spot
+I know to the centimetre, which is better evidence than the receivers
+guessing at each other. So since 2.7.0, every run calibrates BPS by itself.
+
+**Calibrate from runs** (at the bottom of the Robot survey tab) is on by
+default. After every run, BPS takes every stop the robot has kept so far, on
+that floor, and fits two things from them:
+
+| What | Where it goes | Who it affects |
+|---|---|---|
+| How long each receiver reads | Its **correction**, the same field auto calibration writes | Every tracker |
+| How long the tag reads overall | The tag's **trim** (`tracker_ref_offsets`) | The tag only |
+
+Receiver positions are never touched. The corrections only change how the
+receivers differ from each other, not the overall scale, so a phone doesn't
+suddenly read everything 30% longer because the tag on the robot does.
+
+Then comes the part that matters: it **checks before it applies**. It leaves
+a few places out of the fit, places the tag there with BPS's own position math
+from the readings the robot saw, and measures how far that lands from where the
+robot really stood. Every place gets its turn being left out. The change is
+applied only if, on those places:
+
+- the tag lands at least **0.03 m** closer on average than with what's in use
+  now, **and**
+- it lands closer at **most of the places**, not just on average.
+
+It waits for at least **20 stops at 8 different places** (spots a metre or more
+apart; the [new spots](#4-plan-the-spots) planner gets you there faster).
+Otherwise it keeps what you have and tells you why. A receiver only one place
+hears never got its turn being checked, so it keeps what it has. **Check
+again** runs the same check on demand, and **Undo the last change** puts back
+the corrections and trim it replaced, as long as nothing has replaced them
+since (a calibration from the Calibration tab, a reset, a trim you set by
+hand: that one stays). Deleting a run from the list takes its stops out too,
+and checks again without them.
+
+A reading BPS itself would have thrown away doesn't count either: a distance
+that hasn't changed for longer than BPS's stale-reading limit (30 s; a sensor
+stuck on a tag it lost), or a receiver the run's own check flagged as read from
+the wrong probe.
+
+**With auto calibration off**, the robot calibrates alone. The corrections
+stay as the last check left them until the next run.
+
+**With auto calibration on**, the robot joins it. The check fits auto calibration's probe pairs and the
+robot's stops together, and when that wins, auto calibration's 15-minute
+re-solves keep those stops in from then on, and the tag's trim follows along.
+Only the runs that check looked at: a newer run joins when a later check picks
+it too. The robot's stops, together, outweigh all the probe pairs three to one,
+however many runs you add: they're the truth about what BPS actually places,
+while the probes keep a receiver the robot rarely hears in line and follow
+drift between runs.
+Turning auto calibration on checks again at its first solve, since what wins
+can change. If it can't solve a floor, it leaves that floor's corrections
+alone, and the robot sets them as if it were off.
+
+The Calibration tab's **in use now** column says when the corrections came
+from the robot's runs.
+
+Here's what it found on my own four runs (72 stops at 20 places), on places
+each fit hadn't seen:
+
+| Auto calibration | In use now | After the robot | Closer at |
+|---|---|---|---|
+| Off (no corrections since my reset) | 1.23 m | 0.82 m | 15 of 20 places |
+| On (its own solve) | 1.11 m | 0.82 m | 13 of 20 places |
+
+One thing surprised me. The tag's distances read **short**, about 6 dB at the
+median, not long. Probe-to-probe distances are almost never short (walls only
+add), so auto calibration's math treats a short reading as close to
+impossible. My first try fed the robot's stops through that same math, and it
+came out *worse* than doing nothing: 1.80 m against 1.23 m. The robot's stops
+now get their own: a short reading counts as much as a long one, and a few
+wild ones through walls can't drag the fit. I also checked that BPS's math,
+fed the stop's median readings, lands where BPS really put the tag during the
+run: within 0.06 m at the median over the 72 stops.
+
+The runs you made before 2.7.0 count too: BPS reads their files once, the first
+time it starts with this version (the last 10 runs, as kept). From then on it
+keeps every run's stops itself, up to 2,000 per floor and tag.
+
+The stops go by the floor's name, the way BPS compares floor names: ignoring
+case and spaces at either end (`Ground floor` and ` ground FLOOR` are one
+floor, `Groundfloor` is another). Floors have no id, so if you delete a floor,
+or make it again under another name, its stops don't follow it; make it again
+under the same name and they count again (the ones whose receivers moved more
+than 0.3 m still don't).
+
+After a change, the next checks measure what's in use on the same stops it was
+fitted on, which flatters it a little: the bar for the next change ends up a
+bit higher than 0.03 m, never lower.
+
+One honest caveat: it's only checked against the robot's tag, at 0.1 m off the
+floor. The receivers' corrections apply to every tracker, a phone at pocket
+height included, and I haven't measured those.
+
+#### 8: Let the robot go by itself
+
+Calibration that waits for me to press Start isn't automatic either. So since
+2.8.0, a run doesn't need me at all.
+
+**Run by itself** (in the Robot survey tab, under Drive) is a schedule, off
+until you turn it on:
+
+| Setting | Default | What it does |
+|---|---|---|
+| **Run on a schedule** | off | Turns it on |
+| **Every (days)** | 7 | Days since the last run started, 1 to 30 |
+| **From / Until** | 10:00 / 16:00 | The window of the day it may start in (Home Assistant's time) |
+
+Runs don't start at night (22:00 to 07:00), same as **Start survey**, so the
+window stays inside one day and the night part of it is left out. It needs half
+an hour of day at least.
+
+Inside the window it looks every 15 minutes, and starts once the robot is on
+its dock with enough charge and no error: every check **Start survey** makes.
+It starts once per window at most. When something says no (the robot is out
+cleaning, say), it tries again at the next look, and the card shows what
+stopped it. It never starts while a run is on, and never right as Home
+Assistant starts.
+
+If a run has already driven the plan, BPS plans again first, with the
+[new spots](#4-plan-the-spots) planner and the last plan's settings (spacing,
+per room, edge margin; the planner's defaults until you've planned once in
+2.8.0). That way every run adds places the calibration hasn't seen. Like
+every plan, it keeps a metre clear of the [places you left out](#4-plan-the-spots),
+the ones you left out before 2.8.0 too. It only plans with the robot on its
+dock, once it has read where the dock is, so a robot out cleaning (or a
+Roborock map that won't load) isn't planned for at every look; nor is a plan
+that came to nothing, until something it's made from changes. A look while the
+robot is on another map is refused, and the line-up kept for when it's back.
+Then it drives every spot, and step 7 takes it from there. If the start is
+refused after all (the battery, say), the new plan stays for the next one.
+
+A **Stop** while it's starting counts as a run it made: it waits for its next
+turn, same as a run you stop halfway.
+
+Prefer your own rules (only when nobody's home, say)? There are two actions
+for automations, schedule on or off:
+
+| Action | What it does |
+|---|---|
+| `bps.start_survey` | Starts a run like the schedule does. Optional: `dwell` (seconds at each spot), `max_spots`, `new_plan` (`false` drives the plan as it is), and `allow_night` (start at night too) |
+| `bps.stop_survey` | Stops a run and sends the robot home |
+
+When a start is refused, the action fails and says why, so the automation's
+trace shows it. Starting is for administrators, and automations may. Stopping
+is for anyone, like the panel's Stop.
+
+```yaml
+automation:
+  - alias: "BPS: robot survey when everyone is out"
+    triggers:
+      - trigger: state
+        entity_id: zone.home
+        to: "0"
+        for: "00:15:00"
+    conditions:
+      - condition: time
+        after: "09:00:00"
+        before: "17:00:00"
+    actions:
+      - action: bps.start_survey
+        data:
+          max_spots: 12
+```
+
+Voila!
+
+### From the command line
+
+`tools/bps_eval.py` does the same from any machine with Python 3, using the
+same code as the panel. It also lets you park the robot by hand, with the
+Roborock app, instead of letting it drive. It needs a long-lived access token
+(Profile → Security) and reads it from `--token` or `BPS_TOKEN`.
+
+#### 1: Put a tag on the robot
+
+Stick it on top, near the middle and away from the lidar turret. Add it to
+Bermuda like any other tracker and check it shows up in BPS. Its tracker id is
+the part before `_distance_to_` in its Bermuda sensors, e.g.
+`bermuda_robot_tag` for `sensor.bermuda_robot_tag_distance_to_kitchen_proxy`.
+
+Then, in the panel, set the tag's **Tracker height (m)** to about `0.1`, and
+give your receivers their **mount heights** if you haven't yet. Save. Do
+this before recording: every recording keeps a copy of the heights it was
+made with, so changing them later means recording again.
+
+#### 2: Pause auto calibration
+
+Auto calibration re-applies corrections every 15 minutes. A survey that
+straddles one of those writes is measuring two different setups, so turn it
+off while you measure.
+
+#### 3: Line the robot's map up with your floor plan
+
+```bash
+export BPS_TOKEN=<your long-lived token>
+python3 tools/bps_eval.py register --url http://homeassistant.local:8123 \
+    --map-entity image.<your_vacuum>_map_0_custom --out reg.json
+```
+
+The map entity is the one Roborock Custom Map adds (it ends in `_custom`);
+the plain Roborock map image has no room list. Rooms are matched to BPS zones
+**by name**, so name them the same in both places, or add
+`--alias "Living room=Salon"`. You get a line per room:
+
+```
+floor 'Home': 10 rooms matched (zone centroid centres), 0 pins
+  room                  fit error   left out
+  Kitchen                  0.41 m     0.49 m
+  Bedroom                  0.55 m     0.62 m
+  ...
+  RMS 0.50 m, rotation -2.0 deg, scale 78.2 px/m (floor says 81.0)
+```
+
+Half a metre is normal: the robot's rooms stop at the furniture, your zones
+run to the walls. What it refuses, writing nothing, is a fit that doesn't hold
+up:
+- fewer than 3 matched rooms;
+- rooms disagreeing by more than 0.75 m RMS;
+- one room landing more than 1.5 m away when fitted from the others (usually
+  two names swapped);
+- a scale more than 10% off your floor's;
+- a floor plan that looks mirrored.
+
+`--rotation -1.6` and `--scale 1.0` hold the angle or the scale (relative to
+your floor's) and fit the rest around them, like the panel's fields.
+`--fix-scale` is the same as `--scale 1`.
+
+Check it with the robot docked:
+
+```bash
+python3 tools/bps_eval.py where --url ... --robot vacuum.<your_vacuum> --reg reg.json
+```
+
+That should land on your dock. If the robot ever re-maps the house, redo
+this step.
+
+#### 4: Record and mark stops
+
+Two terminals. One records what BPS publishes:
+
+```bash
+python3 tools/bps_eval.py record --url ... --out run1.jsonl --sensors <tag_tracker>
+```
+
+The other marks stops:
+
+```bash
+python3 tools/bps_eval.py mark --url ... --robot vacuum.<your_vacuum> --reg reg.json \
+    --tracker <tag_tracker> --then <your_phone> --out stops1.jsonl
+```
+
+For each stop: send the robot somewhere with the app, wait until it has
+stopped, press Enter, leave it a good minute, press Enter. The robot's
+position is read at both ends; a stop where it moved is thrown out, and the
+next one keeps the same label so you just redo it.
+
+With `--then`, you then hold your phone about 1 m above the robot for a
+second window. **Do that.** A tag 10 cm off the floor, going under the
+couch, is not a phone in a pocket. The phone stops tell you whether what you
+learn from the robot holds for people.
+
+Ten stops across the house is plenty. Voila!
+
+#### 5: Score it
+
+```bash
+python3 tools/bps_eval.py score run1.jsonl --stops stops1.jsonl
+```
+
+Per stop: whether BPS got the floor, how far off it was, and whether it
+named the right room. A stop on the wrong floor counts as a failure, not as a
+small error. A stop within half a metre of a room edge isn't judged on the
+room, because the line-up between the two maps isn't that precise.
+
+Per receiver, two columns. `Bermuda` is its raw reading against the true
+distance: `x1.40 (+4.4 dB)` reads 40% long, which is the correction it
+needs. `after BPS correction` is the same reading with the correction it
+already has, the distance BPS actually solves with. Near `x1.00` there means
+that correction is doing its job. A receiver with no mount height is judged
+on the horizontal distance only, and the report says so.
+
+#### 6: Compare two runs
+
+Do the same stops twice and compare (same stop labels, same spots):
+
+```bash
+python3 tools/bps_eval.py score run2.jsonl --stops stops2.jsonl \
+    --baseline run1.jsonl --baseline-stops stops1.jsonl
+```
+
+You get the median change with a 95% interval, plus how many stops changed
+floor or room for the better or the worse. It needs at least 6 stops in both
+runs to give a verdict; fewer, and it says so instead of guessing.
+
+Run it twice with nothing changed first: that's your noise floor. To test
+whether your calibration corrections actually help, reset them, do a second
+run, and add `--ab`. Without it, the tool refuses to compare runs made under
+different calibration, and tells you what differs.
+
+The robot's position is good to a few centimetres, but the line-up between
+the two maps is only good to about half a metre. So read a single small error
+with a pinch of salt, and trust comparisons between runs, where that offset
+is the same on both sides.
+
+### Letting it drive from the command line
+
+Parking the robot by hand ten times gets old fast, so the command line can
+drive it too.
+
+#### 1: Plan
+
+```bash
+python3 tools/bps_eval.py survey plan --url ... --reg reg.json \
+    --map-entity image.<your_vacuum>_map_0_custom --robot vacuum.<your_vacuum> \
+    --out plan.json --svg plan.svg
+```
+
+It picks up to two spots per room, deep inside each zone (at least 0.75 m
+from its edges) and inside the robot's own idea of that room, then orders
+them into a short tour from the dock. Nothing moves. Open `plan.svg` and
+look at it: room boxes and zones know nothing about furniture, so delete any
+spot that sits under a bed, a table or a sofa from `plan.json`. Rooms too
+narrow for a spot are listed; do those by hand with `mark`.
+
+Add `--avoid stops1.jsonl` (once per file) to keep the plan a metre away from
+the stops your earlier runs kept, like the panel's **New spots**. It takes a
+stops file or a run file from the panel's **Download**, and warns about a file
+with no kept stop on this floor.
+
+#### 2: Drive, one spot first
+
+```bash
+python3 tools/bps_eval.py survey drive --url ... --plan plan.json --reg reg.json \
+    --robot vacuum.<your_vacuum> --tracker <tag_tracker> \
+    --out run1.jsonl --stops-out stops1.jsonl --sensors <tag_tracker> --max-targets 1
+```
+
+The first time, run it with `--max-targets 1` and **watch the robot**: check
+that it leaves the dock, gets there, sits still, and doesn't run its fan or
+mops. Then drop the flag. It records BPS by itself while it drives, so
+there's no second terminal this time.
+
+It only starts from the dock, charged to at least 60%, with no error on the
+robot or the dock, no open cleaning job, BPS auto calibration paused, BPS
+already seeing the tag, the robot's map unchanged since you registered, and
+not at night. Then it asks you to type `yes`. Before that, it prints a
+`warning:` line for every receiver BPS can't hear the tag through, like the
+panel's **Check** does (it only sees enabled sensors, so a missing one may
+just be disabled).
+
+At each spot it waits for the robot to really stop, reads its position,
+listens for 90 seconds, reads it again, and keeps the stop only if the robot
+didn't move and BPS heard the tag. It never sends **Start** (that would clean
+the house). It sends the robot home at the end, on Ctrl-C, on a low battery,
+once a spot finishes past the run's time limit (from the spots and the dwell,
+as in the panel; `--max-minutes` sets your own), or after two spots in a row that
+it refused, that timed out, where BPS didn't hear the tag, or where the
+robot's position couldn't be read for 6 minutes. When only the read at the
+end of a stop fails, the stop is kept on its arrival read, but only if the
+robot reported standing still the whole time; those carry `"single_read":
+true` in the stops file. If the robot reports an error, gets paused, or
+something else starts using it (a schedule, the app), it stops sending
+anything and tells you to check on it.
+
+Keep the computer awake while it runs. If you want a safety net for the day
+it doesn't, add an automation in Home Assistant that sends the vacuum home
+when it has sat idle away from the dock for 15 minutes.
+
+Then score it exactly like a hand-marked run:
+
+```bash
+python3 tools/bps_eval.py score run1.jsonl --stops stops1.jsonl
+```
+
+Run the same plan again later and compare with `--baseline`: the spots keep
+their labels, so the stops pair up. Voila!
 
 ## Floor election by hypothesis competition
 

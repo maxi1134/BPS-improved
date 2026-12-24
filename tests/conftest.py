@@ -98,9 +98,11 @@ class _FakeStore:
 
 
 class _Response:
-    def __init__(self, status=200, text="", headers=None, **k):
+    def __init__(self, status=200, text="", headers=None, body=None, content_type=None, **k):
         self.status = status
         self.body_text = text
+        self.body = body
+        self.content_type = content_type
         self.headers = dict(headers or {})
 
 
@@ -151,8 +153,50 @@ def _install_homeassistant_stubs():
     # on its parent (as done for panel_custom above).
     helpers.storage = sys.modules["homeassistant.helpers.storage"]
     _module("homeassistant.helpers.event", async_track_state_change_event=lambda *a, **k: None)
+
+    class _HomeAssistantError(Exception):
+        pass
+
+    class _Unauthorized(_HomeAssistantError):
+        pass
+    _module("homeassistant.exceptions", HomeAssistantError=_HomeAssistantError,
+            Unauthorized=_Unauthorized)
+
+    def _register_admin_service(hass, domain, service, service_func, schema=None):
+        """Stand-in for helpers.service.async_register_admin_service: the
+        handler lands in hass.data["_admin_services"] for the tests to call,
+        behind HA's check: a call made for a user (call.context.user_id, a
+        key of hass.data["_users"]) must be an administrator's; one made for
+        no user (an automation's) goes through."""
+        async def admin_only(call):
+            user_id = getattr(call.context, "user_id", None)
+            if user_id is not None:
+                user = hass.data.get("_users", {}).get(user_id)
+                if user is None or not user.is_admin:
+                    raise _Unauthorized(f"{domain}.{service} is for administrators")
+            return await service_func(call)
+        hass.data.setdefault("_admin_services", {})[(domain, service)] = admin_only
+    helpers.service = _module("homeassistant.helpers.service",
+                              async_register_admin_service=_register_admin_service)
     _module("homeassistant.helpers.template", Template=object)
-    _module("homeassistant.core", HomeAssistant=object, callback=lambda f: f)
+
+    class _Context:
+        """Stand-in for core.Context: who a service call is made for."""
+
+        def __init__(self, user_id=None, parent_id=None, id=None):
+            self.user_id = user_id
+            self.parent_id = parent_id
+            self.id = id
+
+    class _HassJob:
+        """Stand-in for core.HassJob: just carries the target."""
+
+        def __init__(self, target, name=None, **kw):
+            self.target = target
+            self.name = name
+
+    _module("homeassistant.core", HomeAssistant=object, callback=lambda f: f,
+            Context=_Context, HassJob=_HassJob)
     _module("homeassistant.helpers.entity_registry")
     class _DeviceEntry:
         """Stand-in for dr.DeviceEntry; tests build devices from it."""
@@ -162,7 +206,10 @@ def _install_homeassistant_stubs():
     # from it. Tests that care patch sensor.VIA_DEVICE_ID_SUPPORTED instead.
     _module("homeassistant.const", UnitOfLength=types.SimpleNamespace(METERS="m"),
             MAJOR_VERSION=2026, MINOR_VERSION=10)
-    _module("homeassistant.util", slugify=lambda s: s)
+    import datetime as _datetime
+    # dt_util.now() is HA's local time; the host's is close enough for tests.
+    util_dt = _module("homeassistant.util.dt", now=lambda: _datetime.datetime.now())
+    _module("homeassistant.util", slugify=lambda s: s, dt=util_dt)
     _module("homeassistant.util.unit_conversion", DistanceConverter=_FakeDistanceConverter)
     _module(
         "voluptuous",
@@ -201,6 +248,11 @@ def make_hass(config_dir=None):
         return func(*args)
 
     hass.async_add_executor_job = _executor
+
+    def _register_service(domain, service, service_func, schema=None):
+        """Stand-in for hass.services.async_register: anyone's service."""
+        hass.data.setdefault("_services", {})[(domain, service)] = service_func
+    hass.services = types.SimpleNamespace(async_register=_register_service)
     return hass
 
 

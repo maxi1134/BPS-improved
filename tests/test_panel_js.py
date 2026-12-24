@@ -194,3 +194,77 @@ def test_refused_trim_steps_roll_back_to_what_the_server_holds(tmp_path):
         "both_ok": {"trim": 2, "input": "2", "toasts": []},
         "one_failed": {"trim": 0, "input": "", "toasts": ["Could not apply the ref power trim."]},
     }
+
+
+def test_ticking_new_spots_redraws_the_plan_line():
+    # Its "press Plan spots for new ones" follows the box, not the next poll.
+    assert re.search(r'surveyNewSpots\.addEventListener\("change", \(\) => renderSurvey\(\)\)', SCRIPT)
+
+
+def test_the_plan_line_counts_new_spots(tmp_path):
+    js = _fn("surveyRunActive") + _fn("surveyNum") + _fn("surveyNewSpotsText") + r"""
+const spot = (isNew, zone = "Den", cut = false) => ({ t: { new: isNew, zone, cut } });
+const mine = () => ({ t: { new: false, zone: "Den", cut: true, off_near: true } });
+const st = (plan, more = {}) => Object.assign({ state: "idle", plan, runs: [] }, more);
+const P = (earlier) => ({ created: 100, earlier_px: earlier });
+const run = (started, kept) => ({ id: "r", started, kept });
+const out = {
+  none: surveyNewSpotsText(st(P([])), [spot(true)], true),
+  older: surveyNewSpotsText(st({}), [spot(undefined)], true),
+  all: surveyNewSpotsText(st(P([[1, 2]])), [spot(true), spot(true)], true),
+  some: surveyNewSpotsText(st(P([[1, 2], [3, 4]])), [spot(true), spot(false), spot(false)], true),
+  empty: surveyNewSpotsText(st(P([[1, 2]])), [], true),
+  // Rooms whose search ran out with spots that aren't new: counted once each.
+  cut: surveyNewSpotsText(st(P([[1, 2]])), [spot(false, "Den", true), spot(false, "Den", true),
+      spot(false, "Hall", true), spot(false, "Bath")], true),
+  cutOne: surveyNewSpotsText(st(P([[1, 2]])), [spot(true, "Den", true), spot(false, "Hall", true)], true),
+  // A room that ran out with every spot new counts too (more may fit); a
+  // plan from before 2.6.2 (no cut) says nothing of it.
+  cutNew: surveyNewSpotsText(st(P([[1, 2]])), [spot(true, "Den", true), spot(false, "Hall")], true),
+  cutAllNew: surveyNewSpotsText(st(P([[1, 2]])), [spot(true, "Den", true), spot(true, "Hall")], true),
+  older262: surveyNewSpotsText(st(P([[1, 2]])), [{ t: { new: false, zone: "Den" } }], true),
+  // Runs from before the plan, or that kept nothing, leave the count alone.
+  before: surveyNewSpotsText(st(P([[1, 2]]), { runs: [run(90, 5), run(120, 0)] }), [spot(true)], true),
+  // Once a run has kept stops from it, its spots aren't new any more.
+  driven: surveyNewSpotsText(st(P([[1, 2]]), { runs: [run(120, 3)] }), [spot(true)], true),
+  drivenFirst: surveyNewSpotsText(st(P([]), { runs: [run(100, 1)] }), [spot(true)], true),
+  drivenOff: surveyNewSpotsText(st(P([[1, 2]]), { runs: [run(120, 3)] }), [spot(true)], false),
+  // While it drives: no grey dots on the map to point at.
+  running: surveyNewSpotsText(st(P([[1, 2]]), { state: "running" }), [spot(true), spot(false)], true),
+  // Driving it again: those spots were new for the first run only.
+  again: surveyNewSpotsText(st(P([[1, 2]]), { state: "running", runs: [run(120, 3)] }), [spot(true)], true),
+  againStopping: surveyNewSpotsText(st(P([[1, 2]]), { state: "stopping", runs: [run(120, 3)] }), [spot(true)], false),
+  // Left out near places the user switched off: said apart from the grey stops.
+  mineSome: surveyNewSpotsText(st(P([[1, 2]])), [spot(true), spot(false), mine(), mine()], true),
+  mineAllNew: surveyNewSpotsText(st(P([[1, 2]])), [spot(true), mine()], true),
+  mineNoStops: surveyNewSpotsText(st(P([])), [spot(true), mine()], true),
+  mineOnly: surveyNewSpotsText(st(P([[1, 2]])), [mine()], true),
+};
+// ASCII on the way out: the pipe is decoded with the console's code page.
+console.log(JSON.stringify(out).replace(/[\u007f-\uffff]/g,
+    c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")));
+"""
+    out = _node(tmp_path, js)
+    assert out["none"] == "" and out["older"] == "" and out["empty"] == ""
+    assert out["all"] == out["before"] == " · all new, away from 1 earlier stop (grey)"
+    assert out["some"] == " · 1 new, 2 within a metre of the 2 earlier stops (grey), where no more new ones fit"
+    assert out["cut"] == (" · 0 new, 4 within a metre of the 1 earlier stop (grey), where no more new ones fit,"
+                          " except maybe in 2 rooms whose search ran out of time (fewer spots per room searches deeper)")
+    assert out["cutOne"] == (" · 1 new, 1 within a metre of the 1 earlier stop (grey), where no more new ones fit,"
+                             " except maybe in 2 rooms whose search ran out of time (fewer spots per room searches deeper)")
+    assert out["cutNew"] == (" · 1 new, 1 within a metre of the 1 earlier stop (grey), where no more new ones fit,"
+                             " except maybe in 1 room whose search ran out of time (fewer spots per room searches deeper)")
+    assert out["cutAllNew"] == (" · all new, away from 1 earlier stop (grey); more may fit in 1 room whose search"
+                                " ran out of time (fewer spots per room searches deeper)")
+    assert out["older262"] == " · 0 new, 1 within a metre of the 1 earlier stop (grey), where no more new ones fit"
+    assert out["driven"] == out["drivenFirst"] == " · a run has driven it since: press Plan spots for new ones"
+    assert out["drivenOff"] == ""
+    assert out["running"] == " · 1 new, 1 within a metre of the 1 earlier stop, where no more new ones fit"
+    assert out["again"] == out["againStopping"] == ""
+    mine = "2 left out, within a metre of places you switched off"
+    assert out["mineSome"] == (" · 1 new, 1 within a metre of the 1 earlier stop (grey), where no more new"
+                               " ones fit; " + mine)
+    assert out["mineAllNew"] == " · 1 new, away from 1 earlier stop (grey); 1 left out, within a metre of places you switched off"
+    assert out["mineNoStops"] == " · 1 left out, within a metre of places you switched off"
+    assert out["mineOnly"] == " · 1 left out, within a metre of places you switched off"
+
