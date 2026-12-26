@@ -1,0 +1,519 @@
+"""Receiver placement advice (placement.py, issue #81) and its API view.
+
+The model is upstream Hogster/BPS's (a Cramer-Rao error grid with a ranging
+noise fitted on the calibration pairs, and a greedy "best extra receiver"); the
+tests pin what the fork adds: slant-range heights, per-tracker heights, time
+weighting from the metre-based position history, identity matching of the
+calibration's receiver names, and that the view is admin-only and read-only.
+"""
+import asyncio
+import copy
+import json
+import math
+import types
+
+import numpy as np
+import pytest
+
+import bps
+from bps import history, placement as P
+from conftest import ADMIN, NON_ADMIN, make_hass
+
+SCALE = 50.0   # px per metre in the synthetic floors below
+
+
+def run(coro):
+    return asyncio.new_event_loop().run_until_complete(coro)
+
+
+def _rx(slug, x_m, y_m, height=None, **extra):
+    r = {"entity_id": slug, "cords": {"x": x_m * SCALE, "y": y_m * SCALE}}
+    if height is not None:
+        r["height"] = height
+    r.update(extra)
+    return r
+
+
+def _zone(name, x0, y0, x1, y1, **extra):
+    z = {"entity_id": name, "poly": True, "cords": [
+        {"x": x0 * SCALE, "y": y0 * SCALE}, {"x": x1 * SCALE, "y": y0 * SCALE},
+        {"x": x1 * SCALE, "y": y1 * SCALE}, {"x": x0 * SCALE, "y": y1 * SCALE}]}
+    z.update(extra)
+    return z
+
+
+def _house(receivers=None, zones=None, **top):
+    """Two rooms side by side, 8 x 5 m each; receivers only in the left one."""
+    floor = {
+        "name": "Home", "scale": SCALE,
+        "receivers": receivers if receivers is not None else [
+            _rx("rx_a", 1, 1), _rx("rx_b", 7, 1), _rx("rx_c", 1, 4), _rx("rx_d", 7, 4)],
+        "zones": zones if zones is not None else [
+            _zone("Left", 0, 0, 8, 5), _zone("Right", 8, 0, 16, 5)],
+    }
+    layout = {"floor": [floor]}
+    layout.update(top)
+    return layout
+
+
+def _track(points, floors=("Home",), zones=("",)):
+    """A snapshot_tracks()-shaped track from (t, x_m, y_m, gap, zone) points."""
+    zones = list(zones)
+    z_of = []
+    for p in points:
+        z = p[4] if len(p) > 4 else ""
+        if z not in zones:
+            zones.append(z)
+        z_of.append(zones.index(z))
+    return {"t": [p[0] for p in points], "x": [p[1] for p in points],
+            "y": [p[2] for p in points], "gap": [p[3] if len(p) > 3 else 0 for p in points],
+            "f": [0] * len(points), "z": z_of, "floors": list(floors), "zones": zones}
+
+
+def _stay(x, y, t0, seconds, step=30.0, zone=""):
+    return [(t0 + i * step, x, y, 0, zone) for i in range(int(seconds // step))]
+
+
+def _floor_report(layout, tracks=None, now=None, exclude=None, cal=None, **kw):
+    rep = P.analyze(layout, cal or {}, tracks or {}, now or 2_000_000.0, exclude=exclude, **kw)
+    json.dumps(rep)   # must be plain JSON (no numpy scalars) for json_response
+    return rep, rep["floors"][0]
+
+
+# --------------------------------------------------------------------------- #
+# Noise model
+# --------------------------------------------------------------------------- #
+def _pairs(n, err_frac=0.3, clip=False):
+    out = []
+    for i in range(n):
+        true = 1.0 + i
+        meas = true * math.exp(err_frac)
+        out.append({"tx": f"t{i}", "rx": f"r{i}", "true_m": true,
+                    "measured_m": 40.0 if clip else meas, "corrected_m": meas})
+    return out
+
+
+def test_noise_model_falls_back_to_the_default_without_enough_pairs():
+    a, b, factor, n = P.fit_noise_model(_pairs(P.MIN_PAIRS_FOR_FIT - 1), {})
+    assert (a, b, factor, n) == (P.DEFAULT_A, P.DEFAULT_B, {}, P.MIN_PAIRS_FOR_FIT - 1)
+
+
+def test_noise_model_fits_the_pairs_error_as_a_fraction():
+    a, b, factor, n = P.fit_noise_model(_pairs(12, 0.25), {})
+    assert n == 12
+    # |bias| 0.25 and the default 0.3 jitter: hypot = 0.39, flat in distance.
+    assert a == pytest.approx(math.hypot(0.25, 0.3), abs=1e-6)
+    assert b == pytest.approx(0.0, abs=1e-9)
+    assert all(v == pytest.approx(1.0) for v in factor.values())
+
+
+def test_noise_model_uses_the_pair_samples_for_jitter():
+    pairs = _pairs(10, 0.0)
+    samples = {f"t{i}|r{i}": [2.0, 2.0, 2.0, 2.0, 2.0, 2.0] for i in range(10)}
+    a, _, _, _ = P.fit_noise_model(pairs, samples)
+    assert a == pytest.approx(0.1)   # zero bias, zero jitter: floored at 0.1
+
+
+def test_noise_model_skips_clipped_and_garbage_pairs():
+    bad = _pairs(20, clip=True) + [
+        {"tx": "x", "rx": "y", "true_m": float("nan"), "measured_m": 2, "corrected_m": 2},
+        {"tx": "x", "rx": "y", "true_m": 0, "measured_m": 2, "corrected_m": 2},
+        {"tx": "x", "rx": "y", "true_m": True, "measured_m": 2, "corrected_m": 2},
+        {"tx": 3, "rx": "y", "true_m": 2, "measured_m": 2, "corrected_m": 2},
+        "junk", None,
+    ]
+    assert P.fit_noise_model(bad, {"x|y": ["a", None, float("inf")]})[3] == 0
+
+
+def test_a_noisy_receiver_gets_a_larger_factor():
+    pairs = []
+    for i in range(12):
+        err = 0.9 if i < 4 else 0.2
+        pairs.append({"tx": "loud" if i < 4 else f"t{i}", "rx": f"r{i}", "true_m": 3.0,
+                      "measured_m": 3.0 * math.exp(err), "corrected_m": 3.0 * math.exp(err)})
+    _, _, factor, _ = P.fit_noise_model(pairs, {})
+    assert factor["loud"] > 1.0 > factor["t5"]
+
+
+# --------------------------------------------------------------------------- #
+# Identity
+# --------------------------------------------------------------------------- #
+def test_factors_match_by_name_first_then_by_unique_hardware_token():
+    rec = [{"entity_id": "kitchen_probe_f17464", "scanner_uid": None},
+           {"entity_id": "renamed", "scanner_uid": "aa11bb"},
+           {"entity_id": "exact", "scanner_uid": None}]
+    factor = {"old_kitchen_f17464": 1.5, "hall_aa11bb": 0.7, "exact": 1.2}
+    assert P.resolve_factors(rec, factor) == {
+        "kitchen_probe_f17464": 1.5, "renamed": 0.7, "exact": 1.2}
+
+
+def test_an_ambiguous_or_placed_token_is_not_borrowed():
+    rec = [{"entity_id": "a_f17464", "scanner_uid": None},
+           {"entity_id": "b_00aa11", "scanner_uid": None},
+           {"entity_id": "c_00aa11x", "scanner_uid": None}]
+    factor = {"x_f17464": 1.5, "y_f17464": 0.7,   # two keys share the token
+              "b_00aa11": 1.1}                     # b's own name: exact match
+    rec.append({"entity_id": "z_00aa11", "scanner_uid": None})
+    out = P.resolve_factors(rec, factor)
+    assert "a_f17464" not in out                    # ambiguous token
+    assert out["b_00aa11"] == 1.1
+    assert "z_00aa11" not in out                    # the only key is a placed receiver's
+
+
+def test_one_scanner_placed_twice_counts_once():
+    layout = _house(receivers=[_rx("rx_a", 1, 1), _rx("rx_a", 7, 4), _rx("rx_b", 7, 1),
+                               _rx("rx_c", 1, 4)])
+    _, fl = _floor_report(layout)
+    assert [r["name"] for r in fl["receivers"]] == ["rx_a", "rx_b", "rx_c"]
+
+
+# --------------------------------------------------------------------------- #
+# Geometry
+# --------------------------------------------------------------------------- #
+def _err_at(x, y, receivers, tracker_h=1.0, a=0.6):
+    return float(P.error_field(np.array([x]), np.array([y]), receivers, a, 0.0, tracker_h)[0])
+
+
+def _ring_of(angles_deg, r=3.0, cx=5.0, cy=5.0):
+    return [(cx + r * math.cos(math.radians(a)), cy + r * math.sin(math.radians(a)), 1, None)
+            for a in angles_deg]
+
+
+def test_surrounded_beats_one_sided_at_the_same_distances():
+    around = _ring_of([0, 90, 180, 270])
+    one_side = _ring_of([150, 170, 190, 210])
+    assert _err_at(5, 5, around) < 0.75 * _err_at(5, 5, one_side)
+
+
+def test_collinear_receivers_cannot_fix_the_cross_axis():
+    line = [(0, 0, 1, None), (5, 0, 1, None), (10, 0, 1, None)]
+    assert _err_at(5, 0.0001, line) == pytest.approx(P.ERR_CAP_M, rel=0.2) or \
+        _err_at(5, 0.0001, line) > 3 * _err_at(5, 3, line)
+
+
+def test_out_of_range_or_single_receiver_is_capped():
+    assert _err_at(0, 0, [(1, 0, 1, None)]) == P.ERR_CAP_M
+    far = [(100, 0, 1, None), (0, 100, 1, None), (100, 100, 1, None)]
+    assert _err_at(0, 0, far) == P.ERR_CAP_M
+
+
+def test_a_receiver_high_above_says_little_about_the_map_position():
+    level = _ring_of([0, 90, 180]) + [(5, 5.8, 1, 1.0)]
+    high = _ring_of([0, 90, 180]) + [(5, 5.8, 1, 3.5)]
+    # Close to the high one, its slant range barely moves with the position:
+    # the near receiver that made the fix sharp is almost worthless up there.
+    assert _err_at(5, 5, high) > 1.5 * _err_at(5, 5, level)
+    assert _err_at(5, 5, high) == pytest.approx(_err_at(5, 5, _ring_of([0, 90, 180])), rel=0.1)
+
+
+def test_no_height_means_at_tracker_height():
+    a = [(0, 0, 1, None), (4, 0, 1, None), (2, 3, 1, None)]
+    b = [(0, 0, 1, 0.1), (4, 0, 1, 0.1), (2, 3, 1, 0.1)]
+    assert _err_at(2, 1, a, tracker_h=0.1) == pytest.approx(_err_at(2, 1, b, tracker_h=0.1))
+    assert _err_at(2, 1, b, tracker_h=0.1) < _err_at(2, 1, b, tracker_h=2.5)
+
+
+def test_tracker_height_matches_the_solver():
+    layouts = [
+        {}, {"tracker_height": 0.4}, {"tracker_height": True}, {"tracker_height": 9},
+        {"tracker_heights": {"tag": 0.1}, "tracker_height": 0.7},
+        {"tracker_heights": {"tag": float("nan")}}, {"tracker_heights": "junk"},
+        {"tracker_heights": {"tag": False}, "tracker_height": 0.3}, None,
+    ]
+    for lay in layouts:
+        for ent in ("tag", "other", None):
+            assert P.tracker_height(lay, ent) == bps._tracker_height(lay, ent), (lay, ent)
+
+
+# --------------------------------------------------------------------------- #
+# Time spent
+# --------------------------------------------------------------------------- #
+def test_point_dwell_caps_silences():
+    hb = 30.0
+    dropout = max(hb * history.DROPOUT_GAP_FACTOR, history.DROPOUT_GAP_MIN)
+    t = [0, 10, 40, 1000, 1030, 5000]
+    gap = [1, 0, 0, 0, history.GAP_DROPOUT, history.GAP_DROPOUT]
+    sec = P.point_dwell(t, gap, now_ts=5010, heartbeat=hb)
+    assert list(sec) == [10, 30, dropout, hb, hb, 10]
+    assert list(P.point_dwell([100], [0], now_ts=50, heartbeat=hb)) == [0]   # clock behind
+    assert len(P.point_dwell([], [], 0, hb)) == 0
+
+
+def test_zone_visits_count_short_visits_and_bounces():
+    pts = (_stay(1, 1, 0, 600, zone="A") + _stay(9, 1, 600, 30, zone="B")
+           + _stay(1, 1, 630, 600, zone="A") + _stay(9, 1, 1230, 600, zone="B"))
+    dwell, visits, flaps, bounces = P.zone_visits({"t": _track(pts)}, "Home", 1830, 30.0)
+    assert visits == {"A": 2, "B": 2}
+    assert flaps == {"B": 1}
+    assert bounces == {("A", "B"): 1}
+    assert dwell["A"] == pytest.approx(1200) and dwell["B"] == pytest.approx(630)
+
+
+def test_a_dropout_is_not_a_jump():
+    pts = (_stay(1, 1, 0, 600, zone="A") + [(700, 9, 1, history.GAP_DROPOUT, "B")]
+           + [(720, 1, 1, history.GAP_DROPOUT, "A")] + _stay(1, 1, 750, 300, zone="A"))
+    _, _, flaps, bounces = P.zone_visits({"t": _track(pts)}, "Home", 1100, 30.0)
+    assert not flaps and not bounces
+
+
+def test_other_floors_points_do_not_count():
+    tr = _track(_stay(9, 1, 0, 3600, zone="Right"), floors=("Home", "Up"))
+    tr["f"] = [1] * len(tr["t"])
+    dwell, visits, _, _ = P.zone_visits({"t": tr}, "Home", 3600, 30.0)
+    assert not dwell and not visits
+    layout = _house()
+    rep, fl = _floor_report(layout, {"t": tr}, now=3600)
+    assert fl["tracked_h"] == 0
+
+
+def test_snapshot_is_a_copy():
+    hist = history.PositionHistory(history.history_config({}))
+    hist.record("tag", 1000.0, 1.0, 2.0, "Home", SCALE, "Left")
+    snap = P.snapshot_tracks(hist)
+    hist.record("tag", 1100.0, 5.0, 2.0, "Home", SCALE, "Left")
+    assert list(snap["tag"]["t"]) == [1000.0]
+    assert snap["tag"]["floors"] == ["Home"] and snap["tag"]["zones"] == ["", "Left"]
+
+
+# --------------------------------------------------------------------------- #
+# Analysis
+# --------------------------------------------------------------------------- #
+def test_the_room_without_receivers_is_worst_and_gets_the_pick():
+    _, fl = _floor_report(_house())
+    assert fl["ok"]
+    assert [z["zone"] for z in fl["zones"]][0] == "Right"
+    assert fl["picks"] and fl["picks"][0]["zone"] == "Right"
+    assert fl["picks"][0]["gain_pct"] > 5
+    assert fl["picks"][0]["weighted_err_after_m"] < fl["picks"][0]["weighted_err_before_m"]
+    g = fl["grid"]
+    assert len(g["err"]) == len(g["in_zone"]) == g["nx"] * g["ny"]
+
+
+def test_picks_keep_their_distance():
+    _, fl = _floor_report(_house())
+    pts = [(r["x"], r["y"]) for r in fl["receivers"]]
+    for p in fl["picks"]:
+        for x, y in pts:
+            assert math.hypot(p["x"] - x, p["y"] - y) / SCALE >= P.MIN_SPACING_M - 1e-9
+        pts.append((p["x"], p["y"]))
+
+
+def test_time_spent_pulls_the_pick_to_where_people_are():
+    zones = [_zone("Left", 0, 0, 8, 5), _zone("Right", 8, 0, 16, 5), _zone("Far", 16, 0, 24, 5)]
+    recs = [_rx("rx_a", 1, 1), _rx("rx_b", 7, 1), _rx("rx_c", 1, 4), _rx("rx_d", 7, 4),
+            _rx("rx_e", 12, 2.5)]
+    layout = _house(receivers=recs, zones=zones)
+    _, empty = _floor_report(layout)
+    lived = {"me": _track(_stay(21, 2.5, 0, 6 * 3600, zone="Far"))}
+    _, busy = _floor_report(layout, lived, now=6 * 3600)
+    assert busy["tracked_h"] == pytest.approx(6.0, abs=0.1)
+    assert busy["picks"][0]["zone"] == "Far"
+    far_now = next(z for z in busy["zones"] if z["zone"] == "Far")
+    assert far_now["dwell_h"] == pytest.approx(6.0, abs=0.1)
+    # The same layout with nobody home still weighs every zone.
+    assert empty["picks"] and empty["tracked_h"] == 0
+
+
+def test_excluded_trackers_do_not_weigh():
+    layout = _house()
+    tracks = {"robot": _track(_stay(2, 2, 0, 6 * 3600, zone="Left"))}
+    rep, counted = _floor_report(layout, tracks, now=6 * 3600, exclude=[])
+    rep2, left_out = _floor_report(layout, tracks, now=6 * 3600, exclude=["robot"])
+    assert counted["tracked_h"] > 5 and left_out["tracked_h"] == 0
+    assert [t["used"] for t in rep2["trackers"]] == [False]
+
+
+def test_unfiltered_twins_are_left_out_by_default():
+    tr = _track(_stay(2, 2, 0, 3600, zone="Left"))
+    tracks = {"tag": tr, "tag_unfiltered": copy.deepcopy(tr), "lone_unfiltered": copy.deepcopy(tr)}
+    rep, fl = _floor_report(_house(), tracks, now=3600)
+    used = {t["entity"]: t["used"] for t in rep["trackers"]}
+    assert used == {"tag": True, "tag_unfiltered": False, "lone_unfiltered": True}
+    assert {t["entity"]: t["twin_of"] for t in rep["trackers"]}["tag_unfiltered"] == "tag"
+    assert fl["tracked_h"] == pytest.approx(2.0, abs=0.05)
+
+
+def test_each_tracker_is_weighed_at_its_own_height():
+    recs = [_rx("rx_a", 1, 1, 2.5), _rx("rx_b", 7, 1, 2.5), _rx("rx_c", 1, 4, 2.5),
+            _rx("rx_d", 7, 4, 2.5)]
+    layout = _house(receivers=recs, tracker_heights={"ankle": 0.1, "phone": 1.2})
+    tracks = {"ankle": _track(_stay(4, 2, 0, 3600, zone="Left")),
+              "phone": _track(_stay(4, 2, 0, 3 * 3600, zone="Left"))}
+    _, fl = _floor_report(layout, tracks, now=3 * 3600)
+    hs = {h["h"]: h for h in fl["heights"]}
+    assert set(hs) == {0.1, 1.2}
+    assert hs[1.2]["share"] > hs[0.1]["share"]
+    assert hs[0.1]["trackers"] == ["ankle"]
+    # Under receivers at 2.5 m an ankle tag (dz 2.4) is worse off than a phone.
+    _, ankle_only = _floor_report(layout, tracks, now=3 * 3600, exclude=["phone"])
+    _, phone_only = _floor_report(layout, tracks, now=3 * 3600, exclude=["ankle"])
+    left = lambda f: next(z for z in f["zones"] if z["zone"] == "Left")["err_m"]
+    assert left(ankle_only) > left(phone_only)
+
+
+def test_a_new_receiver_is_assumed_at_the_floors_usual_height():
+    recs = [_rx("rx_a", 1, 1, 0.1), _rx("rx_b", 7, 1, 0.1), _rx("rx_c", 1, 4, 2.0),
+            _rx("rx_d", 7, 4, 0.1)]
+    _, fl = _floor_report(_house(receivers=recs))
+    assert fl["picks"][0]["height_m"] == 0.1
+    _, fl = _floor_report(_house())
+    assert fl["picks"][0]["height_m"] is None
+
+
+def test_no_go_zones_take_no_weight_and_no_pick():
+    zones = [_zone("Left", 0, 0, 8, 5), _zone("Right", 8, 0, 16, 5),
+             _zone("Void", 8, 0, 16, 5, no_go=True)]
+    _, fl = _floor_report(_house(zones=zones))
+    assert all(p["zone"] != "Right" for p in fl["picks"])
+    g = fl["grid"]
+    xs = [g["x0"] + (i % g["nx"] + 0.5) * g["step"] for i in range(len(g["in_zone"]))]
+    assert not any(g["in_zone"][i] and xs[i] > 8.2 * SCALE for i in range(len(xs)))
+
+
+def test_offline_receivers_are_marked_but_still_count():
+    _, on = _floor_report(_house())
+    _, off = _floor_report(_house(), offline=["rx_a"])
+    assert [r["offline"] for r in off["receivers"]] == [True, False, False, False]
+    assert off["grid"]["err"] == on["grid"]["err"]
+
+
+def test_calibration_factors_reach_the_receivers():
+    matrix = []
+    for i in range(10):
+        noisy = i < 4
+        matrix.append({"tx": "rx_a" if noisy else "rx_b", "rx": "rx_c" if i % 2 else "rx_d",
+                       "true_m": 3.0, "measured_m": 3.0 * math.exp(0.9 if noisy else 0.2),
+                       "corrected_m": 3.0 * math.exp(0.9 if noisy else 0.2)})
+    cal = {"results": {"Home": {"matrix": matrix}}, "samples": {}}
+    rep, fl = _floor_report(_house(), cal=cal)
+    assert rep["model"]["calibrated"] and rep["model"]["pairs"] == 10
+    f = {r["name"]: r for r in fl["receivers"]}
+    assert f["rx_a"]["factor"] > f["rx_b"]["factor"] and f["rx_a"]["calibrated"]
+
+
+@pytest.mark.parametrize("floor", [
+    {"name": "F", "scale": 0, "receivers": [_rx("a", 1, 1)], "zones": [_zone("Z", 0, 0, 2, 2)]},
+    {"name": "F", "scale": SCALE, "receivers": [], "zones": [_zone("Z", 0, 0, 2, 2)]},
+    {"name": "F", "scale": SCALE, "receivers": [_rx("a", 1, 1)], "zones": []},
+    {"name": "F", "scale": float("nan"), "receivers": [_rx("a", 1, 1)], "zones": [_zone("Z", 0, 0, 2, 2)]},
+])
+def test_a_floor_without_the_basics_says_why(floor):
+    rep, fl = _floor_report({"floor": [floor]})
+    assert fl["ok"] is False and fl["reason"]
+
+
+def test_garbage_in_the_layout_is_skipped():
+    layout = _house()
+    fl = layout["floor"][0]
+    fl["receivers"] += [{"entity_id": "nan", "cords": {"x": float("nan"), "y": 1}},
+                        {"entity_id": None, "cords": {"x": 1, "y": 1}},
+                        {"entity_id": "nocords"}, "junk",
+                        _rx("tall", 3, 3, height=float("inf"))]
+    fl["zones"] += [{"entity_id": "bad", "cords": [{"x": "a"}]}, "junk",
+                    {"entity_id": "bow", "poly": True, "cords": [
+                        {"x": 0, "y": 0}, {"x": 100, "y": 100}, {"x": 100, "y": 0}, {"x": 0, "y": 100}]}]
+    layout["floor"] += ["junk", {"name": "Empty"}]
+    rep = P.analyze(layout, {"results": "junk", "samples": None}, {}, 1.0)
+    json.dumps(rep)
+    names = [r["name"] for r in rep["floors"][0]["receivers"]]
+    assert names == ["rx_a", "rx_b", "rx_c", "rx_d", "tall"]
+    assert rep["floors"][0]["receivers"][-1]["height"] is None
+    assert rep["floors"][1]["ok"] is False
+    assert P.analyze(None, None, None, 1.0)["floors"] == []
+
+
+def test_a_huge_floor_gets_coarser_cells():
+    zones = [_zone("Hall", 0, 0, 200, 200)]
+    recs = [_rx("a", 10, 10), _rx("b", 190, 10), _rx("c", 100, 190)]
+    _, fl = _floor_report(_house(receivers=recs, zones=zones))
+    g = fl["grid"]
+    assert g["nx"] * g["ny"] <= P.MAX_CELLS * 1.05
+    assert g["step"] > P.GRID_M * SCALE
+
+
+# --------------------------------------------------------------------------- #
+# The API view
+# --------------------------------------------------------------------------- #
+class _Req:
+    def __init__(self, hass, user=ADMIN, query=None):
+        self.app = {"hass": hass}
+        self.query = query or {}
+        self._user = user
+
+    def get(self, key, default=None):
+        return self._user if key == "hass_user" else default
+
+
+def _api_hass(tmp_path, layout=None):
+    hass = make_hass(tmp_path)
+    run(bps.save_bps_data(hass, layout or _house()))
+    return hass
+
+
+def test_the_view_refuses_non_admins(tmp_path):
+    hass = _api_hass(tmp_path)
+    resp = run(bps.BPSPlacementAPI().get(_Req(hass, user=NON_ADMIN)))
+    assert resp.status == 403
+
+
+def test_the_view_reports_and_changes_nothing(tmp_path):
+    hass = _api_hass(tmp_path)
+    hist = bps.get_position_history(hass)
+    for i in range(120):
+        hist.record("tag", 1_000_000.0 + 30 * i, 12.0, 2.5, "Home", SCALE, "Right")
+    hass.data["bps"]["rl_offline"] = ["rx_b"]
+    before = copy.deepcopy(bps.get_bps_data(hass))
+    hass._store_saves.clear()
+    resp = run(bps.BPSPlacementAPI().get(_Req(hass)))
+    assert resp.status == 200
+    rep = resp.json_body
+    json.dumps(rep)
+    fl = rep["floors"][0]
+    assert fl["ok"] and fl["tracked_h"] > 0
+    assert [r["offline"] for r in fl["receivers"]] == [False, True, False, False]
+    assert rep["history"]["enabled"] is True
+    assert hass._store_saves == [] and bps.get_bps_data(hass) == before
+
+
+def test_the_view_reads_exclusions_from_the_query(tmp_path):
+    hass = _api_hass(tmp_path)
+    hist = bps.get_position_history(hass)
+    for ent in ("tag", "tag_unfiltered", "robot"):
+        for i in range(10):
+            hist.record(ent, 1_000_000.0 + 30 * i, 12.0, 2.5, "Home", SCALE, "Right")
+    used = lambda q: {t["entity"]: t["used"]
+                      for t in run(bps.BPSPlacementAPI().get(_Req(hass, query=q))).json_body["trackers"]}
+    assert used({}) == {"robot": True, "tag": True, "tag_unfiltered": False}
+    assert used({"exclude": ""}) == {"robot": True, "tag": True, "tag_unfiltered": True}
+    assert used({"exclude": "robot, tag_unfiltered,,"}) == {
+        "robot": False, "tag": True, "tag_unfiltered": False}
+
+
+def test_exclusion_parsing_is_bounded():
+    assert bps._placement_exclude(None) is None
+    assert bps._placement_exclude("") == []
+    many = ",".join(f"t{i}" for i in range(500)) + "," + "x" * 300
+    out = bps._placement_exclude(many)
+    assert len(out) == bps.PLACEMENT_MAX_EXCLUDE and all(len(n) <= 255 for n in out)
+
+
+def test_history_off_means_no_time_weighting(tmp_path):
+    hass = _api_hass(tmp_path, _house(history_enabled=False))
+    hist = bps.get_position_history(hass)
+    hist.tracks["tag"] = history._Track()
+    hist.tracks["tag"].append(1_000_000.0, 12.0, 2.5, 0, 1)
+    hist.tracks["tag"].floors.append("Home")
+    resp = run(bps.BPSPlacementAPI().get(_Req(hass)))
+    rep = resp.json_body
+    assert rep["trackers"] == [] and rep["history"]["enabled"] is False
+
+
+def test_a_failing_analysis_is_a_500_not_a_crash(tmp_path, monkeypatch):
+    hass = _api_hass(tmp_path)
+
+    def boom(*a, **k):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(P, "analyze", boom)
+    resp = run(bps.BPSPlacementAPI().get(_Req(hass)))
+    assert resp.status == 500

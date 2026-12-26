@@ -6289,6 +6289,285 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     pollCalibration();
 
+    // --- Receiver placement (Receiver Calibration tab, issue #81) ------------
+    // Expected-error heat map per floor and the best spots for one or two more
+    // receivers (GET /api/bps/placement: admin only, changes nothing). Adapted
+    // from the placement advisor in upstream Hogster/BPS (MIT).
+    const PL_EXCLUDE_KEY = "bpsPlacementExclude";
+    let plData = null;
+    let plSeq = 0;
+    const plImgCache = {};
+
+    function plColor(err, alpha) {
+        // 0.5 m green -> 1.75 m yellow -> 3 m + red (the legend's gradient)
+        const t = Math.max(0, Math.min(1, (err - 0.5) / 2.5));
+        const hue = 140 - 140 * t;
+        return `hsla(${hue}, ${70 + 20 * t}%, ${42 + 8 * Math.sin(Math.PI * t)}%, ${alpha})`;
+    }
+
+    // Trackers left out of the time weighting, as saved in this browser: null
+    // when never chosen (the server then leaves out `_unfiltered` twins).
+    function plSavedExclude() {
+        try {
+            const v = JSON.parse(localStorage.getItem(PL_EXCLUDE_KEY));
+            return Array.isArray(v) ? v.filter(x => typeof x === "string") : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function plFloorImageUrl(floorName) {
+        const opt = Array.from(mapSelector.options)
+            .find(o => o.value && sameFloorName(floorName, removeExtension(o.value)));
+        return opt ? `/local/bps_maps/${encodeURIComponent(opt.value)}` : null;
+    }
+
+    function plLoadImage(url) {
+        if (!url) return Promise.resolve(null);
+        if (plImgCache[url]) return Promise.resolve(plImgCache[url]);
+        return new Promise((resolve) => {
+            const im = new Image();
+            im.onload = () => { plImgCache[url] = im; resolve(im); };
+            im.onerror = () => resolve(null);
+            im.src = url;
+        });
+    }
+
+    function plFmtH(h) {
+        if (!h) return "—";
+        return h < 1 ? `${Math.round(h * 60)} min` : `${h.toFixed(1)} h`;
+    }
+
+    function plFloor() {
+        if (!plData) return null;
+        const sel = document.getElementById("plFloor");
+        return plData.floors.find(f => f.name === sel.value) || plData.floors[0] || null;
+    }
+
+    function plStatusText(fl) {
+        const m = plData.model;
+        const parts = [m.calibrated
+            ? `Noise model fitted on ${m.pairs} receiver pairs from the calibration.`
+            : "No receiver calibration yet, so a generic noise model is used. Run calibration above for wall-aware results."];
+        const hist = plData.history || {};
+        if (fl && fl.tracked_h > 0) {
+            parts.push(`Weighted by ${fl.tracked_h.toFixed(1)} h of tracker time on this floor from the position history (it keeps ${hist.max_age_h} h).`);
+        } else if (hist.enabled === false) {
+            parts.push("The position history is off, so every zone weighs the same.");
+        } else {
+            parts.push("No position history on this floor for the selected trackers yet, so every zone weighs the same.");
+        }
+        if (fl && fl.heights && fl.heights.length > 1) {
+            parts.push("Trackers at " + fl.heights.map(h => `${h.h} m (${Math.round(h.share * 100)} %)`).join(" and ") + ".");
+        }
+        const off = fl && fl.receivers ? fl.receivers.filter(r => r.offline).length : 0;
+        if (off) parts.push(`${off} receiver${off > 1 ? "s are" : " is"} offline right now; the map counts ${off > 1 ? "them" : "it"} as working.`);
+        return parts.join(" ");
+    }
+
+    function plRenderTrackers() {
+        const host = document.getElementById("plTrackers");
+        const list = (plData && plData.trackers) || [];
+        if (!list.length) { host.style.display = "none"; host.innerHTML = ""; return; }
+        host.style.display = "";
+        host.innerHTML = '<span class="bps-pl-trk-title">Time counted from:</span>' + list.map(t =>
+            `<label class="bps-pl-check" title="${escHtml(t.entity)}"><input type="checkbox" data-pl-tracker="${escHtml(t.entity)}"${t.used ? " checked" : ""}> `
+            + `${escHtml(t.entity)} <span class="bps-pl-muted">${plFmtH(t.hours)} · ${t.height} m${t.twin_of ? " · unfiltered twin" : ""}</span></label>`
+        ).join("");
+    }
+
+    async function plRender() {
+        const fl = plFloor();
+        const body = document.getElementById("plBody");
+        const status = document.getElementById("plStatus");
+        if (!fl || !fl.ok) {
+            body.style.display = "none";
+            status.textContent = fl
+                ? `${fl.name}: ${fl.reason || "nothing to analyze"}.`
+                : "No floors to analyze yet.";
+            return;
+        }
+        status.textContent = plStatusText(fl);
+        body.style.display = "";
+        const seq = plSeq;
+        const im = await plLoadImage(plFloorImageUrl(fl.name));
+        if (seq !== plSeq || plFloor() !== fl) return;   // a newer render owns the canvas
+        const g = fl.grid;
+        const cv = document.getElementById("plCanvas");
+        // Layout coordinates live in the map's fixed 2000 px-wide world (the
+        // floor image is scaled to it: setupImageSize), not in image pixels.
+        const W = 2000;
+        const H = im && im.naturalWidth
+            ? Math.round(W * im.naturalHeight / im.naturalWidth)
+            : Math.ceil(Math.max(g.y0 + g.ny * g.step, ...fl.receivers.map(r => r.y)) + 40);
+        cv.width = W;
+        cv.height = Math.max(1, H);
+        const ctx = cv.getContext("2d");
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(0, 0, cv.width, cv.height);
+        if (im) {
+            ctx.drawImage(im, 0, 0, W, cv.height);
+            ctx.fillStyle = "rgba(255,255,255,0.35)";
+            ctx.fillRect(0, 0, W, cv.height);
+        }
+        // Heat cells: strong inside zones, faint outside.
+        for (let j = 0; j < g.ny; j++) {
+            for (let i = 0; i < g.nx; i++) {
+                const c = j * g.nx + i;
+                ctx.fillStyle = plColor(g.err[c], g.in_zone[c] ? 0.5 : 0.12);
+                ctx.fillRect(g.x0 + i * g.step, g.y0 + j * g.step, g.step + 0.6, g.step + 0.6);
+            }
+        }
+        const showZones = document.getElementById("plShowZones").checked;
+        const byZone = {};
+        fl.zones.forEach(z => { byZone[z.zone] = z; });
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(30,30,30,0.75)";
+        fl.zone_rings.forEach(z => {
+            ctx.beginPath();
+            z.ring.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])));
+            ctx.closePath();
+            ctx.stroke();
+        });
+        if (showZones) {
+            ctx.font = "600 28px system-ui, sans-serif";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            fl.zone_rings.forEach(z => {
+                const cx = z.ring.reduce((a, p) => a + p[0], 0) / z.ring.length;
+                const cy = z.ring.reduce((a, p) => a + p[1], 0) / z.ring.length;
+                const st = byZone[z.name];
+                const label = st ? `${z.name} · ${st.err_m.toFixed(1)} m` : z.name;
+                const tw = ctx.measureText(label).width;
+                ctx.fillStyle = "rgba(255,255,255,0.85)";
+                ctx.fillRect(cx - tw / 2 - 8, cy - 20, tw + 16, 38);
+                ctx.fillStyle = "#111";
+                ctx.fillText(label, cx, cy);
+            });
+        }
+        fl.receivers.forEach(r => {
+            ctx.beginPath();
+            ctx.arc(r.x, r.y, 14, 0, Math.PI * 2);
+            ctx.fillStyle = r.offline ? "#fff" : "hsl(217, 85%, 47%)";
+            ctx.fill();
+            ctx.lineWidth = 5;
+            ctx.strokeStyle = r.offline ? "hsl(217, 85%, 47%)" : "#fff";
+            ctx.stroke();
+        });
+        if (document.getElementById("plShowPicks").checked) {
+            fl.picks.forEach((p, i) => {
+                ctx.save();
+                ctx.translate(p.x, p.y);
+                ctx.beginPath();
+                for (let n = 0; n < 10; n++) {
+                    const rad = n % 2 ? 17 : 40;
+                    const a = -Math.PI / 2 + n * Math.PI / 5;
+                    ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
+                }
+                ctx.closePath();
+                ctx.fillStyle = "hsl(45, 100%, 52%)";
+                ctx.fill();
+                ctx.lineWidth = 4;
+                ctx.strokeStyle = "#111";
+                ctx.stroke();
+                ctx.fillStyle = "#111";
+                ctx.font = "700 26px system-ui, sans-serif";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(String(i + 1), 0, 3);
+                ctx.restore();
+            });
+        }
+
+        document.getElementById("plPicks").innerHTML = fl.picks.map((p, i) =>
+            `<div class="bps-pl-pick"><span class="num">${i + 1}</span><b>${escHtml(p.zone)}</b>`
+            + `<b class="big">−${p.gain_pct.toFixed(0)} %</b>`
+            + (i === 0 ? "Lowers" : "On top of #1, lowers")
+            + ` the expected error where people spend time on this floor from ${p.weighted_err_before_m.toFixed(2)} m to ${p.weighted_err_after_m.toFixed(2)} m.`
+            + ` In ${escHtml(p.zone)} itself: ${p.zone_err_before_m.toFixed(2)} → ${p.zone_err_after_m.toFixed(2)} m.`
+            + (p.height_m !== null && p.height_m !== undefined ? ` Assumes a mount at ${p.height_m} m, like your other receivers.` : "")
+            + `</div>`).join("")
+            || '<p class="bps-pl-note">No spot would make a meaningful difference: coverage is already even.</p>';
+
+        const rows = fl.zones.map(z => {
+            const flapPct = z.visits ? Math.round(100 * z.flaps / z.visits) : null;
+            return `<tr><td><span class="bps-pl-swatch" style="background:${plColor(z.err_m, 1)}"></span>${escHtml(z.zone)}</td>`
+                + `<td class="num">${z.err_m.toFixed(2)} m</td>`
+                + `<td class="num">${z.near_receivers}</td>`
+                + `<td class="num">${z.avg_dist_m.toFixed(1)} m</td>`
+                + `<td class="num">${plFmtH(z.dwell_h)}</td>`
+                + `<td class="num">${z.visits ? `${z.flaps} of ${z.visits}` : "—"}${flapPct !== null && flapPct >= 40 && z.visits >= 5 ? ' <span class="bps-pl-tag">jumpy</span>' : ""}</td></tr>`;
+        }).join("");
+        document.getElementById("plZones").innerHTML =
+            '<table class="bps-pl-table"><thead><tr><th>Zone</th>'
+            + '<th title="Average expected position error inside the zone">Expected error</th>'
+            + '<th title="Receivers within 6 m of the zone centre">Receivers ≤ 6 m</th>'
+            + '<th title="Average distance from the zone centre to every receiver on the floor">Avg. distance</th>'
+            + '<th title="Time the selected trackers were reported in the zone, from the position history">Time spent</th>'
+            + '<th title="Visits shorter than a minute between two other zones: what position jitter looks like">Short visits</th></tr></thead>'
+            + `<tbody>${rows}</tbody></table>`;
+
+        const bounces = (fl.bounces || []).slice(0, 4);
+        document.getElementById("plBounces").innerHTML = bounces.length
+            ? "Most frequent jumps that came straight back: " + bounces.map(b =>
+                `<b>${escHtml(b.from)} → ${escHtml(b.to)} → ${escHtml(b.from)}</b> (${b.n}×)`).join(", ")
+              + ". A receiver near that boundary helps, and so does a zone boundary that doesn't run through a spot where someone sits."
+            : "";
+    }
+
+    async function plRun() {
+        const btn = document.getElementById("plRun");
+        const status = document.getElementById("plStatus");
+        const seq = ++plSeq;
+        btn.disabled = true;
+        status.textContent = "Analyzing… this takes a few seconds.";
+        const exclude = plSavedExclude();
+        const url = "/api/bps/placement"
+            + (exclude === null ? "" : "?exclude=" + encodeURIComponent(exclude.join(",")));
+        let data = null;
+        try {
+            const res = await bpsFetch(url);
+            if (seq !== plSeq) return;
+            if (bpsDenied(res)) {
+                status.textContent = "Only Home Assistant administrators can run the placement analysis.";
+                return;
+            }
+            if (!res.ok) throw new Error(String(res.status));
+            data = await res.json();
+        } catch (e) {
+            if (seq === plSeq) status.textContent = "The analysis failed. See the Home Assistant log.";
+            return;
+        } finally {
+            if (seq === plSeq) btn.disabled = false;
+        }
+        if (seq !== plSeq) return;
+        plData = data;
+        btn.textContent = "Re-analyze";
+        const sel = document.getElementById("plFloor");
+        const prev = sel.value;
+        sel.innerHTML = plData.floors.map(f => `<option value="${escHtml(f.name)}">${escHtml(f.name)}</option>`).join("");
+        if (plData.floors.some(f => f.name === prev)) sel.value = prev;
+        else {
+            const cur = plData.floors.find(f => sameFloorName(f.name, SelMapName));
+            if (cur) sel.value = cur.name;
+        }
+        sel.style.display = plData.floors.length > 1 ? "" : "none";
+        plRenderTrackers();
+        plRender();
+    }
+
+    document.getElementById("plRun").addEventListener("click", plRun);
+    document.getElementById("plFloor").addEventListener("change", plRender);
+    document.getElementById("plShowPicks").addEventListener("change", plRender);
+    document.getElementById("plShowZones").addEventListener("change", plRender);
+    document.getElementById("plTrackers").addEventListener("change", (ev) => {
+        if (!ev.target || !ev.target.matches("input[data-pl-tracker]")) return;
+        const excluded = Array.from(document.querySelectorAll("#plTrackers input[data-pl-tracker]"))
+            .filter(i => !i.checked).map(i => i.dataset.plTracker);
+        try { localStorage.setItem(PL_EXCLUDE_KEY, JSON.stringify(excluded)); } catch (e) { /* private mode */ }
+        plRun();
+    });
+
     // Tab switching: show one panel at a time. The Map tab is active in the
     // markup so the canvas is visible (and sized) on load; the calibration
     // poll keeps running regardless of which tab is showing.
