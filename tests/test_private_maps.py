@@ -422,3 +422,148 @@ def test_a_linked_image_is_left_in_place_even_where_links_cannot_be_made(tmp_pat
     assert st.migrate_legacy_map_images(old, new) == ["Other.png"]
     assert (old / "Home.png").exists()
     assert not (new / "Home.png").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Linked or shared folders (review finding: the "identical copy" delete)
+# --------------------------------------------------------------------------- #
+def _alias_dir(link, target):
+    """Make `link` the same folder as `target`: a junction on Windows, else a symlink."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_a_www_folder_linked_to_the_private_one_loses_nothing(tmp_path, caplog):
+    # Someone who wants /local/bps_maps back links www/bps_maps to
+    # config/bps_maps. Every "public copy" is then the private file itself.
+    hass = make_hass(tmp_path)
+    private = _private(tmp_path)
+    (private / "Main floor.png").write_bytes(b"png")
+    (private / "Second.jpg").write_bytes(b"jpg")
+    try:
+        _alias_dir(tmp_path / "www" / "bps_maps", private)
+    except (OSError, NotImplementedError, ImportError):
+        pytest.skip("folder links not available here")
+    with caplog.at_level(logging.WARNING, logger=st.__name__):
+        run(st.migrate_legacy(hass))
+        run(st.migrate_legacy(hass))
+    assert (private / "Main floor.png").read_bytes() == b"png"
+    assert (private / "Second.jpg").read_bytes() == b"jpg"
+    assert (tmp_path / "www" / "bps_maps").exists()      # the user's link is kept
+    assert any("same folder" in r.getMessage() for r in caplog.records)
+
+
+def test_the_same_folder_check_wins_over_identical_copies(tmp_path, monkeypatch):
+    # The rule above on any OS: two folders reported as one are left alone,
+    # even where the "identical copy" rule would otherwise delete.
+    old = _public(tmp_path)
+    new = _private(tmp_path)
+    (old / "Home.png").write_bytes(b"same")
+    (new / "Home.png").write_bytes(b"same")
+    monkeypatch.setattr(st, "_same_folder", lambda a, b: True)
+    assert st.migrate_legacy_map_images(old, new) == []
+    assert (old / "Home.png").exists() and (new / "Home.png").exists()
+
+
+def test_same_folder_sees_through_links_but_not_lookalikes(tmp_path):
+    a = tmp_path / "a"
+    a.mkdir()
+    b = tmp_path / "b"
+    b.mkdir()
+    assert st._same_folder(a, a)
+    assert not st._same_folder(a, b)
+    assert not st._same_folder(a, tmp_path / "missing")
+    try:
+        _alias_dir(tmp_path / "alias", a)
+    except (OSError, NotImplementedError, ImportError):
+        pytest.skip("folder links not available here")
+    assert st._same_folder(tmp_path / "alias", a)
+
+
+def test_same_folder_still_sees_a_shared_mount(tmp_path, monkeypatch):
+    # A bind mount shows one folder at two paths that resolve() can't tell
+    # apart from two folders; the file identity still can.
+    a = tmp_path / "a"
+    a.mkdir()
+    try:
+        _alias_dir(tmp_path / "alias", a)
+    except (OSError, NotImplementedError, ImportError):
+        pytest.skip("folder links not available here")
+    monkeypatch.setattr(Path, "resolve", lambda self, strict=False: self)
+    assert st._same_folder(tmp_path / "alias", a)
+    assert not st._same_folder(tmp_path, a)
+
+
+def test_a_hard_linked_public_copy_is_dropped_and_the_private_one_kept(tmp_path):
+    old = _public(tmp_path)
+    new = _private(tmp_path)
+    (new / "Home.png").write_bytes(b"png")
+    try:
+        os.link(new / "Home.png", old / "Home.png")
+    except (OSError, NotImplementedError, AttributeError):
+        pytest.skip("hard links not available here")
+    assert st.migrate_legacy_map_images(old, new) == ["Home.png"]
+    assert (new / "Home.png").read_bytes() == b"png"
+    assert not old.exists()
+
+
+def test_a_www_folder_linked_elsewhere_is_emptied_but_the_link_kept(tmp_path):
+    hass = make_hass(tmp_path)
+    elsewhere = tmp_path / "nas" / "maps"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "Home.png").write_bytes(b"png")
+    try:
+        _alias_dir(tmp_path / "www" / "bps_maps", elsewhere)
+    except (OSError, NotImplementedError, ImportError):
+        pytest.skip("folder links not available here")
+    run(st.migrate_legacy(hass))
+    assert (st.maps_dir(hass) / "Home.png").read_bytes() == b"png"   # public no more
+    assert list(elsewhere.iterdir()) == []
+    assert (tmp_path / "www" / "bps_maps").exists()                  # not ours to remove
+    assert elsewhere.is_dir()
+
+
+def test_leftover_public_files_are_named_in_the_log(tmp_path, caplog):
+    hass = make_hass(tmp_path)
+    old = _public(tmp_path)
+    (old / "Basement.tif").write_bytes(b"tif")       # an old upload under an odd extension
+    (old / "bpsdata.txt").write_text("{not json")    # corrupt layout, kept for recovery
+    (old / "Home.png").write_bytes(b"png")
+    with caplog.at_level(logging.WARNING, logger=st.__name__):
+        run(st.migrate_legacy(hass))
+    warned = [r.getMessage() for r in caplog.records if "doesn't treat as floor plans" in r.getMessage()]
+    assert len(warned) == 1
+    assert "Basement.tif" in warned[0] and "bpsdata.txt" not in warned[0]
+    assert (old / "Basement.tif").exists()
+    assert (st.maps_dir(hass) / "Home.png").exists()
+
+
+def test_map_view_resolves_paths_off_the_event_loop(tmp_path, monkeypatch):
+    hass = make_hass(tmp_path)
+    (_private(tmp_path) / "Home.png").write_bytes(b"x")
+    state = {"in_executor": False, "checked": 0}
+
+    async def executor(func, *args):
+        state["in_executor"] = True
+        try:
+            return func(*args)
+        finally:
+            state["in_executor"] = False
+
+    real = bps._safe_maps_child
+
+    def guarded(*a, **k):
+        assert state["in_executor"], "path resolution ran on the event loop"
+        state["checked"] += 1
+        return real(*a, **k)
+
+    hass.async_add_executor_job = executor
+    monkeypatch.setattr(bps, "_safe_maps_child", guarded)
+    assert _get(hass, "Home.png").status == 200
+    assert _get(hass, "Gone.png").status == 404
+    assert _get(hass, "x.txt").status == 400
+    assert state["checked"] == 3

@@ -212,7 +212,8 @@ def migrate_legacy_map_images(legacy: Path, target: Path) -> list:
 
     Runs every boot and is idempotent, so an image restored from an old backup
     or dropped into the old folder by hand is moved too. Only image files are
-    moved; anything else in the old folder is not ours to touch.
+    moved; anything else in the old folder is not ours to touch, so it stays
+    (and is named in a warning, since it is still public).
 
     A name that already exists in the new folder is never overwritten. When
     both copies hold the same bytes the public one is simply deleted; when
@@ -220,14 +221,28 @@ def migrate_legacy_map_images(legacy: Path, target: Path) -> list:
     user can say which is right. A symlink is left too (moved, it would point
     outside the private folder and the map view would refuse it). The old
     folder is removed once it is empty. Returns the names that left ``www``.
+
+    When both paths are the same folder (one linked to the other, or one host
+    folder mounted at both), nothing is touched: every "public copy" would be
+    the private file itself, and deleting it would lose the floor plan.
     Blocking: call it from an executor.
     """
     target.mkdir(parents=True, exist_ok=True)
     if not legacy.is_dir():
         return []
+    if _same_folder(legacy, target):
+        _LOGGER.warning(
+            "www/bps_maps and config/%s are the same folder (a link or a shared "
+            "mount), so the floor plans in it are still public at /local/bps_maps. "
+            "BPS left them alone; remove the link to make them private.",
+            MAPS_DIRNAME)
+        return []
     moved = []
+    left = []
     for f in sorted(legacy.iterdir()):
         if f.suffix.lower() not in MAP_IMAGE_EXTS:
+            if f.name not in _LEGACY_DATA_FILES and f.is_file():
+                left.append(f.name)
             continue
         if f.is_symlink():
             _LOGGER.warning(
@@ -243,16 +258,46 @@ def migrate_legacy_map_images(legacy: Path, target: Path) -> list:
         except OSError as e:
             # One stuck file must not keep the others public.
             _LOGGER.error("Could not move map image %s out of www/bps_maps: %s", f.name, e)
-    try:
-        legacy.rmdir()  # only succeeds once it is empty
-    except OSError:
-        pass
+    if left:
+        # Not images BPS knows, so not moved; but anything here is public.
+        _LOGGER.warning(
+            "www/bps_maps still holds %s, which BPS doesn't treat as floor plans. "
+            "Anything in that folder is public at /local/bps_maps.",
+            ", ".join(left))
+    if not legacy.is_symlink() and not _is_junction(legacy):
+        try:
+            legacy.rmdir()  # only succeeds once it is empty
+        except OSError:
+            pass
     return moved
+
+
+# The old flat files _migrate_one handles (a corrupt one is left for recovery).
+_LEGACY_DATA_FILES = frozenset({"bpsdata.txt", "bps_calibration_state.json"})
+
+
+def _same_folder(a: Path, b: Path) -> bool:
+    """True when a and b are one folder: linked, junctioned or bind-mounted.
+
+    Compares the folders' identity (device + inode), which sees through a bind
+    mount where comparing resolved paths would not.
+    """
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _is_junction(p: Path) -> bool:
+    is_junction = getattr(p, "is_junction", None)  # Python 3.12+
+    return bool(is_junction and is_junction())
 
 
 def _move_map_image(f: Path, dest: Path) -> bool:
     """Take one image out of www; True when the public copy is gone. Blocking."""
     if dest.exists() or dest.is_symlink():
+        # The two folders are known to be different (see _same_folder), so f
+        # and dest are different names: deleting f can't delete dest.
         if (not dest.is_symlink() and dest.is_file()
                 and filecmp.cmp(f, dest, shallow=False)):
             f.unlink()  # the same picture is already private: drop the public copy

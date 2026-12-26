@@ -2404,15 +2404,25 @@ class BPSMapImageAPI(HomeAssistantView):
     name = "api:bps:map"
     requires_auth = True
 
+    @staticmethod
+    def _find(maps_path, filename):
+        """(target, exists) for a requested name; blocking, run in the executor.
+
+        aiohttp hands {filename} over percent-decoded, so "%2F" arrives as
+        "/": the same containment as uploads and the frontend view, plus the
+        image allowlist, keeps it to an image directly in config/bps_maps.
+        """
+        target = _safe_maps_child(maps_path, filename, _ALLOWED_MAP_EXTS)
+        return target, target is not None and target.is_file()
+
     async def get(self, request, filename):
         hass = request.app["hass"]
-        # aiohttp hands {filename} over percent-decoded, so "%2F" arrives as
-        # "/": the same containment as uploads and the frontend view, plus the
-        # image allowlist, keeps it to an image directly in config/bps_maps.
-        target = _safe_maps_child(maps_dir(hass), filename, _ALLOWED_MAP_EXTS)
+        # Resolving the path touches the disk, so it stays off the event loop.
+        target, exists = await hass.async_add_executor_job(
+            self._find, maps_dir(hass), filename)
         if target is None:
             return web.Response(status=400, text="Invalid map filename")
-        if not await hass.async_add_executor_job(target.is_file):
+        if not exists:
             return web.Response(status=404, text="Map not found")
         return web.FileResponse(
             path=target,

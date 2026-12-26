@@ -127,6 +127,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     const adjustZonesButton = document.createElement('button');
     const adjustSubZonesButton = document.createElement('button');
     let img = new Image();
+    // Floor-image bookkeeping (see fetchFloorImage). floorImageSeq is bumped by
+    // every change of floor image, so a slow download can never land on top of
+    // a newer pick, an upload or Clear Canvas. floorObjectUrl is the blob: URL
+    // img was last pointed at, ours to free. Declared up here, before the
+    // first await, so no handler can ever reach them in their dead zone.
+    let floorImageSeq = 0;
+    let floorObjectUrl = null;
     let tmpcords = null;
     let finalcords = {
         floor: [] // Array to manage multiple floors
@@ -3320,6 +3327,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     clearCanvasButton.addEventListener('click', () => {
         if (!checkCanvasImage()) return;
+        floorImageSeq++; // a floor still downloading must not come back
         removeListeners();
         drawAreaButton.remove();
         drawSubZoneButton.remove();
@@ -5531,10 +5539,16 @@ document.addEventListener('DOMContentLoaded', async () => {
             return null;
         }
     }
-    // Bumped by every change of floor image. The download above can take a
-    // while, so a floor picked (or uploaded) during it must win over the
-    // older pick that is still on its way.
-    let floorImageSeq = 0;
+
+    // Point img at a new floor picture, freeing the blob: URL it showed before.
+    // A newer picture can replace one that is still loading, and then the
+    // older load never settles; freeing here instead of only after a load
+    // means no floor plan stays pinned in memory that way.
+    function showFloorImage(src, isObjectUrl) {
+        if (floorObjectUrl && floorObjectUrl !== src) URL.revokeObjectURL(floorObjectUrl);
+        floorObjectUrl = isObjectUrl ? src : null;
+        img.src = src;
+    }
 
     // Display selected map
     async function selectExistingMap(value) {
@@ -5547,17 +5561,21 @@ document.addEventListener('DOMContentLoaded', async () => {
         selectedVertex = null;
         draggingZone = false;
         editTarget = null;
+        // The floor switches now, not when its picture arrives: anything that
+        // asks which floor is selected meanwhile (Delete Floor, calibration
+        // Reset) must get the floor that was picked, and keep getting it.
+        imgfilename = value;
+        mapname.value = removeExtension(value);
+        SelMapName = mapname.value;
         const src = await fetchFloorImage(value);
         if (seq !== floorImageSeq) {
+            // A newer pick, an upload or Clear Canvas came in meanwhile.
             if (src) URL.revokeObjectURL(src);
             return;
         }
         // An empty src fires the image's error event, so a failed download is
         // reported by the same onerror path as an image that won't decode.
-        img.src = src || "";
-        imgfilename = value;
-        mapname.value = removeExtension(value);
-        SelMapName = mapname.value;
+        showFloorImage(src || "", !!src);
         try {
             await setupCanvasWithImage(img, canvas);
         } finally {
@@ -5598,7 +5616,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const reader = new FileReader();
         reader.onload = function () {
             if (seq !== floorImageSeq) return; // another floor was picked meanwhile
-            img.src = reader.result;
+            showFloorImage(reader.result, false);
             setupCanvasWithImage(img, canvas).then(() => {
                 drawElements();
             });
@@ -5956,6 +5974,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             removefile = false;
         }
         if(saveresult){
+            floorImageSeq++; // a download of the deleted floor must not land now
             bpsToast("The floor named "+SelMapName+" has been removed!");
             console.log("Updated data:", finalcords); // Control the updated data
             ctx.clearRect(0, 0, canvas.width, canvas.height);
