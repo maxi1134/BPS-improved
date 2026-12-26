@@ -658,7 +658,7 @@ def test_clone_layout_for_entity_isolates_receiver_mutations_and_shares_zones():
                 ],
             }
         ],
-        "trackers": {"phone": 1.0},
+        "tracker_heights": {"phone": 1.0},
     }
     snapshot = copy.deepcopy(layout)
 
@@ -676,8 +676,8 @@ def test_clone_layout_for_entity_isolates_receiver_mutations_and_shares_zones():
     assert layout == snapshot
     assert clone_b == snapshot
 
-    # Read-only zones and trackers are shared by reference (zero deep-copy overhead).
-    assert clone_a["trackers"] is layout["trackers"]
+    # Read-only zones and tracker settings are shared by reference (zero deep-copy overhead).
+    assert clone_a["tracker_heights"] is layout["tracker_heights"]
     assert clone_a["floor"][0]["zones"] is layout["floor"][0]["zones"]
 
     # Edge cases: non-dict / empty / missing optional keys.
@@ -686,12 +686,13 @@ def test_clone_layout_for_entity_isolates_receiver_mutations_and_shares_zones():
     assert bps._clone_layout_for_entity({"floor": [{"name": "Empty"}]}) == {"floor": [{"name": "Empty"}]}
 
 
-def test_floor_zone_polygon_and_snap_caches_hit_and_invalidate_on_edit():
+def test_floor_zone_polygon_and_snap_caches_hit_and_invalidate_on_edit(monkeypatch):
     from shapely.geometry import Point
 
-    bps._FLOOR_ZONE_POLY_CACHE.clear()
-    bps._BUFFERED_POLY_CACHE.clear()
-    bps._SNAP_REGION_CACHE.clear()
+    # Empty caches for this test only; the module's own come back afterwards,
+    # so nothing it fills stays warm for the tests after it.
+    for name in ("_FLOOR_ZONE_POLY_CACHE", "_BUFFERED_POLY_CACHE", "_SNAP_REGION_CACHE"):
+        monkeypatch.setattr(bps, name, {})
 
     def _make_data(x_max=100.0):
         return [{

@@ -673,8 +673,11 @@ def _clone_layout_for_entity(layout):
 
     Per-entity processing (update_receiver_radii) only mutates receiver['distance']
     and receiver['cords']['r']. All other structures (floor zones, subzones,
-    trackers, floor metadata) are read-only during tracking and can be safely
-    shared by reference instead of deep-copying the full layout every cycle.
+    calibration, the tracker_* settings, floor metadata) are read-only during
+    tracking and are shared by reference with the live layout instead of
+    deep-copying the full layout every cycle. Tracking must therefore never
+    write into them: tests/test_zone_cache.py runs the loop over a layout that
+    refuses every write.
     """
     if not isinstance(layout, dict):
         return copy.deepcopy(layout)
@@ -1723,6 +1726,25 @@ def _get_buffered_polygon(polygon, buffer_size):
     return buffered
 
 
+def _zone_cache_key(zone):
+    """What _floor_zone_polygons reads from a zone, as a cache key.
+
+    None for a zone it skips (fewer than 3 cords): those are never read
+    further, so a malformed short zone keeps being ignored instead of raising.
+    A zone this cannot describe (a point without y, a missing entity_id) makes
+    it raise, and an odd entity_id (an array) makes the key unhashable; either
+    way the caller builds that floor without the cache, so the tracking loop
+    sees what it saw before the caches. The name's type is part of the key:
+    1, 1.0 and True are equal, but each is reported as written.
+    """
+    cords = zone.get("cords") or ()
+    if len(cords) < 3:
+        return None
+    entity_id = zone["entity_id"]
+    return (type(entity_id), entity_id, bool(zone.get("poly")), bool(zone.get("no_go")),
+            tuple((c["x"], c["y"]) for c in cords))
+
+
 def _floor_zone_polygons(data, entity, floor_name):
     """Yield (zone entity_id, polygon, buffer_size, no_go) for the floor.
 
@@ -1754,19 +1776,15 @@ def _floor_zone_polygons(data, entity, floor_name):
             for floor in entity_data["data"]["floor"]:
                 if floor["name"] == floor_name:
                     zones = floor["zones"]
-                    cache_key = (
-                        floor_name,
-                        tuple(
-                            (
-                                z.get("entity_id"),
-                                bool(z.get("poly")),
-                                bool(z.get("no_go")),
-                                tuple((c["x"], c["y"]) for c in (z.get("cords") or ())),
-                            )
-                            for z in zones
-                        ),
-                    )
-                    cached = _FLOOR_ZONE_POLY_CACHE.get(cache_key)
+                    try:
+                        cache_key = (floor_name, tuple(_zone_cache_key(z) for z in zones))
+                        cached = _FLOOR_ZONE_POLY_CACHE.get(cache_key)
+                    except (TypeError, KeyError, AttributeError):
+                        # A hand-edited zone (or floor name) the key can't
+                        # describe or hash: build this floor uncached, so the
+                        # tracking loop gets the answer, or the error, it got
+                        # before the caches.
+                        cache_key = cached = None
                     if cached is not None:
                         yield from cached
                         continue
@@ -1805,9 +1823,10 @@ def _floor_zone_polygons(data, entity, floor_name):
                         built.append((zone["entity_id"], polygon, buffer_size, bool(zone.get("no_go"))))
 
                     result_tuple = tuple(built)
-                    if len(_FLOOR_ZONE_POLY_CACHE) >= 256:
-                        _FLOOR_ZONE_POLY_CACHE.clear()
-                    _FLOOR_ZONE_POLY_CACHE[cache_key] = result_tuple
+                    if cache_key is not None:
+                        if len(_FLOOR_ZONE_POLY_CACHE) >= 256:
+                            _FLOOR_ZONE_POLY_CACHE.clear()
+                        _FLOOR_ZONE_POLY_CACHE[cache_key] = result_tuple
                     yield from result_tuple
 
 
