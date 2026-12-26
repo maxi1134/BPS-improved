@@ -696,11 +696,52 @@ class BpsMapCard extends HTMLElement {
     }
   }
 
+  // Floor images are served only to logged-in users, from /api/bps/map/<file>
+  // (until 2.2.4 they sat in www/bps_maps, which Home Assistant serves to
+  // anyone at /local/bps_maps).
+  static mapApiUrl(name) {
+    return `/api/bps/map/${encodeURIComponent(name)}`;
+  }
+
+  static isMapApiUrl(url) {
+    return String(url).startsWith("/api/bps/map/");
+  }
+
+  // A percent-encoded name as the old /local URL would have decoded it, or
+  // the name itself when it isn't valid percent-encoding.
+  static decodeName(name) {
+    try {
+      return decodeURIComponent(name);
+    } catch (e) {
+      return name;
+    }
+  }
+
+  // The BPS map file an `image:` names, else null. That is the old public
+  // /local/bps_maps/<file>, whose files have moved, or /api/bps/map/<file>;
+  // either as a path or as a full URL. The card then loads the file from its
+  // own Home Assistant with the login: a plain <img> on the API URL would
+  // only collect 401s, and those count towards Home Assistant's IP ban.
+  static mapFileFromImage(image) {
+    let u;
+    try {
+      u = new URL(String(image), "http://bps.invalid");
+    } catch (e) {
+      return null;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    const m = u.pathname.match(/^\/(?:local\/bps_maps|api\/bps\/map)\/([^/]+)$/);
+    return m ? BpsMapCard.decodeName(m[1]) : null;
+  }
+
   async _resolveMapUrl(resolvedFloorName) {
-    if (this._config.image) return this._config.image;
+    if (this._config.image) {
+      const file = BpsMapCard.mapFileFromImage(this._config.image);
+      return file ? BpsMapCard.mapApiUrl(file) : this._config.image;
+    }
     const explicitMap = String(this._config.map_file || "").trim();
     if (explicitMap) {
-      return `/local/bps_maps/${explicitMap}`;
+      return BpsMapCard.mapApiUrl(BpsMapCard.decodeName(explicitMap));
     }
 
     const floorName = String(resolvedFloorName || this._config.floor || "").trim();
@@ -713,13 +754,13 @@ class BpsMapCard extends HTMLElement {
     }
     const maps = await mapsRes.json();
     if (!Array.isArray(maps) || maps.length === 0) {
-      throw new Error("No map files found in /local/bps_maps.");
+      throw new Error("No map files found in config/bps_maps.");
     }
 
     const normalizedFloor = this._normalize(floorName);
     const exactName = maps.find((m) => this._normalize(m) === normalizedFloor);
     if (exactName) {
-      return `/local/bps_maps/${exactName}`;
+      return BpsMapCard.mapApiUrl(exactName);
     }
 
     const byBaseName = maps.find((m) => {
@@ -727,15 +768,37 @@ class BpsMapCard extends HTMLElement {
       return this._normalize(base) === normalizedFloor;
     });
     if (byBaseName) {
-      return `/local/bps_maps/${byBaseName}`;
+      return BpsMapCard.mapApiUrl(byBaseName);
     }
 
     throw new Error(
-      `No map image matched floor "${floorName}". Add map_file, image, or rename a file in /local/bps_maps.`,
+      `No map image matched floor "${floorName}". Add map_file, image, or rename a file in config/bps_maps.`,
     );
   }
 
-  _loadFloorImage(url, expectedGen) {
+  // An /api/bps/map/ image needs the Bearer token, which an <img> can't
+  // send: fetch it with _apiFetch and draw it from a blob: URL instead.
+  async _loadFloorImage(url, expectedGen) {
+    if (!BpsMapCard.isMapApiUrl(url)) {
+      await this._loadImageElement(url, url, expectedGen);
+      return;
+    }
+    const res = await this._apiFetch(url);
+    if (!res) throw new Error("BPS auth not ready (no token / backing off)");
+    if (!res.ok) throw new Error(`Could not load floor image (${res.status}): ${url}`);
+    const blob = await res.blob();
+    if (expectedGen !== this._runGeneration) return;
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      await this._loadImageElement(objectUrl, url, expectedGen);
+    } finally {
+      // The decoded picture stays in the <img> (and draws) after this; the
+      // URL itself is only needed while it loads.
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  _loadImageElement(src, url, expectedGen) {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.crossOrigin = "anonymous";
@@ -750,7 +813,7 @@ class BpsMapCard extends HTMLElement {
         resolve();
       };
       img.onerror = () => reject(new Error(`Could not load floor image: ${url}`));
-      img.src = url;
+      img.src = src;
     });
   }
 
@@ -1162,7 +1225,7 @@ class BpsMapCardEditor extends HTMLElement {
     root.appendChild(entRow);
     this._inputs.entities = entInp;
 
-    mk("Map file (optional, filename in www/bps_maps)", "map_file", "text", "floor.png");
+    mk("Map file (optional, filename in config/bps_maps)", "map_file", "text", "floor.png");
     mk("Image URL (optional, overrides map file)", "image", "text", "https://...");
     mk("Poll interval (seconds)", "poll_interval", "number", "3");
     mk("Label scale (percent, e.g. 100 or 200)", "scale_labels", "number", "100");

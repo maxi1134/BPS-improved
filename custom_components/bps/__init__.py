@@ -46,6 +46,8 @@ from .storage import (
     get_bps_data,
     get_bps_data_for_edit,
     load_bps_data,
+    MAP_IMAGE_EXTS,
+    maps_dir,
     migrate_legacy,
     save_bps_data,
 )
@@ -123,12 +125,23 @@ SOLVER_ROBUST_F_SCALE = 0.3
 # Uploaded floor-plan maps: accepted image extensions and a size cap. Client
 # filenames are never trusted for filesystem paths (see _safe_maps_child).
 # .jfif/.jpe are ordinary JPEG variants a browser's image/jpeg picker yields.
-_ALLOWED_MAP_EXTS = {
-    ".png", ".jpg", ".jpeg", ".jfif", ".jpe", ".gif", ".webp", ".bmp", ".svg", ".avif",
-}
+# They live in config/bps_maps (storage.maps_dir), which Home Assistant does
+# not serve; clients load them through BPSMapImageAPI with their login.
+_ALLOWED_MAP_EXTS = MAP_IMAGE_EXTS
 MAX_MAP_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
-# Non-map files that live in www/bps_maps and must never be deletable via the
-# save_text "remove" field (that field is only meant to drop an old map image).
+# Content types for the map view, pinned rather than guessed: a host's
+# mimetypes registry can lack .avif/.jfif or map an extension oddly.
+_MAP_CONTENT_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".jfif": "image/jpeg", ".jpe": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".svg": "image/svg+xml",
+    ".avif": "image/avif",
+}
+# Non-map files that once lived in the maps folder and must never be deletable
+# via the save_text "remove" field (that field only drops an old map image).
 _PROTECTED_MAPS_FILES = {"bpsdata.txt", "bps_calibration_state.json"}
 # Tracker icons land in www/bps_icons, which Home Assistant serves to anyone
 # at /local/bps_icons/ with a content type guessed from the extension. Images
@@ -1894,6 +1907,7 @@ async def async_setup(hass, config):
             hass.http.register_view(BPSFrontendView())
             hass.http.register_view(BPSSaveAPIText())
             hass.http.register_view(BPSMapsListAPI())
+            hass.http.register_view(BPSMapImageAPI())
             hass.http.register_view(BPSTrackerIconsListAPI())
             hass.http.register_view(BPSUploadTrackerIconAPI())
             hass.http.register_view(BPSReadAPIText())
@@ -1908,7 +1922,9 @@ async def async_setup(hass, config):
             hass.data["bps_views_registered"] = True
 
         config_path = hass.config.path()
-        target_dir = os.path.join(config_path, "www", "bps_maps")
+        # Floor-plan images: config/bps_maps, outside www so /local/ never
+        # serves them (migrate_legacy moves any old www/bps_maps images here).
+        target_dir = str(maps_dir(hass))
         tracker_icons_dir = os.path.join(config_path, "www", "bps_icons")
 
         try:
@@ -1960,9 +1976,10 @@ async def async_setup(hass, config):
         else:
             _LOGGER.info("BPS sidebar panel is disabled by integration options.")
 
-        # Move any legacy www/bps_maps flat files into the Store (once), then
-        # load the layout into the in-memory cache. Store writes are atomic, so
-        # a crash can no longer leave a 0-byte layout (issue #104).
+        # Move any legacy www/bps_maps flat files into the Store (once) and the
+        # map images into config/bps_maps (every boot), then load the layout
+        # into the in-memory cache. Store writes are atomic, so a crash can no
+        # longer leave a 0-byte layout (issue #104).
         await migrate_legacy(hass)
         await load_bps_data(hass)
         # Layout is loaded, so the history settings are readable: bring the
@@ -2155,7 +2172,7 @@ class BPSSaveAPIText(HomeAssistantView):
         except (ValueError, TypeError):
             return web.Response(status=400, text="Coordinates must be valid JSON")
 
-        maps_path = hass.config.path("www/bps_maps")
+        maps_path = str(maps_dir(hass))
 
         try: # Persist the layout to the store + handle map upload/removal
             # Serialized with the calibration writers so read-modify-write
@@ -2373,8 +2390,46 @@ class BPSScannerLinkingAPI(HomeAssistantView):
         return web.json_response(data)
 
 
+class BPSMapImageAPI(HomeAssistantView):
+    """Serve one floor-plan image from config/bps_maps to logged-in users.
+
+    Replaces the old /local/bps_maps/<file>, which Home Assistant served to
+    anyone without a login. The panel and the card fetch it with their Bearer
+    token and draw it from a blob: URL. Reading is for every logged-in user
+    (like the panel and the card); changing maps stays admin-only, through
+    save_text.
+    """
+
+    url = "/api/bps/map/{filename}"
+    name = "api:bps:map"
+    requires_auth = True
+
+    async def get(self, request, filename):
+        hass = request.app["hass"]
+        # aiohttp hands {filename} over percent-decoded, so "%2F" arrives as
+        # "/": the same containment as uploads and the frontend view, plus the
+        # image allowlist, keeps it to an image directly in config/bps_maps.
+        target = _safe_maps_child(maps_dir(hass), filename, _ALLOWED_MAP_EXTS)
+        if target is None:
+            return web.Response(status=400, text="Invalid map filename")
+        if not await hass.async_add_executor_job(target.is_file):
+            return web.Response(status=404, text="Map not found")
+        return web.FileResponse(
+            path=target,
+            headers={
+                "Content-Type": _MAP_CONTENT_TYPES[target.suffix.lower()],
+                # Never let a shared cache keep a floor plan, and revalidate so
+                # a map replaced under the same name shows up straight away.
+                "Cache-Control": "private, no-cache",
+                # An uploaded .svg must not run script if it is opened directly.
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+
 class BPSMapsListAPI(HomeAssistantView):
-    """API to list map files in /www/bps_maps."""
+    """API to list map files in config/bps_maps."""
     url = "/api/bps/maps"
     name = "api:bps:maps"
     requires_auth = True
@@ -2392,7 +2447,7 @@ class BPSMapsListAPI(HomeAssistantView):
     async def get(self, request):
         """Return a list of map files as JSON."""
         hass = request.app["hass"]
-        maps_path = hass.config.path("www/bps_maps")
+        maps_path = str(maps_dir(hass))
 
         try:
             file_names = await hass.async_add_executor_job(self._list_map_files, maps_path)

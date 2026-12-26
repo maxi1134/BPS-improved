@@ -41,6 +41,7 @@ The setup panel
 - [Offline receivers](#offline-receivers) — dead proxies are flagged red in the panel, updating live.
 - [Debugging tab](#debugging-tab) — a live view of how every receiver and beacon links to Bermuda, to untangle naming mismatches and quiet nodes.
 - [Only admins can change BPS](#only-admins-can-change-bps) — everyone can look at the map; only Home Assistant administrators can change it.
+- [Floor plans stay private](#floor-plans-stay-private) — map images need a Home Assistant login, instead of sitting in `www` for anyone to fetch.
 
 Accuracy
 - [Receiver auto-calibration](#receiver-auto-calibration) — the probes calibrate each other, continuously.
@@ -241,6 +242,24 @@ Everyone in my house can open the BPS panel and the map card, and that's the poi
 Now all of that is for Home Assistant administrators only. Anyone else still sees everything (the map, the history, the Debugging tab), with a **View only** note under the tabs, and if they try to change something the panel tells them why it didn't stick.
 
 Tracker icon uploads also take images only now (PNG, JPEG, WebP or SVG, up to 5 MB). Home Assistant serves them to anyone from `/local/bps_icons/`, so a web page had no business landing there. If you ran 2.2.2 or earlier with non-admin accounts in your Home Assistant, have a quick look in `config/www/bps_icons` for files you didn't put there: the old upload took anything.
+
+### Floor plans stay private
+
+A floor plan is a picture of the inside of my home, and up to 2.2.3 BPS kept it in `config/www/bps_maps`. Home Assistant serves everything in `www` at `/local/` to anyone who can reach it, no login needed, and the file is simply named after the floor. So `/local/bps_maps/Main floor.png` was one lucky guess away.
+
+The images now live in `config/bps_maps`, which Home Assistant doesn't serve. The panel and the map card fetch them with your login, from `/api/bps/map/<file>`.
+
+There's nothing to do on your side:
+
+- When 2.2.4 starts, BPS moves your images out of `www/bps_maps` and removes the folder once it's empty. It checks again on every start, so an image restored from an old backup gets moved too.
+- It never overwrites an image. If `config/bps_maps` already holds a different picture under the same name, the old copy stays where it is (still public) and the log says so, so you can decide which one is right.
+- A map card whose `image:` still points at `/local/bps_maps/<file>` keeps working: the card loads that file from its new home.
+
+One thing stops working on purpose: anything outside BPS that linked to `/local/bps_maps/<file>` directly, like a picture-elements card.
+
+Tracker icons stay in `config/www/bps_icons` for now. They're generic pictures, not a map of your home.
+
+This is a port of [Hogster/BPS#58](https://github.com/Hogster/BPS/pull/58) from upstream BPS.
 
 ## Polygon zones
 

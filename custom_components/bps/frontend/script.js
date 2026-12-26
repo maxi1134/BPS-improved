@@ -5512,8 +5512,33 @@ document.addEventListener('DOMContentLoaded', async () => {
         ctx.restore();
     }
 
+    // Floor images are served only to logged-in users, from
+    // /api/bps/map/<file> (until 2.2.4 they sat in www/bps_maps, which Home
+    // Assistant serves to anyone at /local/). An <img> can't send the Bearer
+    // token, so the file is fetched through bpsFetch and drawn from a blob:
+    // URL. Resolves to null when it can't be fetched.
+    async function fetchFloorImage(name) {
+        const url = `/api/bps/map/${encodeURIComponent(name)}`;
+        try {
+            const res = await bpsFetch(url);
+            if (!res.ok) {
+                console.error(`Failed to fetch floor image ${name}: ${res.status}`);
+                return null;
+            }
+            return URL.createObjectURL(await res.blob());
+        } catch (e) {
+            console.error(`Failed to fetch floor image ${name}:`, e);
+            return null;
+        }
+    }
+    // Bumped by every change of floor image. The download above can take a
+    // while, so a floor picked (or uploaded) during it must win over the
+    // older pick that is still on its way.
+    let floorImageSeq = 0;
+
     // Display selected map
     async function selectExistingMap(value) {
+        const seq = ++floorImageSeq;
         // Abandon any in-progress draw/edit so its handlers and half-built
         // polygon can't bleed onto the newly-selected floor.
         removeListeners();
@@ -5522,11 +5547,24 @@ document.addEventListener('DOMContentLoaded', async () => {
         selectedVertex = null;
         draggingZone = false;
         editTarget = null;
-        img.src = `/local/bps_maps/${value}`;
+        const src = await fetchFloorImage(value);
+        if (seq !== floorImageSeq) {
+            if (src) URL.revokeObjectURL(src);
+            return;
+        }
+        // An empty src fires the image's error event, so a failed download is
+        // reported by the same onerror path as an image that won't decode.
+        img.src = src || "";
         imgfilename = value;
         mapname.value = removeExtension(value);
         SelMapName = mapname.value;
-        await setupCanvasWithImage(img, canvas);
+        try {
+            await setupCanvasWithImage(img, canvas);
+        } finally {
+            // The decoded picture stays in img (and draws) after this; the
+            // URL itself is only needed while it loads.
+            if (src) URL.revokeObjectURL(src);
+        }
         new_floor = false;
         drawElements();
         historyAfterFloorChange();
@@ -5555,8 +5593,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         mapname.value = removeExtension(file.name);
         SelMapName = mapname.value;
 
+        // An existing floor still downloading must not land on top of this.
+        const seq = ++floorImageSeq;
         const reader = new FileReader();
         reader.onload = function () {
+            if (seq !== floorImageSeq) return; // another floor was picked meanwhile
             img.src = reader.result;
             setupCanvasWithImage(img, canvas).then(() => {
                 drawElements();
