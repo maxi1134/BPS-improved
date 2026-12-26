@@ -632,3 +632,115 @@ def test_the_weight_radius_override_still_governs_the_weight():
     # Without the override the fit is dragged onto the collapsed receiver.
     assert math.hypot(without[0] - 600.0, without[1] - 500.0) < \
         math.hypot(with_override[0] - 600.0, with_override[1] - 500.0)
+
+
+# --------------------------------------------------------------------------- #
+# Per-entity layout cloning & Shapely geometry caches
+# --------------------------------------------------------------------------- #
+def test_clone_layout_for_entity_isolates_receiver_mutations_and_shares_zones():
+    import copy
+
+    layout = {
+        "floor": [
+            {
+                "name": "Ground",
+                "scale": 40.0,
+                "receivers": [
+                    {"entity_id": "rx_a", "cords": {"x": 10, "y": 20, "r": 0.0}},
+                    {"entity_id": "rx_b", "cords": {"x": 50, "y": 60, "r": 0.0}},
+                ],
+                "zones": [
+                    {
+                        "entity_id": "kitchen",
+                        "poly": True,
+                        "cords": [{"x": 0, "y": 0}, {"x": 100, "y": 0}, {"x": 100, "y": 100}, {"x": 0, "y": 100}],
+                    }
+                ],
+            }
+        ],
+        "trackers": {"phone": 1.0},
+    }
+    snapshot = copy.deepcopy(layout)
+
+    clone_a = bps._clone_layout_for_entity(layout)
+    clone_b = bps._clone_layout_for_entity(layout)
+
+    assert clone_a == snapshot
+    assert clone_b == snapshot
+
+    # Mutations performed by update_receiver_radii must not leak across entities or to layout.
+    clone_a["floor"][0]["receivers"][0]["distance"] = 3.21
+    clone_a["floor"][0]["receivers"][0]["cords"]["r"] = 128.4
+    clone_a["floor"][0]["receivers"][1].pop("distance", None)
+
+    assert layout == snapshot
+    assert clone_b == snapshot
+
+    # Read-only zones and trackers are shared by reference (zero deep-copy overhead).
+    assert clone_a["trackers"] is layout["trackers"]
+    assert clone_a["floor"][0]["zones"] is layout["floor"][0]["zones"]
+
+    # Edge cases: non-dict / empty / missing optional keys.
+    assert bps._clone_layout_for_entity([]) == []
+    assert bps._clone_layout_for_entity({}) == {}
+    assert bps._clone_layout_for_entity({"floor": [{"name": "Empty"}]}) == {"floor": [{"name": "Empty"}]}
+
+
+def test_floor_zone_polygon_and_snap_caches_hit_and_invalidate_on_edit():
+    from shapely.geometry import Point
+
+    bps._FLOOR_ZONE_POLY_CACHE.clear()
+    bps._BUFFERED_POLY_CACHE.clear()
+    bps._SNAP_REGION_CACHE.clear()
+
+    def _make_data(x_max=100.0):
+        return [{
+            "entity": "phone",
+            "data": {
+                "floor": [{
+                    "name": "Ground",
+                    "zones": [
+                        {
+                            "entity_id": "room_a",
+                            "poly": True,
+                            "cords": [
+                                {"x": 0, "y": 0},
+                                {"x": x_max, "y": 0},
+                                {"x": x_max, "y": 100},
+                                {"x": 0, "y": 100},
+                            ],
+                        },
+                        {
+                            "entity_id": "void_1",
+                            "poly": True,
+                            "no_go": True,
+                            "cords": [
+                                {"x": 40, "y": 40},
+                                {"x": 60, "y": 40},
+                                {"x": 60, "y": 60},
+                                {"x": 40, "y": 60},
+                            ],
+                        },
+                    ],
+                }]
+            },
+        }]
+
+    data_v1 = _make_data(100.0)
+    polys_1 = list(bps._floor_zone_polygons(data_v1, "phone", "Ground"))
+    polys_2 = list(bps._floor_zone_polygons(data_v1, "phone", "Ground"))
+    assert len(polys_1) == 2
+    # Identical floor geometry returns the exact cached Shapely polygon instances.
+    assert polys_1[0][1] is polys_2[0][1]
+
+    # Buffered lookup and snap region cache work and preserve exact behavior.
+    assert bps.find_zone_for_point(data_v1, "phone", "Ground", Point(102.0, 50.0)) == "room_a"
+    assert bps.find_zone_for_point(data_v1, "phone", "Ground", Point(150.0, 50.0)) == "unknown"
+    snapped_1 = bps.snap_point_into_zones(polys_1, Point(50.0, 50.0))
+    snapped_2 = bps.snap_point_into_zones(polys_2, Point(50.0, 50.0))
+    assert snapped_1 is not None and snapped_2 is not None
+    assert snapped_1.equals(snapped_2)
+
+    # Modifying zone coordinates must produce a new cache entry and updated geometry.
+    data_v2 = _make_data(200.0)
+    assert bps.find_zone_for_point(data_v2, "phone", "Ground", Point(150.0, 50.0)) == "room_a"
