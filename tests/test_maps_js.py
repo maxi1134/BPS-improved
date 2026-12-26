@@ -430,6 +430,26 @@ console.log(JSON.stringify({ afterAttic, name: SelMapName, newFloor: new_floor,
                    "src": "data:image/png;base64,New floor.png", "sized": 1}
 
 
+def test_panel_an_upload_still_decoding_never_paints_under_a_picked_floor(tmp_path):
+    out = _panel(tmp_path, r"""
+autoLoad = false;
+changeHandler({ target: { files: [{ name: "New plan.png" }] } });
+readers[0].onload();              // the upload's picture is set and decoding
+const a = selectExistingMap("Attic.png");
+img.finishLoad();                  // the upload's decode ends during Attic's download
+await tick(); await tick();
+const during = { sized, drawn, told: messdiv.innerHTML };
+pending[0].resolve(png());
+await tick(); await tick();
+img.finishLoad();
+await a;
+console.log(JSON.stringify({ during, name: SelMapName, sized, drawn,
+                             shown: img.src === created[0], newFloor: new_floor }));
+""", with_upload=True)
+    assert out == {"during": {"sized": 0, "drawn": 0, "told": ""}, "name": "Attic",
+                   "sized": 1, "drawn": 1, "shown": True, "newFloor": False}
+
+
 def test_panel_clear_canvas_drops_a_floor_still_downloading(tmp_path):
     out = _panel(tmp_path, r"""
 const a = selectExistingMap("Attic.png");

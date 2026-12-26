@@ -569,7 +569,7 @@ def test_map_view_resolves_paths_off_the_event_loop(tmp_path, monkeypatch):
     assert state["checked"] == 3
 
 
-def test_one_share_mounted_twice_loses_nothing(tmp_path, monkeypatch):
+def test_one_share_mounted_twice_loses_nothing(tmp_path, monkeypatch, caplog):
     # Two mounts of one NFS/CIFS share report two devices, so the folders
     # don't look like one; each file still has the server's one file id.
     old = _public(tmp_path)
@@ -577,8 +577,13 @@ def test_one_share_mounted_twice_loses_nothing(tmp_path, monkeypatch):
     (old / "Home.png").write_bytes(b"same")
     (new / "Home.png").write_bytes(b"same")
     monkeypatch.setattr(st, "_maybe_one_file_on_two_mounts", lambda a, b: True)
-    assert st.migrate_legacy_map_images(old, new) == []
+    with caplog.at_level(logging.WARNING, logger=st.__name__):
+        assert st.migrate_legacy_map_images(old, new) == []
     assert (old / "Home.png").exists() and (new / "Home.png").exists()
+    msgs = [r.getMessage() for r in caplog.records if "Home.png" in r.getMessage()]
+    assert len(msgs) == 1
+    # The advice must not be "remove the www copy": that would delete both.
+    assert "unmount" in msgs[0] and "until you remove it" not in msgs[0]
 
 
 @pytest.mark.parametrize("a,b,expected", [

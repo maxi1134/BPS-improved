@@ -311,8 +311,15 @@ def _move_map_image(f: Path, dest: Path) -> bool:
         # The two folders are known to be different (see _same_folder), so f
         # and dest are different names: deleting f can't delete dest. Unless
         # they are one network share mounted twice, which reports two devices.
+        if not dest.is_symlink() and dest.is_file() and _maybe_one_file_on_two_mounts(f, dest):
+            _LOGGER.warning(
+                "www/bps_maps/%s and config/%s/%s look like one file on a share "
+                "mounted at both places, so BPS left it alone. It is still public "
+                "at /local/bps_maps: unmount the share from www/bps_maps rather "
+                "than deleting the file, which would delete both.",
+                f.name, MAPS_DIRNAME, f.name)
+            return False
         if (not dest.is_symlink() and dest.is_file()
-                and not _maybe_one_file_on_two_mounts(f, dest)
                 and filecmp.cmp(f, dest, shallow=False)):
             f.unlink()  # the same picture is already private: drop the public copy
             _LOGGER.info("Removed the public copy of map image %s (already in config/%s)",

@@ -5621,8 +5621,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         reader.onload = function () {
             if (seq !== floorImageSeq) return; // another floor was picked meanwhile
             showFloorImage(reader.result, false);
-            setupCanvasWithImage(img, canvas).then(() => {
-                drawElements();
+            // A floor picked while this decodes must not get this picture
+            // painted under its name (the pick only replaces img later, once
+            // its own download is in).
+            const current = () => seq === floorImageSeq;
+            setupCanvasWithImage(img, canvas, current).then(() => {
+                if (current()) drawElements();
             });
         };
         reader.readAsDataURL(file);
