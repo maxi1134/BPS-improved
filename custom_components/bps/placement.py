@@ -228,7 +228,7 @@ def _err(j00, j01, j11):
     det = j00 * j11 - j01 * j01
     with np.errstate(divide="ignore", invalid="ignore"):
         e = np.sqrt((j00 + j11) / det)
-    e = np.where(np.isfinite(e) & (det > 0), e, ERR_CAP_M)
+    e = np.where(np.isfinite(e), e, ERR_CAP_M)   # det <= 0: inf or nan
     return np.minimum(e, ERR_CAP_M)
 
 
@@ -314,37 +314,54 @@ def zone_visits(tracks, floor_name, now_ts, heartbeat, entities=None):
     FLAP_S; one that goes straight back to the zone it came from is a bounce
     (A -> B -> A), what position jitter looks like in daily use. A dropout or
     a floor change ends the sequence, so a silence is never read as a jump.
+    Vectorised: a week of history is hundreds of thousands of points, and a
+    Python loop over them holds the GIL for seconds on a small box.
     """
     dwell, visits, flaps = defaultdict(float), defaultdict(int), defaultdict(int)
     bounces = defaultdict(int)
     for ent, tr in tracks.items():
         if entities is not None and ent not in entities:
             continue
-        if floor_name not in tr["floors"]:
+        if floor_name not in tr["floors"] or not len(tr["t"]):
             continue
         fi_on = tr["floors"].index(floor_name)
+        names = tr["zones"]
         sec = point_dwell(tr["t"], tr["gap"], now_ts, heartbeat)
-        runs = []   # [zone or None, seconds, breaks_before]
-        for i in range(len(sec)):
-            on = tr["f"][i] == fi_on
-            zi = tr["z"][i]
-            zone = tr["zones"][zi] if on and 0 < zi < len(tr["zones"]) else None
-            brk = tr["gap"][i] == GAP_DROPOUT or (i and tr["f"][i - 1] != tr["f"][i])
-            if runs and runs[-1][0] == zone and not brk:
-                runs[-1][1] += sec[i]
-            else:
-                runs.append([zone, float(sec[i]), bool(brk)])
-        for j, (zone, s, brk) in enumerate(runs):
-            if zone is None:
-                continue
-            dwell[zone] += s
-            visits[zone] += 1
-            prev = runs[j - 1] if j and not brk else None
-            nxt = runs[j + 1] if j + 1 < len(runs) and not runs[j + 1][2] else None
-            if prev and nxt and prev[0] and nxt[0] and s < FLAP_S:
-                flaps[zone] += 1
-                if prev[0] == nxt[0]:
-                    bounces[(prev[0], zone)] += 1
+        f = np.asarray(tr["f"], dtype=int)
+        z = np.asarray(tr["z"], dtype=int)
+        gap = np.asarray(tr["gap"], dtype=int)
+        # Zone per point: -1 off this floor or unknown (index 0 / out of range).
+        # Points on another floor are zone -1 too, so a floor change already
+        # ends the run on both sides; only a dropout needs marking.
+        zid = np.where((f == fi_on) & (z > 0) & (z < len(names)), z, -1)
+        brk = gap == GAP_DROPOUT
+        start = brk.copy()
+        start[0] = True
+        start[1:] |= zid[1:] != zid[:-1]
+        run_of = np.cumsum(start) - 1
+        first = np.flatnonzero(start)
+        r_zone = zid[first]
+        r_brk = brk[first]
+        r_sec = np.bincount(run_of, weights=sec, minlength=len(first))
+        n = len(first)
+        prev_ok = np.zeros(n, dtype=bool)
+        next_ok = np.zeros(n, dtype=bool)
+        prev_ok[1:] = ~r_brk[1:] & (r_zone[:-1] >= 0)
+        next_ok[:-1] = ~r_brk[1:] & (r_zone[1:] >= 0)
+        valid = r_zone >= 0
+        flap = valid & prev_ok & next_ok & (r_sec < FLAP_S)
+        back = np.zeros(n, dtype=bool)
+        back[1:-1] = flap[1:-1] & (r_zone[:-2] == r_zone[2:])
+        for zi in np.unique(r_zone[valid]):
+            on = r_zone == zi
+            name = names[zi]
+            dwell[name] += float(r_sec[on].sum())
+            visits[name] += int(on.sum())
+            k = int((flap & on).sum())
+            if k:
+                flaps[name] += k
+        for j in np.flatnonzero(back):
+            bounces[(names[r_zone[j - 1]], names[r_zone[j]])] += 1
     return dwell, visits, flaps, bounces
 
 

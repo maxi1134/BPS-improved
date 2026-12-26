@@ -517,3 +517,138 @@ def test_a_failing_analysis_is_a_500_not_a_crash(tmp_path, monkeypatch):
     monkeypatch.setattr(P, "analyze", boom)
     resp = run(bps.BPSPlacementAPI().get(_Req(hass)))
     assert resp.status == 500
+
+
+# --------------------------------------------------------------------------- #
+# Pinned by mutation testing
+# --------------------------------------------------------------------------- #
+def test_a_receiver_out_of_range_adds_nothing():
+    near = _ring_of([0, 120, 240])
+    far = near + [(5 + P.MAX_RANGE_M + 1, 5, 1, None)]
+    assert _err_at(5, 5, far) == _err_at(5, 5, near)
+    just_in = near + [(5 + P.MAX_RANGE_M - 1, 5, 1, None)]
+    assert _err_at(5, 5, just_in) < _err_at(5, 5, near)
+
+
+def test_a_weak_fix_is_capped_not_reported_as_tens_of_metres():
+    far = _ring_of([0, 120, 240], r=14.0)
+    assert _err_at(5, 5, far) == P.ERR_CAP_M
+    assert _err_at(5, 5, _ring_of([0, 120, 240], r=3.0)) < P.ERR_CAP_M
+
+
+def test_the_last_point_stands_for_one_heartbeat_at_most():
+    sec = P.point_dwell([0, 10], [1, 0], now_ts=10_000, heartbeat=30.0)
+    assert list(sec) == [10, 30]
+
+
+def test_time_spent_is_spread_over_a_metre_and_kept_whole():
+    step = P.GRID_M
+    nx = ny = 12
+    tr = {"one": _track(_stay(0.01, 0.01, 0, 3000))}   # an hour in the corner cell
+    w = P._cell_dwell(tr, "Home", ["one"], 0.0, 0.0, step, nx, ny, now_ts=3000, heartbeat=30.0)
+    assert w.sum() == pytest.approx(3000.0)          # the blur loses nothing off the edge
+    grid = w.reshape(ny, nx)
+    assert grid[0, 0] < 0.5 * w.sum()                # spread, not piled on one cell
+    assert grid[0, 2] > 0 and grid[2, 0] > 0         # a metre away still gets some
+    assert grid[11, 11] == pytest.approx(0.0, abs=1e-6)
+
+
+def _one_room(receivers, tracks=None, now=None, **top):
+    layout = {"floor": [{"name": "Home", "scale": SCALE, "receivers": receivers,
+                         "zones": [_zone("Hall", 0, 0, 20, 6)]}]}
+    layout.update(top)
+    return _floor_report(layout, tracks, now=now, exclude=[])[1]
+
+
+def test_each_pick_is_scored_with_every_receiver_before_it():
+    recs = [_rx("a", 1, 1), _rx("b", 1, 5), _rx("c", 6, 3)]
+    fl = _one_room(recs)
+    assert len(fl["picks"]) == 2
+    g = fl["grid"]
+    xs = np.array([(g["x0"] + (i % g["nx"] + 0.5) * g["step"]) / SCALE for i in range(len(g["err"]))])
+    ys = np.array([(g["y0"] + (i // g["nx"] + 0.5) * g["step"]) / SCALE for i in range(len(g["err"]))])
+    inside = np.array(g["in_zone"], dtype=bool)
+    rx = [(r["x"] / SCALE, r["y"] / SCALE, 1.0, None) for r in fl["receivers"]]
+    for n, p in enumerate(fl["picks"], start=1):
+        with_picks = rx + [(q["x"] / SCALE, q["y"] / SCALE, 1.0, None) for q in fl["picks"][:n]]
+        err = P.error_field(xs, ys, with_picks, P.DEFAULT_A, P.DEFAULT_B, P.TRACKER_HEIGHT_M)
+        assert p["zone_err_after_m"] == pytest.approx(float(err[inside].mean()), abs=0.011)
+
+
+def test_picks_stay_apart_even_where_all_the_time_is_spent():
+    recs = [_rx("a", 1, 1), _rx("b", 1, 5), _rx("c", 19, 3)]
+    desk = {"me": _track(_stay(19, 0.5, 0, 12 * 3600, zone="Hall"))}   # a corner desk
+    fl = _one_room(recs, desk, now=12 * 3600)
+    p1, p2 = fl["picks"]
+    # Both by the desk, but the second not piled onto the first (without the
+    # spacing it lands 1.1 m away).
+    assert math.hypot(p1["x"] - 19 * SCALE, p1["y"] - 0.5 * SCALE) / SCALE < 2.0
+    assert math.hypot(p1["x"] - p2["x"], p1["y"] - p2["y"]) / SCALE >= P.MIN_SPACING_M
+    # ...and never right on top of a receiver that is already there.
+    recs.append(_rx("desk", 19, 0.5))
+    fl = _one_room(recs, desk, now=12 * 3600)
+    for p in fl["picks"]:
+        assert math.hypot(p["x"] - 19 * SCALE, p["y"] - 0.5 * SCALE) / SCALE >= P.MIN_SPACING_M
+
+
+def test_an_unvisited_zone_keeps_its_floor_weight():
+    layout = _house()
+    # Ten minutes in the well-covered room must not outweigh the uncovered one.
+    tracks = {"me": _track(_stay(4, 2.5, 0, 600, zone="Left"))}
+    _, fl = _floor_report(layout, tracks, now=600, exclude=[])
+    assert fl["picks"][0]["zone"] == "Right"
+
+
+def test_every_height_counts_toward_a_pick():
+    zones = [_zone("Left", 0, 0, 8, 5), _zone("Mid", 8, 0, 16, 5), _zone("Right", 16, 0, 24, 5)]
+    recs = [_rx("a", 1, 1), _rx("b", 7, 4), _rx("c", 12, 2.5), _rx("d", 23, 1), _rx("e", 17, 4)]
+    layout = _house(receivers=recs, zones=zones, tracker_heights={"ankle": 0.1, "phone": 1.5})
+    tracks = {"ankle": _track(_stay(20, 2.5, 0, 20 * 3600, zone="Right")),
+              "phone": _track(_stay(4, 2.5, 0, 3600, zone="Left"))}
+    _, fl = _floor_report(layout, tracks, now=20 * 3600, exclude=[])
+    assert {h["h"] for h in fl["heights"]} == {0.1, 1.5}
+    assert fl["picks"][0]["zone"] == "Right"   # where the (lower) ankle tag lives
+
+
+def _visits(seq, now_pad=30.0):
+    """zone_visits over one tracker visiting (zone, seconds, gap) in turn."""
+    pts, t = [], 0.0
+    for zone, secs, gap in seq:
+        for i in range(max(1, int(secs // 30))):
+            pts.append((t, 1.0, 1.0, gap if i == 0 else 0, zone))
+            t += 30.0
+    return P.zone_visits({"t": _track(pts)}, "Home", pts[-1][0] + now_pad, 30.0)
+
+
+def test_a_short_visit_needs_a_zone_on_both_sides():
+    dwell, visits, flaps, bounces = _visits([
+        ("B", 30, 0),     # first: nothing before it, so not a short visit
+        ("A", 600, 0),
+        ("B", 30, 0),     # A -> B -> A: short visit and a bounce
+        ("A", 600, 0),
+        ("C", 30, 0),     # A -> C -> B: short visit, not a bounce
+        ("B", 600, 0),
+        ("C", 30, 0),     # last: nothing after it
+    ])
+    assert visits == {"A": 2, "B": 3, "C": 2}
+    assert flaps == {"B": 1, "C": 1}
+    assert bounces == {("A", "B"): 1}
+
+
+@pytest.mark.parametrize("seq", [
+    [("A", 600, 0), ("B", 30, history.GAP_DROPOUT), ("A", 600, 0)],   # silence before
+    [("A", 600, 0), ("B", 30, 0), ("A", 600, history.GAP_DROPOUT)],   # silence after
+    [("A", 600, 0), ("", 30, 0), ("B", 30, 0), ("A", 600, 0)],         # unknown before
+    [("A", 600, 0), ("B", 30, 0), ("", 30, 0), ("A", 600, 0)],         # unknown after
+], ids=["dropout-before", "dropout-after", "unknown-before", "unknown-after"])
+def test_a_silence_or_an_unknown_zone_is_not_a_jump(seq):
+    dwell, visits, flaps, bounces = _visits(seq)
+    assert not flaps and not bounces
+    assert "" not in visits and "" not in dwell
+
+
+def test_zone_visits_only_count_the_chosen_trackers():
+    tracks = {"me": _track(_stay(1, 1, 0, 600, zone="A")),
+              "robot": _track(_stay(1, 1, 0, 600, zone="B"))}
+    dwell, visits, _, _ = P.zone_visits(tracks, "Home", 600, 30.0, entities={"me"})
+    assert visits == {"A": 1} and set(dwell) == {"A"}
