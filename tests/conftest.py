@@ -104,6 +104,14 @@ class _Response:
         self.headers = dict(headers or {})
 
 
+class _FileResponse(_Response):
+    """aiohttp.web.FileResponse stand-in: remembers the path it would send."""
+
+    def __init__(self, path, chunk_size=256 * 1024, status=200, reason=None, headers=None):
+        super().__init__(status=status, headers=headers)
+        self.path = path
+
+
 def _json_response(data=None, status=200, headers=None):
     r = _Response(status=status, headers=headers)
     r.json_body = data
@@ -116,7 +124,7 @@ def _install_homeassistant_stubs():
     aiofiles_mod.os = _module("aiofiles.os", makedirs=_aiofiles_makedirs, remove=_aiofiles_remove)
     _module("homeassistant.helpers.storage", Store=_FakeStore)
     _module("aiohttp", web=types.SimpleNamespace(
-        Response=_Response, json_response=_json_response, FileResponse=object,
+        Response=_Response, json_response=_json_response, FileResponse=_FileResponse,
     ))
     _module("homeassistant")
     components = _module("homeassistant.components")

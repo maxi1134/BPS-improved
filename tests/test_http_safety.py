@@ -1,7 +1,7 @@
 """Path-safety of the (unauthenticated) save_text file handling — audit #2.
 
 _safe_maps_child is the single choke point that keeps client-supplied
-filenames from escaping www/bps_maps; these lock its behaviour down, plus the
+filenames from escaping config/bps_maps; these lock its behaviour down, plus the
 _write_save write-after-validate ordering.
 """
 import asyncio
@@ -11,7 +11,7 @@ import bps
 from conftest import ADMIN, NON_ADMIN, make_hass
 
 
-MAPS = "/config/www/bps_maps"
+MAPS = "/config/bps_maps"
 
 
 def run(coro):
@@ -36,7 +36,7 @@ def test_plain_filename_is_contained():
     got = child("first_floor.png")
     assert got is not None
     assert got.name == "first_floor.png"
-    assert str(got).replace("\\", "/").endswith("www/bps_maps/first_floor.png")
+    assert str(got).replace("\\", "/").endswith("/config/bps_maps/first_floor.png")
 
 
 def test_parent_traversal_is_stripped_to_basename():
@@ -112,7 +112,7 @@ def test_valid_new_floor_writes_map_and_stores_layout(tmp_path):
     err = run(_write(hass, tmp_path, data, {"floor": [1]}))
     assert err is None
     assert _layout(hass) == {"floor": [1]}                    # layout -> store
-    assert (tmp_path / "ground.png").read_bytes() == b"PNGDATA"  # image -> www/
+    assert (tmp_path / "ground.png").read_bytes() == b"PNGDATA"  # image -> maps dir
 
 
 def test_protected_files_not_deletable(tmp_path):

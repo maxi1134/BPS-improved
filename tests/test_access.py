@@ -88,6 +88,7 @@ OPEN_ROUTES = {
     ("BPSReceiverStatusAPI", "get"),
     ("BPSScannerLinkingAPI", "get"),
     ("BPSMapsListAPI", "get"),
+    ("BPSMapImageAPI", "get"),
     ("BPSTrackerIconsListAPI", "get"),
     ("BPSCordsAPI", "get"),
     ("BPSCalibrationAPI", "get"),
@@ -255,13 +256,13 @@ def test_non_admin_save_is_refused_and_layout_kept(tmp_path):
     run(bps.save_bps_data(hass, {"floor": [{"name": "Old"}]}))
     hass._store_saves.clear()
     form = {"coordinates": json.dumps({"floor": []}), "remove": "Old.png"}
-    (tmp_path / "www" / "bps_maps").mkdir(parents=True)
-    (tmp_path / "www" / "bps_maps" / "Old.png").write_bytes(b"x")
+    (tmp_path / "bps_maps").mkdir(parents=True)
+    (tmp_path / "bps_maps" / "Old.png").write_bytes(b"x")
     resp = run(bps.BPSSaveAPIText().post(_Req(hass, user=NON_ADMIN, form=form)))
     assert resp.status == 403
     assert hass._store_saves == []
     assert bps.get_bps_data(hass) == {"floor": [{"name": "Old"}]}
-    assert (tmp_path / "www" / "bps_maps" / "Old.png").exists()
+    assert (tmp_path / "bps_maps" / "Old.png").exists()
 
 
 # --------------------------------------------------------------------------- #
