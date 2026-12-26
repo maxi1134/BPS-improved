@@ -288,6 +288,18 @@ def _same_folder(a: Path, b: Path) -> bool:
         return False
 
 
+def _maybe_one_file_on_two_mounts(a: Path, b: Path) -> bool:
+    """True when a and b may be one file seen through two mounts.
+
+    Two mounts of one NFS/CIFS share report different devices, so samefile()
+    says no, but the server's file id, size and change time all match. A hard
+    link (same device) is two names, so deleting one of them is safe.
+    """
+    sa, sb = os.stat(a), os.stat(b)
+    return (sa.st_dev != sb.st_dev and sa.st_ino != 0 and sa.st_ino == sb.st_ino
+            and sa.st_size == sb.st_size and sa.st_mtime_ns == sb.st_mtime_ns)
+
+
 def _is_junction(p: Path) -> bool:
     is_junction = getattr(p, "is_junction", None)  # Python 3.12+
     return bool(is_junction and is_junction())
@@ -297,8 +309,10 @@ def _move_map_image(f: Path, dest: Path) -> bool:
     """Take one image out of www; True when the public copy is gone. Blocking."""
     if dest.exists() or dest.is_symlink():
         # The two folders are known to be different (see _same_folder), so f
-        # and dest are different names: deleting f can't delete dest.
+        # and dest are different names: deleting f can't delete dest. Unless
+        # they are one network share mounted twice, which reports two devices.
         if (not dest.is_symlink() and dest.is_file()
+                and not _maybe_one_file_on_two_mounts(f, dest)
                 and filecmp.cmp(f, dest, shallow=False)):
             f.unlink()  # the same picture is already private: drop the public copy
             _LOGGER.info("Removed the public copy of map image %s (already in config/%s)",

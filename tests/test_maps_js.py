@@ -154,11 +154,15 @@ const finalcords = { floor: [{ name: "Attic" }, { name: "Basement" }] };
 const sameFloorName = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 mapSelector.options = [{ value: "Attic.png" }, { value: "Basement.png" }];
 const upload = { value: "x" };
-let saved = [];
+let saved = [], toasts = [], cleared = 0, holdSave = null;
 const bpsConfirm = async () => true;
-const savedata = async () => { saved.push({ file: imgfilename, remove: removefile }); return true; };
-const bpsToast = () => {}, getSavedMaps = () => {};
-ctx.clearRect = () => {};
+const savedata = async () => {
+  saved.push({ file: imgfilename, remove: removefile });
+  if (holdSave) await holdSave;
+  return true;
+};
+const bpsToast = (t) => { toasts.push(t); }, getSavedMaps = () => {};
+ctx.clearRect = () => { cleared += 1; };
 """
         js += _listener('    deleteButton.addEventListener("click", async function () {')
     js += body
@@ -193,15 +197,18 @@ def test_panel_switches_floor_at_once_not_when_the_picture_arrives(tmp_path):
     # which floor that is.
     out = _panel(tmp_path, r"""
 SelMapName = "Basement"; imgfilename = "Basement.png"; mapname.value = "Basement";
+new_floor = true;                  // an unsaved upload is pending
 const p = selectExistingMap("Attic.png");
-const during = { name: SelMapName, file: imgfilename, field: mapname.value };
+const during = { name: SelMapName, file: imgfilename, field: mapname.value, newFloor: new_floor };
 await tick();
 pending[0].resolve(png());
 await p;
-console.log(JSON.stringify({ during, after: { name: SelMapName, file: imgfilename } }));
+console.log(JSON.stringify({ during, after: { name: SelMapName, file: imgfilename, newFloor: new_floor } }));
 """)
-    assert out == {"during": {"name": "Attic", "file": "Attic.png", "field": "Attic"},
-                   "after": {"name": "Attic", "file": "Attic.png"}}
+    # new_floor drops with the switch: a Save during the download would
+    # otherwise upload the pending image under Attic's name, over Attic's map.
+    assert out == {"during": {"name": "Attic", "file": "Attic.png", "field": "Attic", "newFloor": False},
+                   "after": {"name": "Attic", "file": "Attic.png", "newFloor": False}}
 
 
 def test_panel_never_puts_the_api_url_in_an_img(tmp_path):
@@ -348,6 +355,79 @@ console.log(JSON.stringify({ saved, floors: finalcords.floor.map((f) => f.name),
 """, with_delete=True)
     assert out == {"saved": [{"file": "Attic.png", "remove": True}], "floors": ["Basement"],
                    "sets": 0, "buttons": 0, "freed": True}
+
+
+def test_panel_a_floor_picked_while_a_delete_saves_still_loads(tmp_path):
+    out = _panel(tmp_path, r"""
+SelMapName = "Attic"; imgfilename = "Attic.png"; mapname.value = "Attic";
+let release; holdSave = new Promise((r) => { release = r; });
+const d = deleteHandler();
+await tick();                      // the delete's save is on its way
+const b = selectExistingMap("Basement.png");
+await tick();
+release();
+await d;
+pending[0].resolve(png());
+await b;
+console.log(JSON.stringify({ toasts, name: SelMapName, field: mapname.value, cleared,
+                             shown: img.src === created[0], drawn,
+                             floors: finalcords.floor.map((f) => f.name) }));
+""", with_delete=True)
+    assert out == {"toasts": ["The floor named Attic has been removed!"], "name": "Basement",
+                   "field": "Basement", "cleared": 0, "shown": True, "drawn": 1,
+                   "floors": ["Basement"]}
+
+
+def test_panel_clear_canvas_while_the_picture_decodes(tmp_path):
+    out = _panel(tmp_path, r"""
+autoLoad = false;
+const a = selectExistingMap("Attic.png");
+await tick();
+pending[0].resolve(png());
+await tick(); await tick();        // Attic's picture is set and decoding
+clearHandler();
+img.finishLoad();
+await a;
+console.log(JSON.stringify({ name: SelMapName, sized, drawn, told: messdiv.innerHTML }));
+""", with_clear=True)
+    assert out == {"name": "", "sized": 0, "drawn": 0, "told": ""}
+
+
+def test_panel_no_error_message_for_a_floor_cleared_before_it_failed(tmp_path):
+    out = _panel(tmp_path, r"""
+autoLoad = false;
+const a = selectExistingMap("Gone.png");
+await tick();
+pending[0].resolve(new Response("", { status: 404 }));
+await tick(); await tick();        // the empty src's error event is pending
+clearHandler();
+img.finishLoad();
+await a;
+console.log(JSON.stringify({ told: messdiv.innerHTML, drawn }));
+""", with_clear=True)
+    assert out == {"told": "", "drawn": 0}
+
+
+def test_panel_an_upload_while_the_picture_decodes_keeps_its_new_floor(tmp_path):
+    out = _panel(tmp_path, r"""
+autoLoad = false;
+const a = selectExistingMap("Attic.png");
+await tick();
+pending[0].resolve(png());
+await tick(); await tick();        // Attic's picture is set and decoding
+changeHandler({ target: { files: [{ name: "New floor.png" }] } });
+img.finishLoad();                  // Attic's decode ends before the file is read
+await a;
+const afterAttic = { newFloor: new_floor, sized, drawn };
+readers[0].onload();
+img.finishLoad();
+await tick();
+console.log(JSON.stringify({ afterAttic, name: SelMapName, newFloor: new_floor,
+                             src: img.src, sized }));
+""", with_upload=True)
+    assert out == {"afterAttic": {"newFloor": True, "sized": 0, "drawn": 0},
+                   "name": "New floor", "newFloor": True,
+                   "src": "data:image/png;base64,New floor.png", "sized": 1}
 
 
 def test_panel_clear_canvas_drops_a_floor_still_downloading(tmp_path):

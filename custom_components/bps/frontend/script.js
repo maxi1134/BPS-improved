@@ -5563,10 +5563,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         editTarget = null;
         // The floor switches now, not when its picture arrives: anything that
         // asks which floor is selected meanwhile (Delete Floor, calibration
-        // Reset) must get the floor that was picked, and keep getting it.
+        // Reset, Save) must get the floor that was picked, and keep getting
+        // it. That includes dropping an unsaved upload: a Save during the
+        // download would otherwise send that image under this floor's name.
         imgfilename = value;
         mapname.value = removeExtension(value);
         SelMapName = mapname.value;
+        new_floor = false;
         const src = await fetchFloorImage(value);
         if (seq !== floorImageSeq) {
             // A newer pick, an upload or Clear Canvas came in meanwhile.
@@ -5576,14 +5579,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         // An empty src fires the image's error event, so a failed download is
         // reported by the same onerror path as an image that won't decode.
         showFloorImage(src || "", !!src);
+        const current = () => seq === floorImageSeq;
         try {
-            await setupCanvasWithImage(img, canvas);
+            await setupCanvasWithImage(img, canvas, current);
         } finally {
             // The decoded picture stays in img (and draws) after this; the
             // URL itself is only needed while it loads.
             if (src) URL.revokeObjectURL(src);
         }
-        new_floor = false;
+        if (!current()) return; // cleared or replaced while it decoded
         drawElements();
         historyAfterFloorChange();
     }
@@ -5625,19 +5629,23 @@ document.addEventListener('DOMContentLoaded', async () => {
         new_floor = true;
     });
 
-    function setupCanvasWithImage(img, canvas) {
+    // isCurrent: false once the picture was cleared or replaced while it
+    // decoded, so a late load doesn't paint over what came after it.
+    function setupCanvasWithImage(img, canvas, isCurrent = () => true) {
         return new Promise((resolve) => {
             const ctx = canvas.getContext('2d');
             
             img.onload = () => {
-                setupImageSize(img, canvas);
+                if (isCurrent()) setupImageSize(img, canvas);
                 resolve(); // Resolve when completed
             };
             img.onerror = () => {
                 // Settle the promise so callers (including the startup
                 // auto-open) continue instead of hanging forever.
-                console.error(`Failed to load floor image: ${img.src}`);
-                messdiv.innerHTML = '<p class="text-sm text-gray-500">Could not load the floor image for this map. Re-select it or upload a new image.</p>';
+                if (isCurrent()) {
+                    console.error(`Failed to load floor image: ${img.src}`);
+                    messdiv.innerHTML = '<p class="text-sm text-gray-500">Could not load the floor image for this map. Re-select it or upload a new image.</p>';
+                }
                 resolve();
             };
     
@@ -5963,6 +5971,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         new_floor = false;
         upload.value = "";
 
+        // Another floor can be picked while the save is on its way; the toast
+        // and the clean-up below are about the floor this delete removed.
+        const deletedName = SelMapName;
+        const seqAtDelete = floorImageSeq;
+
         // Deleting must not be blocked by the scale requirement of normal saves.
         let saveresult = false;
         try {
@@ -5974,11 +5987,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             removefile = false;
         }
         if(saveresult){
-            floorImageSeq++; // a download of the deleted floor must not land now
-            bpsToast("The floor named "+SelMapName+" has been removed!");
+            bpsToast("The floor named "+deletedName+" has been removed!");
             console.log("Updated data:", finalcords); // Control the updated data
-            ctx.clearRect(0, 0, canvas.width, canvas.height);
-            mapname.value = "";
+            if (floorImageSeq === seqAtDelete) {
+                floorImageSeq++; // a download of the deleted floor must not land now
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                mapname.value = "";
+            }
             getSavedMaps();
         }
     });

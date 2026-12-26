@@ -253,6 +253,7 @@ There's nothing to do on your side:
 
 - When 2.2.4 starts, BPS moves your images out of `www/bps_maps` and removes the folder once it's empty. It checks again on every start, so an image restored from an old backup gets moved too.
 - It never overwrites an image. If `config/bps_maps` already holds a different picture under the same name, the old copy stays where it is (still public) and the log says so, so you can decide which one is right.
+- Anything else left in `www/bps_maps` gets named in the log, because it's still public there. The same goes for a `www/bps_maps` you linked to `config/bps_maps` yourself: BPS leaves that link alone, but your floor plans stay public through it.
 - A map card whose `image:` still points at `/local/bps_maps/<file>` keeps working: the card loads that file from its new home.
 
 One thing stops working on purpose: anything outside BPS that linked to `/local/bps_maps/<file>` directly, like a picture-elements card.

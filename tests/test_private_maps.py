@@ -567,3 +567,34 @@ def test_map_view_resolves_paths_off_the_event_loop(tmp_path, monkeypatch):
     assert _get(hass, "Gone.png").status == 404
     assert _get(hass, "x.txt").status == 400
     assert state["checked"] == 3
+
+
+def test_one_share_mounted_twice_loses_nothing(tmp_path, monkeypatch):
+    # Two mounts of one NFS/CIFS share report two devices, so the folders
+    # don't look like one; each file still has the server's one file id.
+    old = _public(tmp_path)
+    new = _private(tmp_path)
+    (old / "Home.png").write_bytes(b"same")
+    (new / "Home.png").write_bytes(b"same")
+    monkeypatch.setattr(st, "_maybe_one_file_on_two_mounts", lambda a, b: True)
+    assert st.migrate_legacy_map_images(old, new) == []
+    assert (old / "Home.png").exists() and (new / "Home.png").exists()
+
+
+@pytest.mark.parametrize("a,b,expected", [
+    ((1, 42, 10, 7), (2, 42, 10, 7), True),    # two devices, one file id: one share, two mounts
+    ((1, 42, 10, 7), (1, 42, 10, 7), False),   # same device: a hard link, two names
+    ((1, 42, 10, 7), (2, 43, 10, 7), False),   # different files
+    ((1, 0, 10, 7), (2, 0, 10, 7), False),     # no file ids on this filesystem
+    ((1, 42, 10, 7), (2, 42, 11, 7), False),   # same id, different size
+    ((1, 42, 10, 7), (2, 42, 10, 8), False),   # same id, different change time
+])
+def test_one_file_on_two_mounts_is_told_apart(monkeypatch, a, b, expected):
+    stats = {"a": a, "b": b}
+
+    def fake_stat(path):
+        dev, ino, size, mtime = stats[str(path)]
+        return types.SimpleNamespace(st_dev=dev, st_ino=ino, st_size=size, st_mtime_ns=mtime)
+
+    monkeypatch.setattr(st.os, "stat", fake_stat)
+    assert st._maybe_one_file_on_two_mounts("a", "b") is expected
