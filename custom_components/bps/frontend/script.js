@@ -6293,9 +6293,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Expected-error heat map per floor and the best spots for one or two more
     // receivers (GET /api/bps/placement: admin only, changes nothing). Adapted
     // from the placement advisor in upstream Hogster/BPS (MIT).
-    const PL_EXCLUDE_KEY = "bpsPlacementExclude";
+    const PL_CHOICE_KEY = "bpsPlacementTrackers";
+    const PL_TICK_DELAY_MS = 700;   // ticking several trackers runs one analysis
     let plData = null;
-    let plSeq = 0;
+    let plSeq = 0;          // newest run
+    let plRenderSeq = 0;    // newest render
+    let plRunning = false;
+    let plAbort = null;
+    let plTickTimer = null;
     const plImgCache = {};
 
     function plColor(err, alpha) {
@@ -6305,15 +6310,32 @@ document.addEventListener('DOMContentLoaded', async () => {
         return `hsla(${hue}, ${70 + 20 * t}%, ${42 + 8 * Math.sin(Math.PI * t)}%, ${alpha})`;
     }
 
-    // Trackers left out of the time weighting, as saved in this browser: null
-    // when never chosen (the server then leaves out `_unfiltered` twins).
-    function plSavedExclude() {
+    // The user's own tracker choices, saved in this browser: trackers they
+    // unticked (off) and `_unfiltered` twins they ticked (on). Every other
+    // tracker keeps the server's default, so a tracker that is not in the
+    // history right now keeps its choice, and a twin that shows up later
+    // stays out instead of counting a tag twice.
+    function plSavedChoice() {
+        const list = (a) => (Array.isArray(a) ? a.filter(x => typeof x === "string") : []);
         try {
-            const v = JSON.parse(localStorage.getItem(PL_EXCLUDE_KEY));
-            return Array.isArray(v) ? v.filter(x => typeof x === "string") : null;
+            const v = JSON.parse(localStorage.getItem(PL_CHOICE_KEY));
+            return v && typeof v === "object" ? { off: list(v.off), on: list(v.on) } : { off: [], on: [] };
         } catch (e) {
-            return null;
+            return { off: [], on: [] };
         }
+    }
+
+    function plSaveChoice(entity, ticked) {
+        const choice = plSavedChoice();
+        const off = choice.off.filter(e => e !== entity);
+        const on = choice.on.filter(e => e !== entity);
+        const t = ((plData && plData.trackers) || []).find(x => x.entity === entity);
+        if (t && t.twin_of) {
+            if (ticked) on.push(entity);
+        } else if (!ticked) {
+            off.push(entity);
+        }
+        try { localStorage.setItem(PL_CHOICE_KEY, JSON.stringify({ off, on })); } catch (e) { /* private mode */ }
     }
 
     function plFloorImageUrl(floorName) {
@@ -6335,6 +6357,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function plFmtH(h) {
         if (!h) return "—";
+        if (h < 1 / 60) return "< 1 min";
         return h < 1 ? `${Math.round(h * 60)} min` : `${h.toFixed(1)} h`;
     }
 
@@ -6350,8 +6373,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             ? `Noise model fitted on ${m.pairs} receiver pairs from the calibration.`
             : "No receiver calibration yet, so a generic noise model is used. Run calibration above for wall-aware results."];
         const hist = plData.history || {};
-        if (fl && fl.tracked_h > 0) {
-            parts.push(`Weighted by ${fl.tracked_h.toFixed(1)} h of tracker time on this floor from the position history (it keeps ${hist.max_age_h} h).`);
+        const secs = fl ? (typeof fl.tracked_s === "number" ? fl.tracked_s : (fl.tracked_h || 0) * 3600) : 0;
+        if (secs > 0) {
+            parts.push(`Weighted by ${plFmtH(secs / 3600)} of tracker time on this floor from the position history (it keeps ${hist.max_age_h} h).`);
         } else if (hist.enabled === false) {
             parts.push("The position history is off, so every zone weighs the same.");
         } else {
@@ -6377,21 +6401,26 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function plRender() {
+        if (!plData) return;   // nothing analyzed yet: the status line is plRun's
         const fl = plFloor();
         const body = document.getElementById("plBody");
         const status = document.getElementById("plStatus");
+        // While a run is on, the status line keeps saying so; what is drawn is
+        // the last report, for the floor that is selected now.
         if (!fl || !fl.ok) {
             body.style.display = "none";
-            status.textContent = fl
-                ? `${fl.name}: ${fl.reason || "nothing to analyze"}.`
-                : "No floors to analyze yet.";
+            if (!plRunning) {
+                status.textContent = fl
+                    ? `${fl.name}: ${fl.reason || "nothing to analyze"}.`
+                    : "No floors to analyze yet.";
+            }
             return;
         }
-        status.textContent = plStatusText(fl);
+        if (!plRunning) status.textContent = plStatusText(fl);
         body.style.display = "";
-        const seq = plSeq;
+        const seq = ++plRenderSeq;
         const im = await plLoadImage(plFloorImageUrl(fl.name));
-        if (seq !== plSeq || plFloor() !== fl) return;   // a newer render owns the canvas
+        if (seq !== plRenderSeq || plFloor() !== fl) return;   // a newer render owns the canvas
         const g = fl.grid;
         const cv = document.getElementById("plCanvas");
         // Layout coordinates live in the map's fixed 2000 px-wide world (the
@@ -6518,15 +6547,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     async function plRun() {
         const btn = document.getElementById("plRun");
         const status = document.getElementById("plStatus");
+        clearTimeout(plTickTimer);
         const seq = ++plSeq;
+        // Only the newest answer is used: stop waiting for an older one (the
+        // server then drops it if it was still queued).
+        if (plAbort) plAbort.abort();
+        plAbort = typeof AbortController === "function" ? new AbortController() : null;
+        plRunning = true;
         btn.disabled = true;
-        status.textContent = "Analyzing… this takes a few seconds.";
-        const exclude = plSavedExclude();
-        const url = "/api/bps/placement"
-            + (exclude === null ? "" : "?exclude=" + encodeURIComponent(exclude.join(",")));
+        status.textContent = "Analyzing… this takes a few seconds, longer on a big home.";
+        const choice = plSavedChoice();
+        const query = [];
+        if (choice.off.length) query.push("exclude=" + encodeURIComponent(choice.off.join(",")));
+        if (choice.on.length) query.push("include=" + encodeURIComponent(choice.on.join(",")));
+        const url = "/api/bps/placement" + (query.length ? "?" + query.join("&") : "");
         let data = null;
         try {
-            const res = await bpsFetch(url);
+            const res = await bpsFetch(url, plAbort ? { signal: plAbort.signal } : {});
             if (seq !== plSeq) return;
             if (bpsDenied(res)) {
                 status.textContent = "Only Home Assistant administrators can run the placement analysis.";
@@ -6538,7 +6575,11 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (seq === plSeq) status.textContent = "The analysis failed. See the Home Assistant log.";
             return;
         } finally {
-            if (seq === plSeq) btn.disabled = false;
+            if (seq === plSeq) {
+                btn.disabled = false;
+                plRunning = false;
+                plAbort = null;
+            }
         }
         if (seq !== plSeq) return;
         plData = data;
@@ -6562,10 +6603,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById("plShowZones").addEventListener("change", plRender);
     document.getElementById("plTrackers").addEventListener("change", (ev) => {
         if (!ev.target || !ev.target.matches("input[data-pl-tracker]")) return;
-        const excluded = Array.from(document.querySelectorAll("#plTrackers input[data-pl-tracker]"))
-            .filter(i => !i.checked).map(i => i.dataset.plTracker);
-        try { localStorage.setItem(PL_EXCLUDE_KEY, JSON.stringify(excluded)); } catch (e) { /* private mode */ }
-        plRun();
+        plSaveChoice(ev.target.dataset.plTracker, ev.target.checked);
+        clearTimeout(plTickTimer);
+        plTickTimer = setTimeout(plRun, PL_TICK_DELAY_MS);
     });
 
     // Tab switching: show one panel at a time. The Map tab is active in the

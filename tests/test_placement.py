@@ -236,6 +236,13 @@ def test_point_dwell_caps_silences():
     sec = P.point_dwell(t, gap, now_ts=5010, heartbeat=hb)
     assert list(sec) == [10, 30, dropout, hb, hb, 10]
     assert list(P.point_dwell([100], [0], now_ts=50, heartbeat=hb)) == [0]   # clock behind
+    # As history.record writes it: only the first point after a silence is
+    # flagged. The point BEFORE the silence is the one capped, and the last
+    # point stands for one heartbeat however long ago it was.
+    real = [0, 30, 60, 1000, 1030]
+    flags = [0, 0, 0, history.GAP_DROPOUT, 0]
+    assert list(P.point_dwell(real, flags, now_ts=1060, heartbeat=hb)) == [30, 30, hb, 30, 30]
+    assert P.point_dwell(real, flags, now_ts=1030 + 3600, heartbeat=hb)[-1] == hb
     assert len(P.point_dwell([], [], 0, hb)) == 0
 
 
@@ -250,8 +257,10 @@ def test_zone_visits_count_short_visits_and_bounces():
 
 
 def test_a_dropout_is_not_a_jump():
+    # Silence after A, heard again in B for 20 s (only that first point is
+    # flagged, as history.record does), then back in A.
     pts = (_stay(1, 1, 0, 600, zone="A") + [(700, 9, 1, history.GAP_DROPOUT, "B")]
-           + [(720, 1, 1, history.GAP_DROPOUT, "A")] + _stay(1, 1, 750, 300, zone="A"))
+           + [(720, 1, 1, 0, "A")] + _stay(1, 1, 750, 300, zone="A"))
     _, _, flaps, bounces = P.zone_visits({"t": _track(pts)}, "Home", 1100, 30.0)
     assert not flaps and not bounces
 
@@ -283,8 +292,12 @@ def test_the_room_without_receivers_is_worst_and_gets_the_pick():
     assert fl["ok"]
     assert [z["zone"] for z in fl["zones"]][0] == "Right"
     assert fl["picks"] and fl["picks"][0]["zone"] == "Right"
-    assert fl["picks"][0]["gain_pct"] > 5
-    assert fl["picks"][0]["weighted_err_after_m"] < fl["picks"][0]["weighted_err_before_m"]
+    for p in fl["picks"]:
+        before, after = p["weighted_err_before_m"], p["weighted_err_after_m"]
+        assert 5 < p["gain_pct"] <= 100
+        assert p["gain_pct"] == pytest.approx(100 * (before - after) / before, abs=0.5)
+        assert p["zone_err_after_m"] < p["zone_err_before_m"]
+    assert fl["picks"][1]["weighted_err_before_m"] == fl["picks"][0]["weighted_err_after_m"]
     g = fl["grid"]
     assert len(g["err"]) == len(g["in_zone"]) == g["nx"] * g["ny"]
 
@@ -304,14 +317,31 @@ def test_time_spent_pulls_the_pick_to_where_people_are():
             _rx("rx_e", 12, 2.5)]
     layout = _house(receivers=recs, zones=zones)
     _, empty = _floor_report(layout)
-    lived = {"me": _track(_stay(21, 2.5, 0, 6 * 3600, zone="Far"))}
+    # Nobody home: every zone weighs the same, so the worst room gets it.
+    assert empty["picks"][0]["zone"] == "Far" and empty["tracked_h"] == 0
+    # Six hours at a desk in Left, the room that is already covered: even
+    # there, more is to gain where someone actually sits.
+    lived = {"me": _track(_stay(4, 2.5, 0, 6 * 3600, zone="Left"))}
     _, busy = _floor_report(layout, lived, now=6 * 3600)
     assert busy["tracked_h"] == pytest.approx(6.0, abs=0.1)
-    assert busy["picks"][0]["zone"] == "Far"
-    far_now = next(z for z in busy["zones"] if z["zone"] == "Far")
-    assert far_now["dwell_h"] == pytest.approx(6.0, abs=0.1)
-    # The same layout with nobody home still weighs every zone.
-    assert empty["picks"] and empty["tracked_h"] == 0
+    assert busy["picks"][0]["zone"] == "Left"
+    left_now = next(z for z in busy["zones"] if z["zone"] == "Left")
+    assert left_now["dwell_h"] == pytest.approx(6.0, abs=0.1)
+
+
+def test_each_point_counts_the_time_until_the_next():
+    # A 20-minute walk recorded every 2 s is 20 minutes, not 600 heartbeats.
+    walk = {"me": _track(_stay(12, 2.5, 0, 1200, step=2.0, zone="Right"))}
+    _, fl = _floor_report(_house(), walk, now=1200)
+    assert fl["tracked_s"] == 1200
+
+
+def test_a_few_minutes_of_history_are_reported():
+    # Under 0.1 h rounds tracked_h to 0, but the time still weighs; the panel
+    # reads tracked_s so it does not claim there is no history.
+    short = {"me": _track(_stay(12, 2.5, 0, 150, step=10.0, zone="Right"))}
+    _, fl = _floor_report(_house(), short, now=150)
+    assert fl["tracked_h"] == 0 and fl["tracked_s"] == 150
 
 
 def test_excluded_trackers_do_not_weigh():
@@ -321,6 +351,9 @@ def test_excluded_trackers_do_not_weigh():
     rep2, left_out = _floor_report(layout, tracks, now=6 * 3600, exclude=["robot"])
     assert counted["tracked_h"] > 5 and left_out["tracked_h"] == 0
     assert [t["used"] for t in rep2["trackers"]] == [False]
+    left = lambda f: next(z for z in f["zones"] if z["zone"] == "Left")
+    assert left(counted)["dwell_h"] == pytest.approx(6.0, abs=0.1) and left(counted)["visits"] == 1
+    assert left(left_out)["dwell_h"] == 0 and left(left_out)["visits"] == 0
 
 
 def test_unfiltered_twins_are_left_out_by_default():
@@ -331,6 +364,13 @@ def test_unfiltered_twins_are_left_out_by_default():
     assert used == {"tag": True, "tag_unfiltered": False, "lone_unfiltered": True}
     assert {t["entity"]: t["twin_of"] for t in rep["trackers"]}["tag_unfiltered"] == "tag"
     assert fl["tracked_h"] == pytest.approx(2.0, abs=0.05)
+    # A list of trackers to leave out does not bring the twins back (one that
+    # shows up after the user made their choice stays out); only include does.
+    rep, _ = _floor_report(_house(), tracks, now=3600, exclude=["lone_unfiltered"])
+    assert {t["entity"]: t["used"] for t in rep["trackers"]}["tag_unfiltered"] is False
+    rep, fl = _floor_report(_house(), tracks, now=3600, include=["tag_unfiltered"])
+    assert {t["entity"]: t["used"] for t in rep["trackers"]}["tag_unfiltered"] is True
+    assert fl["tracked_h"] == pytest.approx(3.0, abs=0.05)
 
 
 def test_each_tracker_is_weighed_at_its_own_height():
@@ -349,6 +389,20 @@ def test_each_tracker_is_weighed_at_its_own_height():
     _, phone_only = _floor_report(layout, tracks, now=3 * 3600, exclude=["ankle"])
     left = lambda f: next(z for z in f["zones"] if z["zone"] == "Left")["err_m"]
     assert left(ankle_only) > left(phone_only)
+    # The map shows both, by their share of the time (the phone's, mostly).
+    assert left(phone_only) < left(fl) < left(ankle_only)
+    assert left(fl) - left(phone_only) < left(ankle_only) - left(fl)
+
+
+def test_at_most_a_few_heights_are_searched_apart():
+    hs = {"t1": 0.1, "t2": 0.2, "t3": 1.0, "t4": 1.1, "t5": 1.8, "t6": 2.0}
+    layout = _house(tracker_heights=hs)
+    tracks = {e: _track(_stay(4, 2, 0, 3600, zone="Left")) for e in hs}
+    _, fl = _floor_report(layout, tracks, now=3600)
+    assert len(fl["heights"]) == P.MAX_HEIGHT_GROUPS
+    assert [g["h"] for g in fl["heights"]] == pytest.approx([0.15, 1.05, 1.9])
+    assert sorted(t for g in fl["heights"] for t in g["trackers"]) == sorted(hs)
+    assert sum(g["share"] for g in fl["heights"]) == pytest.approx(1.0, abs=0.01)
 
 
 def test_a_new_receiver_is_assumed_at_the_floors_usual_height():
@@ -358,6 +412,27 @@ def test_a_new_receiver_is_assumed_at_the_floors_usual_height():
     assert fl["picks"][0]["height_m"] == 0.1
     _, fl = _floor_report(_house())
     assert fl["picks"][0]["height_m"] is None
+
+
+@pytest.mark.parametrize("factor", [None, 1.8])
+def test_a_receiver_placed_at_the_suggestion_delivers_what_it_promised(factor, monkeypatch):
+    # High mounts and an ankle tag: the new receiver's 2.6 m height matters.
+    # With every receiver calibrated as noisier than the fit, a new one is
+    # assumed as noisy as the usual one.
+    if factor is not None:
+        monkeypatch.setattr(P, "resolve_factors",
+                            lambda receivers, _f: {r["entity_id"]: factor for r in receivers})
+    recs = [_rx(n, x, y, 2.6) for n, x, y in
+            (("rx_a", 1, 1), ("rx_b", 7, 1), ("rx_c", 1, 4), ("rx_d", 7, 4))]
+    layout = _house(receivers=recs, tracker_height=0.1)
+    _, fl = _floor_report(layout)
+    p1 = fl["picks"][0]
+    assert p1["height_m"] == 2.6
+    placed = copy.deepcopy(layout)
+    placed["floor"][0]["receivers"].append(
+        {"entity_id": "new", "cords": {"x": p1["x"], "y": p1["y"]}, "height": 2.6})
+    _, after = _floor_report(placed)
+    assert after["weighted_err_m"] == pytest.approx(p1["weighted_err_after_m"], abs=0.011)
 
 
 def test_no_go_zones_take_no_weight_and_no_pick():
@@ -456,12 +531,23 @@ def test_the_view_refuses_non_admins(tmp_path):
     assert resp.status == 403
 
 
+def _cal_matrix():
+    matrix = []
+    for i in range(10):
+        noisy = i < 4
+        matrix.append({"tx": "rx_a" if noisy else "rx_b", "rx": "rx_c" if i % 2 else "rx_d",
+                       "true_m": 3.0, "measured_m": 3.0 * math.exp(0.9 if noisy else 0.2),
+                       "corrected_m": 3.0 * math.exp(0.9 if noisy else 0.2)})
+    return matrix
+
+
 def test_the_view_reports_and_changes_nothing(tmp_path):
-    hass = _api_hass(tmp_path)
+    hass = _api_hass(tmp_path, _house(history_heartbeat=120))
     hist = bps.get_position_history(hass)
     for i in range(120):
-        hist.record("tag", 1_000_000.0 + 30 * i, 12.0, 2.5, "Home", SCALE, "Right")
+        hist.record("tag", 1_000_000.0 + 30 * i, 12.0 + 0.5 * (i % 2), 2.5, "Home", SCALE, "Right")
     hass.data["bps"]["rl_offline"] = ["rx_b"]
+    bps.get_calibration_state(hass)["results"]["Home"] = {"matrix": _cal_matrix()}
     before = copy.deepcopy(bps.get_bps_data(hass))
     hass._store_saves.clear()
     resp = run(bps.BPSPlacementAPI().get(_Req(hass)))
@@ -470,7 +556,11 @@ def test_the_view_reports_and_changes_nothing(tmp_path):
     json.dumps(rep)
     fl = rep["floors"][0]
     assert fl["ok"] and fl["tracked_h"] > 0
+    # 119 steps of 30 s, then the last point stands for the layout's 120 s
+    # heartbeat (the clock is long past it).
+    assert fl["tracked_s"] == 119 * 30 + 120
     assert [r["offline"] for r in fl["receivers"]] == [False, True, False, False]
+    assert rep["model"]["calibrated"] and rep["model"]["pairs"] == 10
     assert rep["history"]["enabled"] is True
     assert hass._store_saves == [] and bps.get_bps_data(hass) == before
 
@@ -484,13 +574,16 @@ def test_the_view_reads_exclusions_from_the_query(tmp_path):
     used = lambda q: {t["entity"]: t["used"]
                       for t in run(bps.BPSPlacementAPI().get(_Req(hass, query=q))).json_body["trackers"]}
     assert used({}) == {"robot": True, "tag": True, "tag_unfiltered": False}
-    assert used({"exclude": ""}) == {"robot": True, "tag": True, "tag_unfiltered": True}
-    assert used({"exclude": "robot, tag_unfiltered,,"}) == {
-        "robot": False, "tag": True, "tag_unfiltered": False}
+    assert used({"exclude": ""}) == {"robot": True, "tag": True, "tag_unfiltered": False}
+    assert used({"exclude": "robot, ,,"}) == {"robot": False, "tag": True, "tag_unfiltered": False}
+    assert used({"include": "tag_unfiltered"}) == {
+        "robot": True, "tag": True, "tag_unfiltered": True}
+    # Leaving a tracker out wins over counting it.
+    assert used({"exclude": "tag_unfiltered", "include": "tag_unfiltered"})["tag_unfiltered"] is False
 
 
 def test_exclusion_parsing_is_bounded():
-    assert bps._placement_exclude(None) is None
+    assert bps._placement_exclude(None) == []
     assert bps._placement_exclude("") == []
     many = ",".join(f"t{i}" for i in range(500)) + "," + "x" * 300
     out = bps._placement_exclude(many)
@@ -506,6 +599,46 @@ def test_history_off_means_no_time_weighting(tmp_path):
     resp = run(bps.BPSPlacementAPI().get(_Req(hass)))
     rep = resp.json_body
     assert rep["trackers"] == [] and rep["history"]["enabled"] is False
+
+
+def test_a_request_that_went_away_still_holds_off_the_next_one(tmp_path):
+    """The executor cannot stop a job: a cancelled request's job runs on, and
+    the next request waits for it instead of running a second one beside it."""
+    import threading
+    import time as _time
+
+    hass = _api_hass(tmp_path)
+    state = {"running": 0, "peak": 0, "calls": 0}
+    guard = threading.Lock()
+
+    def slow(func, *args):
+        with guard:
+            state["running"] += 1
+            state["calls"] += 1
+            state["peak"] = max(state["peak"], state["running"])
+        _time.sleep(0.3)
+        try:
+            return func(*args)
+        finally:
+            with guard:
+                state["running"] -= 1
+
+    def executor(func, *args):   # HA's shape: a plain call returning a future
+        return asyncio.get_running_loop().run_in_executor(None, slow, func, *args)
+
+    hass.async_add_executor_job = executor
+
+    async def scenario():
+        first = asyncio.ensure_future(bps.BPSPlacementAPI().get(_Req(hass)))
+        await asyncio.sleep(0.1)
+        first.cancel()                 # the admin closed the page
+        await asyncio.sleep(0.01)
+        second = await bps.BPSPlacementAPI().get(_Req(hass))
+        return first, second
+
+    first, second = run(scenario())
+    assert first.cancelled() and second.status == 200
+    assert state["calls"] == 2 and state["peak"] == 1
 
 
 def test_a_failing_analysis_is_a_500_not_a_crash(tmp_path, monkeypatch):
@@ -652,3 +785,63 @@ def test_zone_visits_only_count_the_chosen_trackers():
               "robot": _track(_stay(1, 1, 0, 600, zone="B"))}
     dwell, visits, _, _ = P.zone_visits(tracks, "Home", 600, 30.0, entities={"me"})
     assert visits == {"A": 1} and set(dwell) == {"A"}
+
+
+def _cells(layout):
+    fl = layout["floor"][0]
+    recs = P._floor_receivers(fl)
+    zones, no_go = P._floor_zones(fl)
+    x0, y0, step, xs, ys = P._grid(zones, recs, SCALE)
+    gx, gy = [a.ravel() for a in np.meshgrid(xs, ys)]
+    zone_of = np.full(gx.shape, -1)
+    for zi, z in enumerate(zones):
+        inside = P.shapely.contains_xy(z["poly"], gx * SCALE, gy * SCALE)
+        zone_of[(zone_of < 0) & inside] = zi
+    for poly in no_go:
+        zone_of[P.shapely.contains_xy(poly, gx * SCALE, gy * SCALE)] = -1
+
+    def dwell(tracks, now):
+        return P._cell_dwell(tracks, "Home", list(tracks), x0, y0, step, len(xs), len(ys),
+                             now, 30.0, zone_of >= 0)
+    return gx, gy, zone_of, dwell
+
+
+def test_time_by_the_edge_of_the_map_keeps_its_weight():
+    # Three rooms in a row, receivers in the middle one; a bed against the
+    # outer wall of each end room. Left starts at the map's edge (no margin).
+    recs = [_rx("a", 9, 1), _rx("b", 15, 1), _rx("c", 9, 4), _rx("d", 15, 4)]
+    zones = [_zone("Left", 0, 0, 8, 5), _zone("Mid", 8, 0, 16, 5), _zone("Right", 16, 0, 24, 5)]
+    layout = _house(receivers=recs, zones=zones)
+    gx, gy, _, dwell = _cells(layout)
+
+    def beds(a, b):
+        return {"A": _track(_stay(0.3, 2.5, 0, a, zone="Left")),
+                "B": _track(_stay(23.7, 2.5, 0, b, zone="Right"))}
+
+    w = dwell(beds(3600, 3600), 10_000)
+    assert w[gx < 8].sum() == pytest.approx(3600) and w[gx > 16].sum() == pytest.approx(3600)
+    corner = dwell({"A": _track(_stay(0.1, 0.1, 0, 3600, zone="Left"))}, 10_000)
+    assert corner.sum() == pytest.approx(3600)
+    # So the room with more time wins, even with its bed by the map's edge.
+    _, fl = _floor_report(layout, beds(int(1.3 * 3600), 3600), now=10_000)
+    assert fl["picks"][0]["zone"] == "Left"
+
+
+def test_time_beside_a_no_go_area_stays_out_of_it():
+    layout = _house(zones=[_zone("Left", 0, 0, 8, 5), _zone("Pit", 5, 0, 8, 5, no_go=True)])
+    gx, _, zone_of, dwell = _cells(layout)
+    w = dwell({"me": _track(_stay(4.7, 2.5, 0, 3600, zone="Left"))}, 3600)
+    assert w.sum() == pytest.approx(3600)
+    assert w[zone_of < 0].sum() == 0 and w[gx > 5].sum() == 0
+
+
+def test_time_far_from_every_zone_is_left_out():
+    # A receiver out in the garden stretches the grid; time spent out there,
+    # 3 m from the nearest zone, is not about any room.
+    layout = _house(receivers=[_rx("rx_a", 1, 1), _rx("rx_b", 7, 1), _rx("rx_c", 1, 4),
+                               _rx("shed", 24, 2.5)])
+    gx, _, _, dwell = _cells(layout)
+    assert dwell({"me": _track(_stay(19, 2.5, 0, 3600))}, 3600).sum() == 0
+    # Just outside a wall still counts, for the room it is next to.
+    w = dwell({"me": _track(_stay(16.4, 2.5, 0, 3600))}, 3600)
+    assert w.sum() == pytest.approx(3600) and w[gx > 16].sum() == 0

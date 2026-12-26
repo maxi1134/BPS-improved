@@ -3001,18 +3001,17 @@ class BPSSelfTestAPI(HomeAssistantView):
         return web.json_response(data)
 
 
-PLACEMENT_MAX_EXCLUDE = 100   # trackers a request may leave out of the weighting
+PLACEMENT_MAX_EXCLUDE = 100   # trackers a request may name in exclude / include
 
 
 def _placement_exclude(raw):
-    """The `exclude` query value as a list of tracker names, or None.
+    """A comma-separated `exclude` / `include` query value as tracker names.
 
-    Absent means "use the default" (None: leave out the `_unfiltered` twins);
-    present but empty means "count every tracker". Bounded, so a hand-made
-    URL cannot hand the executor a giant set.
+    Absent or empty is an empty list. Bounded, so a hand-made URL cannot hand
+    the executor a giant set.
     """
     if raw is None:
-        return None
+        return []
     names = [n.strip() for n in str(raw).split(",")]
     return [n for n in names if n and len(n) <= 255][:PLACEMENT_MAX_EXCLUDE]
 
@@ -3029,7 +3028,13 @@ class BPSPlacementAPI(HomeAssistantView):
     week, and each request costs a moment of the executor. The inputs are
     snapshotted on the event loop (the tracking loop appends to the history and
     the calibration samples there) and the analysis runs in the executor, one
-    request at a time.
+    at a time: a request whose client went away (the page was closed) cannot
+    stop its executor job, so the next request waits for that job to finish
+    before it starts its own.
+
+    Query: `exclude` lists trackers whose time should not count, `include`
+    lists `_unfiltered` twins that should count after all (the others are
+    left out, so a tag is not counted twice).
     """
     url = "/api/bps/placement"
     name = "api:bps:placement"
@@ -3039,11 +3044,15 @@ class BPSPlacementAPI(HomeAssistantView):
     async def get(self, request):
         hass = request.app["hass"]
         exclude = _placement_exclude(request.query.get("exclude"))
+        include = _placement_exclude(request.query.get("include"))
         dom = hass.data.setdefault(DOMAIN, {})
         lock = dom.get("_placement_lock")
         if lock is None:
             lock = dom["_placement_lock"] = asyncio.Lock()
         async with lock:
+            left = dom.get("_placement_job")
+            if left is not None and not left.done():
+                await asyncio.wait({left})
             try:
                 layout = copy.deepcopy(get_bps_data(hass) or {})
                 cal = get_calibration_state(hass)
@@ -3055,9 +3064,13 @@ class BPSPlacementAPI(HomeAssistantView):
                 tracks = (placement_mod.snapshot_tracks(get_position_history(hass))
                           if cfg.get("enabled", True) else {})
                 offline = list(dom.get("rl_offline", []))
-                report = await hass.async_add_executor_job(
+                job = asyncio.ensure_future(hass.async_add_executor_job(
                     placement_mod.analyze, layout, calib, tracks, time.time(),
-                    exclude, offline, cfg["heartbeat"])
+                    exclude, offline, cfg["heartbeat"], include))
+                dom["_placement_job"] = job
+                # Shielded: if this request is cancelled the job runs on, and
+                # stays in dom for the next request to wait for.
+                report = await asyncio.shield(job)
                 report["history"] = {"enabled": bool(cfg.get("enabled", True)),
                                      "max_age_h": round(cfg["max_age"] / 3600, 1)}
             except Exception:

@@ -463,7 +463,9 @@ Receiver Calibration tab shows both. Press **Analyze** and you get:
 - the **one or two spots** (the stars) where one more receiver would lower the
   error most *where people actually spend their time*, with how much it helps;
 - the **zones, worst first**, with the receivers near each one, the time spent
-  there, and how often BPS's zone flickered away and straight back.
+  there and the short visits (under a minute, between two other zones), plus
+  the jumps that went straight back (A → B → A), which is what position jitter
+  looks like.
 
 How it's worked out (adapted from upstream Hogster/BPS's placement advisor):
 
@@ -479,8 +481,8 @@ How it's worked out (adapted from upstream Hogster/BPS's placement advisor):
 - **Time spent.** Each spot is weighted by how long the trackers spent near it,
   from the [position history](#position-history). Untick a tag that isn't a
   person, such as one riding a robot vacuum. Bermuda's `_unfiltered` twins are
-  left out by default, so a tag isn't counted twice. Every zone keeps a small
-  minimum weight.
+  left out unless you tick them, so a tag isn't counted twice. Every zone keeps
+  a small minimum weight.
 - **Suggestions** stay at least 1.5 m from every receiver and from each other:
   two receivers side by side hear the same reflections.
 

@@ -32,9 +32,10 @@ What this fork changes:
 - Time spent. Upstream weighs whole zones by how long the zone sensors sat in
   them. The fork's position history (.storage/bps_history) keeps positions in
   metres, so each grid cell is weighted by the time trackers spent in it, with
-  each tracker's own height. Every zone still gets a small floor weight, so a
-  room nobody used this week still counts. Zone visits, short visits and
-  A -> B -> A bounces come from the same record.
+  each tracker's own height (at most three height groups, merged by
+  closeness). Every zone still gets a small floor weight, so a room nobody
+  used this week still counts. Zone visits, short visits and A -> B -> A
+  bounces come from the same record.
 - Identity. Calibration pairs are keyed by the receiver names placed when they
   were sampled. A receiver renamed since is matched by its Bermuda hardware
   identity (the stored scanner_uid, else the name's MAC tail), and only when
@@ -79,6 +80,8 @@ ZONE_FLOOR_S = 600.0        # every zone weighs at least as much as 10 minutes i
 FLAP_S = 60.0               # a visit shorter than this is a "short visit"
 NEAR_M = 6.0                # "receivers near the zone" radius in the zone table
 DWELL_BLUR_M = 1.0          # a recorded position is itself about this far off
+DWELL_REACH_MIN = 0.01      # time recorded this far from every zone (~2.3 m) is left out
+MAX_HEIGHT_GROUPS = 3       # tracker heights evaluated apart (each costs a full search)
 MIN_SPACING_M = 1.5         # a suggestion stays this far from every receiver
 PICKS = 2
 HEIGHT_MAX_M = 10.0
@@ -244,7 +247,7 @@ def best_candidate(gx, gy, groups, cand_x, cand_y, k_new, h_new, a, b, chunk=64)
     groups: [{"h", "info", "err", "w"}] per tracker height. Vectorised over
     candidates in chunks: a few hundred numpy calls in all, not one small call
     per candidate (slow under GIL pressure inside Home Assistant).
-    Returns (index, gain, {h: new error field}) or (None, -1, None).
+    Returns (index, gain, [new error field per group]) or (None, -1, None).
     """
     best_gain, best_i, best_e = -1.0, None, None
     for s in range(0, len(cand_x), chunk):
@@ -382,7 +385,8 @@ def _zone_polygon(ring):
 def _floor_receivers(floor):
     """The floor's usable receivers, one per scanner name, in metres later."""
     out, seen = [], set()
-    for r in floor.get("receivers") or []:
+    raw = floor.get("receivers")
+    for r in raw if isinstance(raw, list) else []:
         if not isinstance(r, dict):
             continue
         slug = r.get("entity_id")
@@ -400,7 +404,8 @@ def _floor_receivers(floor):
 
 def _floor_zones(floor):
     zones, no_go = [], []
-    for z in floor.get("zones") or []:
+    raw = floor.get("zones")
+    for z in raw if isinstance(raw, list) else []:
         if not isinstance(z, dict):
             continue
         cords = z.get("cords")
@@ -435,8 +440,14 @@ def _grid(zones, receivers, scale):
     return x0, y0, step, xs, ys
 
 
-def _cell_dwell(tracks, floor_name, ents, x0, y0, step, nx, ny, now_ts, heartbeat):
-    """Seconds spent per grid cell on this floor, for the given trackers."""
+def _cell_dwell(tracks, floor_name, ents, x0, y0, step, nx, ny, now_ts, heartbeat,
+                usable=None):
+    """Seconds spent per grid cell on this floor, for the given trackers.
+
+    usable: the cells time may land in (inside a zone, not no-go); None for
+    every cell. Time recorded farther than about 2 m from every usable cell
+    (a garden without a zone) is left out.
+    """
     w = np.zeros(nx * ny)
     for ent in ents:
         tr = tracks.get(ent)
@@ -453,16 +464,23 @@ def _cell_dwell(tracks, floor_name, ents, x0, y0, step, nx, ny, now_ts, heartbea
         ok &= (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
         if ok.any():
             np.add.at(w, iy[ok].astype(int) * nx + ix[ok].astype(int), sec[ok])
-    total = w.sum()
-    if total > 0:
-        # A recorded position is BPS's own estimate, about a metre off, and
-        # people move about where they sit: spread each cell's time over its
-        # neighbourhood. Without this the weight piles onto a few cells (a
-        # desk, a bed) and both suggestions land at the same chair.
-        w = gaussian_filter(w.reshape(ny, nx), DWELL_BLUR_M / step, mode="constant").ravel()
-        if w.sum() > 0:
-            w *= total / w.sum()
-    return w
+    if not w.any():
+        return w
+    # A recorded position is BPS's own estimate, about a metre off, and people
+    # move about where they sit: spread each cell's time over its usable
+    # neighbourhood. Without this the weight piles onto a few cells (a desk, a
+    # bed) and both suggestions land at the same chair. Each cell's time is
+    # shared out only among the usable cells it reaches (`reach`; the kernel is
+    # symmetric, so dividing by it keeps every cell's total), so a bed against
+    # the wall at the map's edge or beside a no-go area keeps all of its time
+    # instead of handing part of it to the rest of the house.
+    sigma = max(DWELL_BLUR_M / step, 0.6)
+    m = (np.ones((ny, nx)) if usable is None
+         else np.asarray(usable, dtype=float).reshape(ny, nx))
+    reach = gaussian_filter(m, sigma, mode="constant")
+    ok = reach >= DWELL_REACH_MIN
+    share = np.where(ok, w.reshape(ny, nx) / np.where(ok, reach, 1.0), 0.0)
+    return (gaussian_filter(share, sigma, mode="constant") * m).ravel()
 
 
 def analyze_floor(floor, noise, layout, tracks, now_ts, heartbeat, use, offline=()):
@@ -496,14 +514,25 @@ def analyze_floor(floor, noise, layout, tracks, now_ts, heartbeat, use, offline=
 
     # Weight per tracker height: the time each tracker spent in each cell,
     # evaluated with that tracker's own vertical leg.
+    usable = zone_of >= 0
     by_h = defaultdict(list)
     for ent in use:
         by_h[round(tracker_height(layout, ent), 2)].append(ent)
     groups = []
     for h, ents in sorted(by_h.items()):
-        w = _cell_dwell(tracks, name, ents, x0, y0, step, nx, ny, now_ts, heartbeat)
+        w = _cell_dwell(tracks, name, ents, x0, y0, step, nx, ny, now_ts, heartbeat, usable)
         if w.sum() > 0:
             groups.append({"h": h, "w": w, "trackers": sorted(ents)})
+    # Every height costs a full candidate search, so a house with a tag at
+    # every height would multiply the work: merge the two closest heights
+    # (at their time-weighted mean) until a few are left.
+    while len(groups) > MAX_HEIGHT_GROUPS:
+        i = min(range(len(groups) - 1), key=lambda j: groups[j + 1]["h"] - groups[j]["h"])
+        lo, hi = groups[i], groups[i + 1]
+        w_lo, w_hi = lo["w"].sum(), hi["w"].sum()
+        groups[i:i + 2] = [{"h": round((lo["h"] * w_lo + hi["h"] * w_hi) / (w_lo + w_hi), 2),
+                            "w": lo["w"] + hi["w"],
+                            "trackers": sorted(lo["trackers"] + hi["trackers"])}]
     tracked_s = float(sum(g["w"].sum() for g in groups))
     if not groups:
         groups = [{"h": round(tracker_height(layout), 2), "w": np.zeros(gx.shape),
@@ -608,6 +637,7 @@ def analyze_floor(floor, noise, layout, tracks, now_ts, heartbeat, use, offline=
                  "in_zone": [int(v >= 0) for v in zone_of]},
         "weighted_err_m": round(weighted_now, 2),
         "tracked_h": round(tracked_s / 3600, 1),
+        "tracked_s": int(round(tracked_s)),
         "heights": [{"h": g["h"], "share": round(g["share"], 3), "trackers": g["trackers"]}
                     for g in groups],
         "zones": stats, "picks": picks,
@@ -640,14 +670,17 @@ def twin_of(entity, entities):
     return None
 
 
-def analyze(layout, calibration, tracks, now_ts, exclude=None, offline=(), heartbeat=None):
+def analyze(layout, calibration, tracks, now_ts, exclude=None, offline=(), heartbeat=None,
+            include=None):
     """Whole-house report.
 
     layout: the BPS layout (floors, receivers, zones, tracker heights).
     calibration: {"results": {floor: solve result}, "samples": {"tx|rx": [m]}}.
     tracks: snapshot_tracks() of the position history ({} when it is off).
-    exclude: trackers whose time should not count (a robot's tag). None means
-    the default: every `_unfiltered` twin of a listed tracker.
+    exclude: trackers whose time should not count (a robot's tag).
+    include: `_unfiltered` twins whose time should count after all. Every
+    other twin of a listed tracker is left out, also one that first shows up
+    after the user made their choice, so a tag is never counted twice.
     offline: receiver names Bermuda reports offline right now (marked only;
     the map is about the layout, so they still count).
     """
@@ -664,9 +697,8 @@ def analyze(layout, calibration, tracks, now_ts, exclude=None, offline=(), heart
     a, b, factor, n_pairs = fit_noise_model(matrix, samples if isinstance(samples, dict) else {})
 
     tracks = tracks if isinstance(tracks, dict) else {}
-    if exclude is None:
-        exclude = {e for e in tracks if twin_of(e, tracks)}
-    exclude = set(exclude)
+    twins = {e for e in tracks if twin_of(e, tracks)}
+    exclude = set(exclude or ()) | (twins - set(include or ()))
     use = sorted(e for e in tracks if e not in exclude)
     trackers = []
     for ent in sorted(tracks):
