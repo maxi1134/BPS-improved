@@ -8,6 +8,8 @@ trackers. The update interval is an entry option (default 1 s). Both build on
 mhoogenbosch's PR #133.
 """
 import asyncio
+import importlib
+import sys
 import threading
 import types
 
@@ -19,6 +21,7 @@ from bps.const import (
     MAX_UPDATE_INTERVAL,
     MIN_UPDATE_INTERVAL,
     OPTION_UPDATE_INTERVAL,
+    clamp_update_interval,
 )
 
 SCALE = 40.0  # px per metre
@@ -380,6 +383,26 @@ def test_only_the_first_error_is_raised(hass, monkeypatch):
         asyncio.run(bps.process_entities(hass, _pass_data()))
 
 
+def test_the_first_tracker_s_error_is_raised_whatever_the_step(hass, monkeypatch):
+    # a fails in its solve (found at publish), b already in its plan: the gather
+    # ran a to its end before b started, so a's error is the one it raised.
+    real = bps.trilaterate
+
+    def trilaterate(points, **kwargs):
+        if tuple(points[0][:3]) == (0, 0, 2.0 * SCALE):
+            raise ValueError("a's solve")
+        return real(points, **kwargs)
+
+    async def radii(hass, eids):
+        if eids["entity"] == "b":
+            raise RuntimeError("b's radii")
+
+    monkeypatch.setattr(bps, "trilaterate", trilaterate)
+    monkeypatch.setattr(bps, "update_receiver_radii", radii)
+    with pytest.raises(ValueError, match="a's solve"):
+        asyncio.run(bps.process_entities(hass, _pass_data()))
+
+
 def test_solve_floor_fits_keeps_going_after_a_bad_job():
     good = [(0, 0, 100.0), (400, 0, 340.0), (0, 400, 340.0)]
     bad = [(0, 0, float("nan")), (400, 0, 340.0), (0, 400, 340.0)]
@@ -494,7 +517,8 @@ def test_interval_is_read_from_the_entry_options(hass):
 def test_interval_is_clamped_to_the_allowed_range(hass):
     assert bps._configured_update_interval(hass, _config({OPTION_UPDATE_INTERVAL: 0})) == MIN_UPDATE_INTERVAL
     assert bps._configured_update_interval(hass, _config({OPTION_UPDATE_INTERVAL: 999})) == MAX_UPDATE_INTERVAL
-    assert bps._configured_update_interval(hass, _config({OPTION_UPDATE_INTERVAL: 30})) == 30
+    assert bps._configured_update_interval(hass, _config({OPTION_UPDATE_INTERVAL: 10})) == 10
+    assert bps._configured_update_interval(hass, _config({OPTION_UPDATE_INTERVAL: 11})) == 10
     assert bps._configured_update_interval(hass, _config({OPTION_UPDATE_INTERVAL: 1})) == 1
 
 
@@ -503,6 +527,100 @@ def test_garbage_interval_falls_back_to_the_default(hass):
         assert bps._configured_update_interval(hass, _config({OPTION_UPDATE_INTERVAL: bad})) == (
             DEFAULT_UPDATE_INTERVAL
         )
+
+
+def test_the_slowest_interval_keeps_the_kalman_smoothing(monkeypatch):
+    # The filter caps its step at KF_MAX_DT_S and starts over after a gap of
+    # KF_MAX_GAP_S. At the slowest allowed interval (plus a slow pass) it must
+    # still be smoothing: a tracker walking 1 m per pass builds up velocity.
+    # At #133's old 30 s ceiling it started over on every pass.
+    clock = types.SimpleNamespace(now=1_800_000_000.0)
+    monkeypatch.setattr(bps, "time", types.SimpleNamespace(time=lambda: clock.now))
+
+    def walk(interval):
+        bps._kf_position_state.pop("walker", None)
+        for step in range(6):
+            bps._kalman_position_update("walker", "F", (step * SCALE, 0.0), SCALE, None)
+            clock.now += interval
+        return bps._kf_position_state["walker"]["x"][2]  # x velocity, px/s
+
+    assert walk(MAX_UPDATE_INTERVAL + 0.5) > 0
+    assert walk(30.5) == 0
+
+
+def test_a_stored_interval_outside_the_range_is_clamped_for_the_form(monkeypatch):
+    # The options form pre-fills the stored value; clamped, so a value from a
+    # hand edit or another build can't make the form refuse its own default.
+    flow = _load_config_flow(monkeypatch, _recording_voluptuous())
+    for stored, shown in ((45, 10), (0, 1), ("abc", 1), (None, 1), (4, 4)):
+        schema = _options_form(flow, {OPTION_UPDATE_INTERVAL: stored})
+        assert schema[("required", OPTION_UPDATE_INTERVAL, shown)] is not None
+    schema = _options_form(flow, {})
+    assert ("required", OPTION_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL) in schema
+    validator = schema[("required", OPTION_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)]
+    assert ("range", MIN_UPDATE_INTERVAL, MAX_UPDATE_INTERVAL) in validator
+
+
+def test_the_options_form_validates_with_real_voluptuous(monkeypatch):
+    monkeypatch.delitem(sys.modules, "voluptuous")
+    vol = pytest.importorskip("voluptuous")
+    flow = _load_config_flow(monkeypatch, vol)
+    schema = _options_form(flow, {OPTION_UPDATE_INTERVAL: 45, "show_sidebar_panel": False})
+    assert schema({}) == {OPTION_UPDATE_INTERVAL: 10, "show_sidebar_panel": False}
+    assert schema({OPTION_UPDATE_INTERVAL: "5"})[OPTION_UPDATE_INTERVAL] == 5
+    for bad in (0, 11, "fast"):
+        with pytest.raises(vol.Invalid):
+            schema({OPTION_UPDATE_INTERVAL: bad})
+    assert _options_form(flow, {})({})[OPTION_UPDATE_INTERVAL] == DEFAULT_UPDATE_INTERVAL
+
+
+def test_clamp_update_interval():
+    assert [clamp_update_interval(v) for v in (1, 5, 10, 11, 0, -3, 2.9, "7", True)] == [1, 5, 10, 10, 1, 1, 2, 7, 1]
+    for bad in ("fast", None, [], {}, float("nan"), float("inf")):
+        assert clamp_update_interval(bad) == DEFAULT_UPDATE_INTERVAL
+
+
+def _recording_voluptuous():
+    """voluptuous stand-in whose markers record what the form asked for."""
+    return types.SimpleNamespace(
+        Schema=lambda d: d,
+        Required=lambda key, default=None: ("required", key, default),
+        Optional=lambda key, default=None: ("optional", key, default),
+        All=lambda *validators: validators,
+        Coerce=lambda kind: ("coerce", kind),
+        Range=lambda min=None, max=None: ("range", min, max),
+    )
+
+
+def _load_config_flow(monkeypatch, vol):
+    """Import config_flow afresh against the given voluptuous and a minimal
+    homeassistant.config_entries; it is dropped again after the test."""
+    class ConfigFlow:
+        def __init_subclass__(cls, domain=None, **kwargs):
+            super().__init_subclass__(**kwargs)
+
+    class OptionsFlow:
+        def async_show_form(self, step_id, data_schema):
+            return data_schema
+
+        def async_create_entry(self, title, data):
+            return data
+
+    entries = types.ModuleType("homeassistant.config_entries")
+    entries.ConfigFlow, entries.OptionsFlow = ConfigFlow, OptionsFlow
+    monkeypatch.setitem(sys.modules, "homeassistant.config_entries", entries)
+    monkeypatch.setattr(sys.modules["homeassistant"], "config_entries", entries, raising=False)
+    monkeypatch.setitem(sys.modules, "voluptuous", vol)
+    sys.modules.pop("bps.config_flow", None)
+    module = importlib.import_module("bps.config_flow")
+    sys.modules.pop("bps.config_flow", None)
+    monkeypatch.delattr(bps, "config_flow", raising=False)
+    return module
+
+
+def _options_form(flow, options):
+    entry = types.SimpleNamespace(options=options)
+    return asyncio.run(flow.BPSOptionsFlow(entry).async_step_init())
 
 
 def test_yaml_style_config_reads_the_entry(hass):

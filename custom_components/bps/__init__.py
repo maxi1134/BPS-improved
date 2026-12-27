@@ -54,12 +54,7 @@ from .const import ACCURACY_ENTITY_ID
 from .access import admin_only, is_admin
 from . import history as history_mod
 from .zone_adjust import adjust_zones, adjust_subzones
-from .const import (
-    DEFAULT_UPDATE_INTERVAL,
-    MAX_UPDATE_INTERVAL,
-    MIN_UPDATE_INTERVAL,
-    OPTION_UPDATE_INTERVAL,
-)
+from .const import DEFAULT_UPDATE_INTERVAL, OPTION_UPDATE_INTERVAL, clamp_update_interval
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1632,33 +1627,32 @@ async def process_entities(hass, new_global_data):
     these awaits publishes nothing more.
 
     Every tracker still stands alone: one that raises misses this pass and
-    the others publish; the first error is re-raised at the end, for the
-    tracking loop to log as before.
+    the others publish. At the end the first failing tracker's error (in pass
+    order, the one the gather used to raise) is re-raised, for the tracking
+    loop to log as before.
     """
-    plans = []
-    first_error = None
-    for eids in new_global_data:
+    plans = []   # (tracker's position in the pass, its plan)
+    errors = {}  # tracker's position in the pass -> its error
+    for index, eids in enumerate(new_global_data):
         try:
             await update_receiver_radii(hass, eids)
-            plans.append(_plan_floor_solves(new_global_data, eids["entity"]))
+            plans.append((index, _plan_floor_solves(new_global_data, eids["entity"])))
         except Exception as err:
-            if first_error is None:
-                first_error = err
+            errors[index] = err
         await _let_loop_in()  # let the rest of Home Assistant in between trackers
-    jobs = [job for plan in plans for job in plan["jobs"]]
+    jobs = [job for _index, plan in plans for job in plan["jobs"]]
     fits = await hass.async_add_executor_job(_solve_floor_fits, jobs) if jobs else []
     start = 0
-    for plan in plans:
+    for index, plan in plans:
         count = len(plan["jobs"])
         try:
             await _publish_trilateration(hass, new_global_data, plan, fits[start:start + count])
         except Exception as err:
-            if first_error is None:
-                first_error = err
+            errors[index] = err
         start += count
         await _let_loop_in()
-    if first_error is not None:
-        raise first_error
+    if errors:
+        raise errors[min(errors)]
 
 def extract_candidate_floors(new_global_data, tmpentity):
     """Every floor hearing the tracker, ranked by its nearest receiver.
@@ -2010,11 +2004,7 @@ def _configured_update_interval(hass, config):
     if options is None:
         entries = hass.config_entries.async_entries(DOMAIN)
         options = entries[0].options if entries else {}
-    try:
-        value = int(options.get(OPTION_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL))
-    except (TypeError, ValueError, OverflowError):
-        value = DEFAULT_UPDATE_INTERVAL
-    return min(max(value, MIN_UPDATE_INTERVAL), MAX_UPDATE_INTERVAL)
+    return clamp_update_interval(options.get(OPTION_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL))
 
 
 def _apply_update_interval(hass, config):
