@@ -1939,6 +1939,20 @@ def find_nearest_zone(data, entity, floor_name, point):
     return nearest_id
 
 
+_SUBZONE_BUILD_FAILED = object()  # cached for a floor Shapely refuses to build
+
+
+def _name_cache_key(name):
+    """A name as a cache key: its value, its type, and a float's sign.
+
+    1, 1.0 and True are equal, and so are 0.0 and -0.0, but each is reported
+    as written, so an edit from one to another must miss.
+    """
+    if type(name) is float:
+        return (float, name, math.copysign(1.0, name))
+    return (type(name), name)
+
+
 def _sub_zone_cache_key(sub):
     """What _build_floor_sub_zone_polygons reads from a sub-zone, as a cache key.
 
@@ -1946,15 +1960,12 @@ def _sub_zone_cache_key(sub):
     read, so a broken draft keeps being ignored instead of raising. As with
     _zone_cache_key, a point this cannot describe makes it raise and an odd
     value (an array) makes the key unhashable, and the caller then builds the
-    floor uncached. The name's and the parent's types are part of the key:
-    1, 1.0 and True are equal, but each is reported as written.
+    floor uncached. The name and the parent go in through _name_cache_key.
     """
     cords = sub.get("cords") or ()
     if len(cords) < 3:
         return None
-    entity_id = sub.get("entity_id")
-    parent = sub.get("parent")
-    return (type(entity_id), entity_id, type(parent), parent,
+    return (_name_cache_key(sub.get("entity_id")), _name_cache_key(sub.get("parent")),
             tuple((c["x"], c["y"]) for c in cords))
 
 
@@ -1963,12 +1974,13 @@ def _floor_sub_zone_cache_key(floor_name, floor):
 
     That is each zone's (zone_id or entity_id, entity_id) pair, which names
     the sub-zones' parents (so renaming a parent zone misses), and each
-    sub-zone's _sub_zone_cache_key, all in their saved order.
+    sub-zone's _sub_zone_cache_key, all in their saved order. The zone_id is
+    only looked up, never reported, so it needs no _name_cache_key.
     """
     parents = []
     for zone in floor.get("zones") or ():
         name = zone.get("entity_id")
-        parents.append((zone.get("zone_id") or name, type(name), name))
+        parents.append((zone.get("zone_id") or name, _name_cache_key(name)))
     return (floor_name, tuple(parents),
             tuple(_sub_zone_cache_key(sub) for sub in floor.get("subzones") or ()))
 
@@ -2028,15 +2040,14 @@ def _floor_sub_zone_polygons(data, entity, floor_name):
                     cached = tuple(_build_floor_sub_zone_polygons(floor))
                 except Exception:  # noqa: BLE001
                     # A point the key took but Shapely refuses (a word for a
-                    # number): leave it uncached. The lazy build below raises
-                    # it again, after the sub-zones ahead of it have matched,
-                    # as before the cache.
-                    cached = None
-                else:
-                    if len(_FLOOR_SUBZONE_POLY_CACHE) >= 256:
-                        _FLOOR_SUBZONE_POLY_CACHE.clear()
-                    _FLOOR_SUBZONE_POLY_CACHE[cache_key] = cached
-            if cached is None:
+                    # number). Remember that, so later passes go straight to
+                    # the lazy build below, which raises it again after the
+                    # sub-zones ahead of it have matched, as before the cache.
+                    cached = _SUBZONE_BUILD_FAILED
+                if len(_FLOOR_SUBZONE_POLY_CACHE) >= 256:
+                    _FLOOR_SUBZONE_POLY_CACHE.clear()
+                _FLOOR_SUBZONE_POLY_CACHE[cache_key] = cached
+            if cached is None or cached is _SUBZONE_BUILD_FAILED:
                 yield from _build_floor_sub_zone_polygons(floor)
                 continue
             yield from cached

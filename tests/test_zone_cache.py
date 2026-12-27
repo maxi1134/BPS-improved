@@ -393,23 +393,29 @@ def _outcome(fn):
         return ("raise", type(err).__name__)
 
 
+def _name(value):
+    # A name as the sensor shows it: equal names of another type (1, 1.0,
+    # True) or sign (0.0, -0.0) are different answers.
+    return value, type(value).__name__, repr(value)
+
+
 def _sub_rows(gen):
-    return [(s, type(s).__name__, p, type(p).__name__, _geom_sig(g)) for s, p, g in gen]
+    return [(_name(s), _name(p), _geom_sig(g)) for s, p, g in gen]
+
+
+def _found(outcome):
+    return outcome if outcome[0] == "raise" else ("ok", _name(outcome[1][0]), _name(outcome[1][1]))
 
 
 def _sub_answers(data, pts, floor="G"):
     """The full sub-zone list and the match for each point."""
     rows = _outcome(lambda: _sub_rows(bps._floor_sub_zone_polygons(data, "phone", floor)))
-    found = [_outcome(lambda p=p: bps.find_sub_zone_for_point(data, "phone", floor, p)) for p in pts]
-    return rows, [(f[0], f[1] if f[0] == "raise" else (f[1], type(f[1][0]).__name__, type(f[1][1]).__name__))
-                  for f in found]
+    return rows, [_found(_outcome(lambda p=p: bps.find_sub_zone_for_point(data, "phone", floor, p))) for p in pts]
 
 
 def _reference_answers(data, pts, floor="G"):
     rows = _outcome(lambda: _sub_rows(_reference_sub_zones(data, "phone", floor)))
-    found = [_outcome(lambda p=p: _reference_find_sub_zone(data, "phone", floor, p)) for p in pts]
-    return rows, [(f[0], f[1] if f[0] == "raise" else (f[1], type(f[1][0]).__name__, type(f[1][1]).__name__))
-                  for f in found]
+    return rows, [_found(_outcome(lambda p=p: _reference_find_sub_zone(data, "phone", floor, p))) for p in pts]
 
 
 def _sub(eid, pts, parent="z_living", **kw):
@@ -431,15 +437,26 @@ SUB_ODD = _sub(["odd"], [(300, 20), (380, 20), (380, 80), (300, 80)])
 SUB_WORD = _sub("word", [(300, 20), ("abc", 20), (380, 80), (300, 80)])
 IN_COUCH, IN_DESK, IN_BOWTIE, IN_ODD = Point(50, 50), Point(250, 250), Point(530, 60), Point(340, 50)
 NOWHERE = Point(650, 280)
-ALL_PTS = [IN_COUCH, IN_DESK, IN_BOWTIE, IN_ODD, NOWHERE, Point(120, 50), Point(100, 50)]
+ALL_PTS = [IN_COUCH, IN_DESK, IN_BOWTIE, IN_ODD, NOWHERE, Point(120, 50), Point(100, 50), Point(-1.5, 50)]
+
+# A sub-zone whose left edge is dragged from x -1 to -2: hash(-1) == hash(-2)
+# in CPython, so the two floors' keys hash alike and only equality tells them apart.
+EDGE_AT = {x: _sub("couch", [(x, 20), (120, 20), (120, 80), (x, 80)]) for x in (-1, -2)}
+# A zone with no zone_id is looked up by its name; this one's name is the
+# living room's id, and comes later, so it wins the lookup.
+SHADOW = _sq("z_living", 400, 0, 700, 300)
 
 # (warm-up layout, layout under test): each pair differs in one thing a
-# sub-zone answer depends on. Every one must answer as the reference does.
+# sub-zone answer depends on, except the same-value retype and the broken
+# draft, which change nothing it reads. Every one must answer as the reference does.
 SUB_PAIRS = {
     "corner dragged": (([LIVING], [COUCH]),
                        ([LIVING], [_sub("couch", [(20, 20), (360, 20), (360, 80), (20, 80)])])),
     "corner dragged up only": (([LIVING], [COUCH]),
                                ([LIVING], [_sub("couch", [(20, 20), (120, 20), (120, 280), (20, 80)])])),
+    "edge dragged from -1 to -2 (equal hashes)": (([LIVING], [EDGE_AT[-1]]), ([LIVING], [EDGE_AT[-2]])),
+    "corner dragged a billionth": (([LIVING], [COUCH]),
+                                   ([LIVING], [_sub("couch", [(20, 20), (120 + 1e-9, 20), (120, 80), (20, 80)])])),
     "corner dragged a hundredth": (([LIVING], [COUCH]),
                                    ([LIVING], [_sub("couch", [(20, 20), (120.01, 20), (120, 80), (20, 80)])])),
     "corner retyped, same value": (([LIVING], [COUCH]),
@@ -450,8 +467,17 @@ SUB_PAIRS = {
                                                         ([{**LIVING, "entity_id": True}], [COUCH])),
     "parent zone deleted": (([LIVING, KITCHEN], [COUCH]), ([KITCHEN], [COUCH])),
     "parent zone's id changed": (([LIVING], [COUCH]), ([{**LIVING, "zone_id": "z_other"}], [COUCH])),
-    "parent zone's id blanked": (([LIVING], [{**COUCH, "parent": "Living room"}]),
-                                 ([{**LIVING, "zone_id": ""}], [{**COUCH, "parent": "Living room"}])),
+    "parent zone's id blanked": (([LIVING], [COUCH]), ([{**LIVING, "zone_id": ""}], [COUCH])),
+    "zone without an id named like another's id deleted": (([LIVING, SHADOW], [COUCH]), ([LIVING], [COUCH])),
+    "zone without an id renamed to an equal name of another type": (
+        ([{**LIVING, "zone_id": None, "entity_id": 1}], [{**COUCH, "parent": 1.0}]),
+        ([{**LIVING, "zone_id": None, "entity_id": True}], [{**COUCH, "parent": 1.0}])),
+    "parent zone renamed from 0.0 to -0.0": (([{**LIVING, "entity_id": 0.0}], [COUCH]),
+                                             ([{**LIVING, "entity_id": -0.0}], [COUCH])),
+    "unresolved parent from 0.0 to -0.0": (([LIVING], [{**COUCH, "parent": 0.0}]),
+                                           ([LIVING], [{**COUCH, "parent": -0.0}])),
+    "sub-zone renamed from -0.0 to 0.0": (([LIVING], [{**COUCH, "entity_id": -0.0}]),
+                                          ([LIVING], [{**COUCH, "entity_id": 0.0}])),
     "sub-zone re-parented": (([LIVING, KITCHEN], [COUCH]), ([LIVING, KITCHEN], [{**COUCH, "parent": "z_kitchen"}])),
     "parent retyped": (([{**LIVING, "zone_id": 1}], [{**COUCH, "parent": 1}]),
                        ([{**LIVING, "zone_id": 1}], [{**COUCH, "parent": "1"}])),
@@ -608,7 +634,7 @@ def test_sub_zones_are_built_once_and_then_read_warm(monkeypatch):
     ([COUCH, _sub("none", [(300, 20), (None, 20), (380, 80)])], [LIVING]),
 ], ids=["array name", "array parent", "array x", "point without y", "points as pairs", "array zone name",
         "array zone id", "zone not a dict", "sub-zone not a dict", "word for a number", "null coordinate"])
-def test_an_odd_sub_zone_answers_as_before_and_is_not_stored(monkeypatch, subs, zones):
+def test_an_odd_sub_zone_answers_as_before_and_no_polygon_is_stored(monkeypatch, subs, zones):
     # The key can't describe or hash it, or Shapely refuses a point the key
     # took: the floor is built lazily, uncached, so the sub-zones ahead of the
     # odd one still match, and the rest fail exactly as before the cache.
@@ -617,9 +643,33 @@ def test_an_odd_sub_zone_answers_as_before_and_is_not_stored(monkeypatch, subs, 
     expected = _reference_answers(data, ALL_PTS)
     for _ in range(2):
         assert _sub_answers(data, ALL_PTS) == expected
-    assert len(cache) == 0
-    assert expected[1][0] in {("ok", (("couch", "Living room"), "str", "str")), ("raise", "AttributeError"),
+    # Only a floor Shapely refused is remembered, and only as refused.
+    refused = getattr(bps, "_SUBZONE_BUILD_FAILED", None)
+    assert list(cache.values()) in ([], [refused])
+    assert expected[1][0] in {("ok", _name("couch"), _name("Living room")), ("raise", "AttributeError"),
                               ("raise", "TypeError")}
+
+
+def test_a_floor_shapely_refuses_costs_no_more_than_before_after_its_first_pass(monkeypatch):
+    # The first pass tries the whole floor, fails, and falls back to the lazy
+    # build; every pass after that goes straight to the lazy build, which
+    # stops at the first match (or at the refused point), as before the cache.
+    cache = _sub_cache(monkeypatch)
+    built = _count_polygons(monkeypatch)
+    squares = [_sub(f"s{i}", [(i * 10, 0), (i * 10 + 9, 0), (i * 10 + 9, 9), (i * 10, 9)]) for i in range(30)]
+    data = _sub_data([LIVING], squares + [_sub("bad", [(0, 20), ("12px", 20), (9, 29)])])
+    assert bps.find_sub_zone_for_point(data, "phone", "G", Point(5, 5)) == ("s0", "Living room")
+    assert len(built) == 31 + 1                           # the whole floor, then the lazy match
+    assert list(cache.values()) == [bps._SUBZONE_BUILD_FAILED]
+    for _ in range(3):
+        del built[:]
+        assert bps.find_sub_zone_for_point(data, "phone", "G", Point(5, 5)) == ("s0", "Living room")
+        assert len(built) == 1
+        del built[:]
+        with pytest.raises(ValueError):
+            bps.find_sub_zone_for_point(data, "phone", "G", Point(500, 500))
+        assert len(built) == 31                           # 30 squares, then the refused point
+    assert (cache.misses, len(cache)) == (1, 1)
 
 
 def test_a_word_for_a_number_still_lets_the_sub_zones_before_it_match():
@@ -721,20 +771,23 @@ def _random_edit(rng, layout):
         if sub["cords"]:
             point = rng.choice(sub["cords"])
             axis = rng.choice("xy")
-            if rng.random() < 0.2:      # same value, other type
+            r = rng.random()
+            if r < 0.2:                 # same value, other type
                 v = point[axis]
                 point[axis] = float(v) if isinstance(v, int) else int(v) if float(v).is_integer() else v
+            elif r < 0.3:               # a billionth of a pixel
+                point[axis] = point[axis] + rng.choice([1e-9, -1e-9])
             else:
                 point[axis] = _random_number(rng, point[axis] + rng.uniform(-40, 40))
     elif op < 0.45 and zones:
-        rng.choice(zones)["entity_id"] = rng.choice(["Room 0", "Lounge", "Twin", 1, True, 1.0])
+        rng.choice(zones)["entity_id"] = rng.choice(["Room 0", "Lounge", "Twin", 1, True, 1.0, 0.0, -0.0])
     elif op < 0.52 and zones:
         rng.choice(zones)["zone_id"] = rng.choice(["z0", "z1", "z_twin", "", 7])
     elif op < 0.62 and subs:
         rng.choice(subs)["parent"] = rng.choice([z.get("zone_id") or z["entity_id"] for z in zones]
-                                                + ["z_gone", None, 7, "7"])
+                                                + ["z_gone", None, 7, "7", 0.0, -0.0])
     elif op < 0.68 and subs:
-        rng.choice(subs)["entity_id"] = rng.choice(["sub 0", "renamed", "twin sub", 1, 1.0])
+        rng.choice(subs)["entity_id"] = rng.choice(["sub 0", "renamed", "twin sub", 1, 1.0, 0.0, -0.0])
     elif op < 0.74 and subs:
         subs.remove(rng.choice(subs))
     elif op < 0.80:
