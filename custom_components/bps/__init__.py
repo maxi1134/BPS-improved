@@ -1710,6 +1710,7 @@ def _elect_floor(probs, incumbent, solved, challenge):
 
 
 _FLOOR_ZONE_POLY_CACHE: dict = {}
+_FLOOR_SUBZONE_POLY_CACHE: dict = {}
 _BUFFERED_POLY_CACHE: dict = {}
 _SNAP_REGION_CACHE: dict = {}
 
@@ -1938,12 +1939,75 @@ def find_nearest_zone(data, entity, floor_name, point):
     return nearest_id
 
 
+def _sub_zone_cache_key(sub):
+    """What _build_floor_sub_zone_polygons reads from a sub-zone, as a cache key.
+
+    None for a sub-zone it skips (fewer than 3 cords): its points are never
+    read, so a broken draft keeps being ignored instead of raising. As with
+    _zone_cache_key, a point this cannot describe makes it raise and an odd
+    value (an array) makes the key unhashable, and the caller then builds the
+    floor uncached. The name's and the parent's types are part of the key:
+    1, 1.0 and True are equal, but each is reported as written.
+    """
+    cords = sub.get("cords") or ()
+    if len(cords) < 3:
+        return None
+    entity_id = sub.get("entity_id")
+    parent = sub.get("parent")
+    return (type(entity_id), entity_id, type(parent), parent,
+            tuple((c["x"], c["y"]) for c in cords))
+
+
+def _floor_sub_zone_cache_key(floor_name, floor):
+    """Everything _build_floor_sub_zone_polygons reads from a floor, as a cache key.
+
+    That is each zone's (zone_id or entity_id, entity_id) pair, which names
+    the sub-zones' parents (so renaming a parent zone misses), and each
+    sub-zone's _sub_zone_cache_key, all in their saved order.
+    """
+    parents = []
+    for zone in floor.get("zones") or ():
+        name = zone.get("entity_id")
+        parents.append((zone.get("zone_id") or name, type(name), name))
+    return (floor_name, tuple(parents),
+            tuple(_sub_zone_cache_key(sub) for sub in floor.get("subzones") or ()))
+
+
+def _build_floor_sub_zone_polygons(floor):
+    """Yield (sub-zone name, parent zone name, polygon) for one floor, uncached."""
+    # Sub-zones link to their parent by the zone's stable id; resolve it
+    # to the zone's display name for the parent_zone attribute.
+    zone_name_by_id = {}
+    for z in floor.get("zones") or []:
+        zone_name_by_id[z.get("zone_id") or z.get("entity_id")] = z.get("entity_id")
+    for sub in floor.get("subzones") or []:
+        coords = sub.get("cords") or []
+        if len(coords) < 3:
+            continue
+        polygon = Polygon([(c["x"], c["y"]) for c in coords])
+        if not polygon.is_valid:
+            repaired = (
+                shapely_make_valid(polygon)
+                if shapely_make_valid
+                else polygon.buffer(0)
+            )
+            if repaired is None or repaired.is_empty:
+                continue
+            polygon = repaired
+        parent_ref = sub.get("parent")
+        yield sub.get("entity_id"), zone_name_by_id.get(parent_ref, parent_ref), polygon
+
+
 def _floor_sub_zone_polygons(data, entity, floor_name):
     """Yield (sub-zone name, parent zone name, polygon) for the entity's floor.
 
     Sub-zones are small precise areas drawn inside a zone (a couch, a desk), so
     they are matched strictly (no soft buffer). They live in a separate
     "subzones" list, so the main-zone election/snap/nearest logic is untouched.
+
+    Each floor's polygons are cached on what the floor says (see
+    _floor_sub_zone_cache_key), so the tracking loop does not rebuild them for
+    every tracker on every pass, and a saved edit is a new key.
     """
     for entity_data in data:
         if entity_data["entity"] != entity:
@@ -1951,27 +2015,31 @@ def _floor_sub_zone_polygons(data, entity, floor_name):
         for floor in entity_data["data"]["floor"]:
             if floor["name"] != floor_name:
                 continue
-            # Sub-zones link to their parent by the zone's stable id; resolve it
-            # to the zone's display name for the parent_zone attribute.
-            zone_name_by_id = {}
-            for z in floor.get("zones") or []:
-                zone_name_by_id[z.get("zone_id") or z.get("entity_id")] = z.get("entity_id")
-            for sub in floor.get("subzones") or []:
-                coords = sub.get("cords") or []
-                if len(coords) < 3:
-                    continue
-                polygon = Polygon([(c["x"], c["y"]) for c in coords])
-                if not polygon.is_valid:
-                    repaired = (
-                        shapely_make_valid(polygon)
-                        if shapely_make_valid
-                        else polygon.buffer(0)
-                    )
-                    if repaired is None or repaired.is_empty:
-                        continue
-                    polygon = repaired
-                parent_ref = sub.get("parent")
-                yield sub.get("entity_id"), zone_name_by_id.get(parent_ref, parent_ref), polygon
+            try:
+                cache_key = _floor_sub_zone_cache_key(floor_name, floor)
+                cached = _FLOOR_SUBZONE_POLY_CACHE.get(cache_key)
+            except (TypeError, KeyError, AttributeError):
+                # A hand-edited sub-zone, zone or floor name the key can't
+                # describe or hash: build this floor uncached, so the tracking
+                # loop gets the answer, or the error, it got before the cache.
+                cache_key = cached = None
+            if cached is None and cache_key is not None:
+                try:
+                    cached = tuple(_build_floor_sub_zone_polygons(floor))
+                except Exception:  # noqa: BLE001
+                    # A point the key took but Shapely refuses (a word for a
+                    # number): leave it uncached. The lazy build below raises
+                    # it again, after the sub-zones ahead of it have matched,
+                    # as before the cache.
+                    cached = None
+                else:
+                    if len(_FLOOR_SUBZONE_POLY_CACHE) >= 256:
+                        _FLOOR_SUBZONE_POLY_CACHE.clear()
+                    _FLOOR_SUBZONE_POLY_CACHE[cache_key] = cached
+            if cached is None:
+                yield from _build_floor_sub_zone_polygons(floor)
+                continue
+            yield from cached
 
 
 def find_sub_zone_for_point(data, entity, floor_name, point):
