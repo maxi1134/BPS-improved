@@ -23,6 +23,7 @@ import os
 import json
 import re
 import copy
+import types
 from collections.abc import Mapping
 import difflib
 from shapely.geometry import Point, Polygon
@@ -53,6 +54,7 @@ from .const import ACCURACY_ENTITY_ID
 from .access import admin_only, is_admin
 from . import history as history_mod
 from .zone_adjust import adjust_zones, adjust_subzones
+from .const import DEFAULT_UPDATE_INTERVAL, OPTION_UPDATE_INTERVAL, clamp_update_interval
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1198,23 +1200,42 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
     that floor's whole receiver ensemble, folded into smoothed per-floor
     probabilities, and elected with incumbent hysteresis. The winning floor's
     fix continues into the unchanged Kalman/zone/publish pipeline.
-    """
-    global apitricords
 
+    The work is in three parts, so that a whole pass can share one executor
+    job (process_entities): _plan_floor_solves builds each candidate floor's
+    solver input on the loop, _solve_floor_fits runs the scipy fits in the
+    executor, and _publish_trilateration scores, elects and publishes on the
+    loop. This runs the three for a single tracker.
+    """
+    plan = _plan_floor_solves(new_global_data, entity)
+    fits = []
+    if plan["jobs"]:
+        fits = await hass.async_add_executor_job(_solve_floor_fits, plan["jobs"])
+    await _publish_trilateration(hass, new_global_data, plan, fits)
+
+
+def _plan_floor_solves(new_global_data, entity):
+    """Which of the tracker's floors to solve this cycle, and the solver input.
+
+    Runs on the loop. It reads the tracker's state (last radii, elected floor)
+    but stores none of it: _publish_trilateration does that once the fits are
+    back, so a pass cancelled while its solves are in the executor leaves no
+    tracker half-updated. Returns {"entity", "candidates", "jobs", "floors",
+    "new_last_r", "incumbent"}: jobs[i] is the (weighted, bounds,
+    min_weight_radius) for trilaterate, floors[i] what scoring needs from the
+    same floor.
+    """
     # Store last r-values per sensor and entity (for soft radius-jump weighting).
     if not hasattr(update_trilateration_and_zone, "last_r_values"):
         update_trilateration_and_zone.last_r_values = {}
     if not hasattr(update_trilateration_and_zone, "last_floor"):
         update_trilateration_and_zone.last_floor = {}
 
+    plan = {"entity": entity, "candidates": False, "jobs": [], "floors": []}
     candidates = extract_candidate_floors(new_global_data, entity)
-
     if not candidates:
-        # No receiver reports any distance for this device: it is out of
-        # range. The zone/floor sensors keep their last value (historical
-        # behavior), but nearest-zone explicitly reports unknown.
-        update_bps_sensor_state(hass, f"sensor.{entity}_bps_nearest_zone", "unknown")
-        return
+        return plan
+    plan["candidates"] = True
 
     # Get previous r-values for this entity
     last_r = update_trilateration_and_zone.last_r_values.get(entity, {})
@@ -1226,8 +1247,10 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
     new_last_r = {}
     for cand in candidates:
         new_last_r.update({(cand["name"], x, y): r for (x, y, r, _srad) in cand["cords"]})
+    plan["new_last_r"] = new_last_r
 
     incumbent = update_trilateration_and_zone.last_floor.get(entity)
+    plan["incumbent"] = incumbent
 
     # Only floors with enough receivers to trilaterate compete for the solve
     # slots: an unsolvable floor whose single through-slab receiver reads
@@ -1241,7 +1264,6 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         if inc_cand is not None:
             to_solve.append(inc_cand)
 
-    solved = {}  # floor name -> everything the publish pipeline needs
     for cand in to_solve:
         floor_name, cords = cand["name"], cand["cords"]
 
@@ -1278,9 +1300,63 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         margin = 0.1 * max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
         floor_bounds = (min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin)
 
-        fix = trilaterate(weighted, bounds=floor_bounds, min_weight_radius=min_wr)
+        plan["jobs"].append((weighted, floor_bounds, min_wr))
+        plan["floors"].append({
+            "name": floor_name,
+            "weighted": weighted,
+            "bounds": floor_bounds,
+            "zone_polys": zone_polys,
+            "scale": scale,
+        })
+    return plan
+
+
+def _solve_floor_fits(jobs):
+    """Run trilaterate() over planned (weighted, bounds, min_weight_radius) jobs.
+
+    Runs in the executor. trilaterate reads only its arguments, and
+    _plan_floor_solves built those fresh for this pass; nothing on the loop
+    touches them until the fits are back. Each job yields its fix, None (did
+    not converge) or the exception it raised, so one tracker's bad input
+    costs only that tracker its cycle, as it did when every tracker ran in
+    its own task.
+    """
+    fits = []
+    for weighted, bounds, min_wr in jobs:
+        try:
+            fits.append(trilaterate(weighted, bounds=bounds, min_weight_radius=min_wr))
+        except Exception as err:  # re-raised for its own tracker on the loop
+            fits.append(err)
+    return fits
+
+
+async def _publish_trilateration(hass, new_global_data, plan, fits):
+    """Score the fits, elect the floor and publish, on the loop.
+
+    plan comes from _plan_floor_solves and fits from _solve_floor_fits over
+    plan["jobs"], in the same order.
+    """
+    global apitricords
+
+    entity = plan["entity"]
+    if not plan["candidates"]:
+        # No receiver reports any distance for this device: it is out of
+        # range. The zone/floor sensors keep their last value (historical
+        # behavior), but nearest-zone explicitly reports unknown.
+        update_bps_sensor_state(hass, f"sensor.{entity}_bps_nearest_zone", "unknown")
+        return
+
+    incumbent = plan["incumbent"]
+    solved = {}  # floor name -> everything the publish pipeline needs
+    for floor, fix in zip(plan["floors"], fits, strict=True):
+        if isinstance(fix, Exception):
+            raise fix
         if fix is None:
             continue  # this floor's readings don't converge; not a contender
+        floor_name = floor["name"]
+        weighted = floor["weighted"]
+        zone_polys = floor["zone_polys"]
+        scale = floor["scale"]
         conf, rms_m, coverage = _score_floor_fit(fix, weighted, scale)
         # A fit landing in this floor's no-go zone is physically impossible
         # here (issue #60): down-weight it so the competition prefers the
@@ -1291,7 +1367,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         solved[floor_name] = {
             "fix": fix,
             "weighted": weighted,
-            "bounds": floor_bounds,
+            "bounds": floor["bounds"],
             "zone_polys": zone_polys,
             "scale": scale,
             "conf": conf,
@@ -1299,7 +1375,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         }
 
     # Store current r-values for next time
-    update_trilateration_and_zone.last_r_values[entity] = new_last_r
+    update_trilateration_and_zone.last_r_values[entity] = plan["new_last_r"]
 
     if not solved:
         # No candidate floor has three converging receivers (historical
@@ -1522,15 +1598,61 @@ def update_bps_sensor_state(hass, entity_id, state, attributes=None):
         sensor._attrs = attributes
     sensor.async_write_ha_state()
 
-async def process_single_entity(hass, new_global_data, eids):
-    """Process a single entity: first receivers, then trilateration"""
-    await update_receiver_radii(hass, eids)  # Wait for the receivers to update
-    await update_trilateration_and_zone(hass, new_global_data, eids["entity"])  # When it is complete → perform trilateration
+@types.coroutine
+def _let_loop_in():
+    """Hand the event loop one iteration, as asyncio.sleep(0) does inside.
+
+    Not asyncio.sleep(0) itself: tests drive the tracking loop by replacing
+    asyncio.sleep and count each call as the end of a pass.
+    """
+    yield
+
 
 async def process_entities(hass, new_global_data):
-    """Process multiple entities in parallel, but ensure the correct order for each individual entity"""
-    tasks = [process_single_entity(hass, new_global_data, eids) for eids in new_global_data]
-    await asyncio.gather(*tasks)  # Run all entities in parallel, but maintain the correct internal order
+    """One tracking pass, with every tracker's solves in ONE executor job.
+
+    The scipy fits are most of a pass, and they used to run on the event loop:
+    each pass held up the rest of Home Assistant for its whole length. Now the
+    loop does only the cheap parts: each tracker's receiver radii and solve
+    plan, then a single executor job fits every planned floor of every
+    tracker, then each tracker is scored and published. trilaterate is pure,
+    so the job shares nothing with the loop.
+
+    One job per pass, not one per solve: with a job per solve, every tracker's
+    solve runs in its own worker thread at once, and those threads fight the
+    loop for the GIL (on an 8-tracker layout that cost 24% more CPU and still
+    left 30 ms loop steps). The loop also yields between trackers, so no single
+    step holds it for more than one tracker's share. The caller awaits the
+    pass before it sleeps, so passes never overlap; a pass cancelled at any of
+    these awaits publishes nothing more.
+
+    Every tracker still stands alone: one that raises misses this pass and
+    the others publish. At the end the first failing tracker's error (in pass
+    order, the one the gather used to raise) is re-raised, for the tracking
+    loop to log as before.
+    """
+    plans = []   # (tracker's position in the pass, its plan)
+    errors = {}  # tracker's position in the pass -> its error
+    for index, eids in enumerate(new_global_data):
+        try:
+            await update_receiver_radii(hass, eids)
+            plans.append((index, _plan_floor_solves(new_global_data, eids["entity"])))
+        except Exception as err:
+            errors[index] = err
+        await _let_loop_in()  # let the rest of Home Assistant in between trackers
+    jobs = [job for _index, plan in plans for job in plan["jobs"]]
+    fits = await hass.async_add_executor_job(_solve_floor_fits, jobs) if jobs else []
+    start = 0
+    for index, plan in plans:
+        count = len(plan["jobs"])
+        try:
+            await _publish_trilateration(hass, new_global_data, plan, fits[start:start + count])
+        except Exception as err:
+            errors[index] = err
+        start += count
+        await _let_loop_in()
+    if errors:
+        raise errors[min(errors)]
 
 def extract_candidate_floors(new_global_data, tmpentity):
     """Every floor hearing the tracker, ranked by its nearest receiver.
@@ -1876,6 +1998,27 @@ def find_sub_zone_for_point(data, entity, floor_name, point):
     return "unknown", None
 
 
+def _configured_update_interval(hass, config):
+    """Tracking-pass interval (s) from the entry options, clamped to the allowed range."""
+    options = getattr(config, "options", None)
+    if options is None:
+        entries = hass.config_entries.async_entries(DOMAIN)
+        options = entries[0].options if entries else {}
+    return clamp_update_interval(options.get(OPTION_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL))
+
+
+def _apply_update_interval(hass, config):
+    """Set the tracking loop's interval from the entry options.
+
+    A function of its own because the interval lives in the module global
+    secToUpdate: assigned inside async_setup's nested initialize_bps, the name
+    would be a local of that closure, and the loop would keep running every 1 s.
+    """
+    global secToUpdate
+    secToUpdate = _configured_update_interval(hass, config)
+    _LOGGER.info("BPS tracking cycle: every %s s", secToUpdate)
+
+
 async def async_setup(hass, config):
     """Set up the BPS integration."""
     _LOGGER.info("BPS integration initierad.")
@@ -1932,6 +2075,8 @@ async def async_setup(hass, config):
             entries = hass.config_entries.async_entries(DOMAIN)
             if entries:
                 show_sidebar_panel = entries[0].options.get(OPTION_SHOW_SIDEBAR_PANEL, True)
+        # Saving the options reloads the entry, so a new interval applies at once.
+        _apply_update_interval(hass, config)
         panels = hass.data.get("frontend_panels", {})
         if "bps" in panels:
             async_remove_panel(hass, "bps")

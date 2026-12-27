@@ -5,7 +5,14 @@ import voluptuous as vol
 # Import DOMAIN from the lightweight const module, NOT from the package root:
 # `from . import DOMAIN` executes __init__.py (scipy/shapely/numpy/watchdog) just
 # to load the config flow, and couples config-flow loading to those heavy deps.
-from .const import DOMAIN
+from .const import (
+    DOMAIN,
+    DEFAULT_UPDATE_INTERVAL,
+    MAX_UPDATE_INTERVAL,
+    MIN_UPDATE_INTERVAL,
+    OPTION_UPDATE_INTERVAL,
+    clamp_update_interval,
+)
 
 _LOGGER = logging.getLogger(__name__)
 OPTION_SHOW_SIDEBAR_PANEL = "show_sidebar_panel"
@@ -49,7 +56,17 @@ class BPSOptionsFlow(config_entries.OptionsFlow):
             return self.async_create_entry(title="", data=user_input)
 
         current_value = self._config_entry.options.get(OPTION_SHOW_SIDEBAR_PANEL, True)
+        # Clamped the way the loop reads it: a stored value outside the range
+        # (hand-edited, or from another build) would otherwise pre-fill the form
+        # with a value the form then refuses, even when saving only the panel.
+        current_interval = clamp_update_interval(
+            self._config_entry.options.get(OPTION_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
+        )
         schema = vol.Schema({
             vol.Required(OPTION_SHOW_SIDEBAR_PANEL, default=current_value): bool,
+            vol.Required(OPTION_UPDATE_INTERVAL, default=current_interval): vol.All(
+                vol.Coerce(int),
+                vol.Range(min=MIN_UPDATE_INTERVAL, max=MAX_UPDATE_INTERVAL),
+            ),
         })
         return self.async_show_form(step_id="init", data_schema=schema)
