@@ -269,8 +269,6 @@ def test_a_pass_cannot_overlap_the_next(hass, monkeypatch):
         pass
 
     async def loop_sleep(delay, *a, **k):
-        if delay == 0:
-            return await real_sleep(0)
         events.append(("sleep", delay))
         if events.count("end") >= 2:
             raise Done
@@ -451,7 +449,8 @@ def test_setup_hands_the_interval_to_the_tracking_loop(hass, monkeypatch, tmp_pa
     hass.http = types.SimpleNamespace(register_view=lambda view: None)
     hass.is_running = True
     hass.async_create_task = create_task
-    hass.bus = types.SimpleNamespace(async_listen_once=lambda *a: None)
+    hass.bus = types.SimpleNamespace(async_listen_once=lambda *a, **k: None,
+                                     async_listen=lambda *a, **k: (lambda: None))
     hass.data["bps_views_registered"] = True
     entry = types.SimpleNamespace(options={OPTION_UPDATE_INTERVAL: 5, "show_sidebar_panel": False})
     assert asyncio.run(bps.async_setup(hass, entry)) is True

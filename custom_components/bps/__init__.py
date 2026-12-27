@@ -23,6 +23,7 @@ import os
 import json
 import re
 import copy
+import types
 from collections.abc import Mapping
 import difflib
 from shapely.geometry import Point, Polygon
@@ -1602,6 +1603,16 @@ def update_bps_sensor_state(hass, entity_id, state, attributes=None):
         sensor._attrs = attributes
     sensor.async_write_ha_state()
 
+@types.coroutine
+def _let_loop_in():
+    """Hand the event loop one iteration, as asyncio.sleep(0) does inside.
+
+    Not asyncio.sleep(0) itself: tests drive the tracking loop by replacing
+    asyncio.sleep and count each call as the end of a pass.
+    """
+    yield
+
+
 async def process_entities(hass, new_global_data):
     """One tracking pass, with every tracker's solves in ONE executor job.
 
@@ -1633,7 +1644,7 @@ async def process_entities(hass, new_global_data):
         except Exception as err:
             if first_error is None:
                 first_error = err
-        await asyncio.sleep(0)  # let Home Assistant in between trackers
+        await _let_loop_in()  # let the rest of Home Assistant in between trackers
     jobs = [job for plan in plans for job in plan["jobs"]]
     fits = await hass.async_add_executor_job(_solve_floor_fits, jobs) if jobs else []
     start = 0
@@ -1645,7 +1656,7 @@ async def process_entities(hass, new_global_data):
             if first_error is None:
                 first_error = err
         start += count
-        await asyncio.sleep(0)
+        await _let_loop_in()
     if first_error is not None:
         raise first_error
 
