@@ -119,7 +119,7 @@ let clearHandler = null;
 const clearCanvasButton = Object.assign(button(), { addEventListener(t, fn) { clearHandler = fn; } });
 const mapbuttondiv = { appended: 0, appendChild() { this.appended += 1; } };
 const mapname = { value: "" };
-const mapSelector = { selectedIndex: 3 };
+const mapSelector = { selectedIndex: 3, remove(i) { this.options.splice(i, 1); } };
 const view = { zoom: 2, x: 1, y: 1 };
 const ctx = { setTransform() {}, clearRect() {} };
 const document = { getElementById: () => null };
@@ -690,6 +690,58 @@ console.log(JSON.stringify({ before, ready: mapReady(), picture: img.naturalWidt
                    "field": "", "deleteRemoved": 1,
                    "sent": {"newFloor": "false", "remove": "Attic.png", "file": None,
                             "floors": ["Basement"]}}
+
+
+def test_panel_clear_canvas_during_an_uploads_save_drops_the_upload(tmp_path):
+    # The save keeps new_floor when the floor moved on meanwhile; Clear Canvas
+    # moves it on too, and left the saved picture looking unsaved (the robot
+    # survey then waits on it and never shows its floor).
+    out = _panel(tmp_path, r"""
+pick("Loft.png");
+readers[0].onload();
+await tick();
+const s = saveHandler();
+await tick();                              // Loft's save is on its way
+clearHandler();
+const cleared = { newFloor: new_floor, files: upload.files.length, name: SelMapName };
+saves()[0].resolve(ok());
+await s;
+console.log(JSON.stringify({ sent: form(saves()[0]), cleared,
+                             after: { newFloor: new_floor, files: upload.files.length } }));
+""", with_upload=True, with_clear=True, with_save=True)
+    assert out == {
+        "sent": {"newFloor": "true", "remove": None, "file": "Loft.png", "floors": ["Attic", "Basement"]},
+        "cleared": {"newFloor": False, "files": 0, "name": ""},
+        "after": {"newFloor": False, "files": 0},
+    }
+
+
+def test_panel_a_deleted_floor_leaves_the_list_at_once(tmp_path):
+    # Delete Floor refreshes the floor list without waiting for it; until then
+    # the deleted floor's entry could be picked again (the robot survey does,
+    # once no floor is shown).
+    out = _panel(tmp_path, r"""
+const b = selectExistingMap("Basement.png");
+await tick();
+pending[0].resolve(png());
+await b;
+const d = deleteHandler();
+await tick();
+saves()[0].resolve(ok());
+await d;
+const listed = mapSelector.options.map((o) => o.value);
+// A delete that fails leaves the list alone.
+const a = selectExistingMap("Attic.png");
+await tick();
+pending.find((p) => p.url === "/api/bps/map/Attic.png").resolve(png());
+await a;
+const d2 = deleteHandler();
+await tick();
+saves()[1].resolve(new Response("{}", { status: 500 }));
+await d2;
+console.log(JSON.stringify({ listed, afterFailed: mapSelector.options.map((o) => o.value) }));
+""", with_delete=True, with_save=True)
+    assert out == {"listed": ["Attic.png"], "afterFailed": ["Attic.png"]}
 
 
 # --------------------------------------------------------------------------- #

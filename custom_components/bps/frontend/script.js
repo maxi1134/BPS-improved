@@ -3359,6 +3359,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         mapname.value = "";
         SelMapName = "";
+        // Clearing starts over: an uploaded picture not saved yet goes too.
+        // Left pending, the robot survey would wait on it for good, and a save
+        // still on its way (which keeps new_floor once the floor moved on)
+        // couldn't say it was sent.
+        new_floor = false;
+        upload.value = "";
         buttonreset();
         mapSelector.selectedIndex = 0;
         renderEntityTree(null);
@@ -6070,6 +6076,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                 imgfilename = "";
                 deleteButton.remove();
             }
+            // The floor list refreshes below, but not at once: drop the deleted
+            // floor's entry now, so nothing picks it meanwhile (the robot
+            // survey switches the map to its floor when none is shown).
+            const gone = Array.from(mapSelector.options).findIndex(o => o.value === mapFile);
+            if (mapFile && gone >= 0) mapSelector.remove(gone);
             getSavedMaps();
         }
     });
