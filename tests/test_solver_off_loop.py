@@ -389,6 +389,92 @@ def test_solve_floor_fits_keeps_going_after_a_bad_job():
     assert fits[2] is None  # fewer than three points: trilaterate's own None
 
 
+def test_a_floor_that_does_not_converge_is_skipped_quietly(hass, monkeypatch):
+    real = bps.trilaterate
+    b_first_receiver = (0, 0, 6.0 * SCALE)
+
+    def trilaterate(points, **kwargs):
+        if tuple(points[0][:3]) == b_first_receiver:
+            return None  # trilaterate's own "did not converge"
+        return real(points, **kwargs)
+
+    monkeypatch.setattr(bps, "trilaterate", trilaterate)
+    asyncio.run(bps.process_entities(hass, _pass_data()))  # no error raised
+    assert set(_published()) == {"a"}
+    assert "b" in bps.update_trilateration_and_zone.last_r_values
+
+
+def test_the_first_publish_error_is_the_one_raised(hass, monkeypatch):
+    real = bps.trilaterate
+    marks = {(0, 0, 2.0 * SCALE): "a fails", (0, 0, 6.0 * SCALE): "b fails"}
+
+    def trilaterate(points, **kwargs):
+        mark = marks.get(tuple(points[0][:3]))
+        if mark:
+            raise ValueError(mark)
+        return real(points, **kwargs)
+
+    monkeypatch.setattr(bps, "trilaterate", trilaterate)
+    with pytest.raises(ValueError, match="a fails"):
+        asyncio.run(bps.process_entities(hass, _pass_data()))
+    assert bps.apitricords == []
+
+
+def test_the_single_tracker_path_also_solves_in_the_executor(hass, monkeypatch):
+    threads = []
+    real = bps.trilaterate
+
+    def recording_trilaterate(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(bps, "trilaterate", recording_trilaterate)
+
+    async def main():
+        _threaded_executor(hass)
+        await bps.update_trilateration_and_zone(hass, _pass_data(), "a")
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(main())
+    assert len(threads) == 2 and loop_thread not in threads
+    assert set(_published()) == {"a"}
+
+
+def test_the_fit_stays_on_the_floor(hass):
+    # Every receiver reads as if the tracker were 30 m away, far off this
+    # 10 m map: unbounded, the fit runs off the map. The planned solve carries
+    # the floor's bounds, so the published fix sits on their edge instead.
+    far = [(0, 0, 30.0), (400, 0, 32.0), (0, 400, 32.0), (400, 400, 34.0)]
+    data = [{"entity": "a", "data": {"floor": _floors(far, None)}}]
+    plan = bps._plan_floor_solves(data, "a")
+    minx, miny, maxx, maxy = plan["floors"][0]["bounds"]
+    assert plan["jobs"][0][2] == bps.MIN_WEIGHT_RADIUS_M * SCALE
+    ux, uy = bps.trilaterate(plan["floors"][0]["weighted"], min_weight_radius=plan["jobs"][0][2])
+    assert not (minx <= ux <= maxx and miny <= uy <= maxy), "fixture: the unbounded fit must leave the map"
+    asyncio.run(bps.process_entities(hass, data))
+    x, y = _published()["a"]["raw"]
+    assert minx - 0.01 <= x <= maxx + 0.01 and miny - 0.01 <= y <= maxy + 0.01
+    assert min(abs(x - minx), abs(x - maxx), abs(y - miny), abs(y - maxy)) < 0.01
+
+
+def test_the_elected_floor_is_solved_even_below_the_cut():
+    # FLOOR_CANDIDATES floors are solved, nearest first; the elected floor is
+    # always solved too, however far down the ranking it falls this cycle.
+    floors = [
+        {"name": f"F{k}", "scale": SCALE, "receivers": _receivers([(0, 0, 1.0 + k), (400, 0, 8.0), (0, 400, 8.0)]),
+         "zones": [], "subzones": []}
+        for k in range(bps.FLOOR_CANDIDATES + 2)
+    ]
+    data = [{"entity": "a", "data": {"floor": floors}}]
+    last = f"F{bps.FLOOR_CANDIDATES + 1}"
+    assert [f["name"] for f in bps._plan_floor_solves(data, "a")["floors"]] == [
+        f"F{k}" for k in range(bps.FLOOR_CANDIDATES)]
+    bps.update_trilateration_and_zone.last_floor["a"] = last
+    plan = bps._plan_floor_solves(data, "a")
+    assert [f["name"] for f in plan["floors"]][-1] == last
+    assert len(plan["jobs"]) == bps.FLOOR_CANDIDATES + 1
+
+
 # --------------------------------------------------------------------------- #
 # The update interval option (ported from PR #133)
 # --------------------------------------------------------------------------- #
