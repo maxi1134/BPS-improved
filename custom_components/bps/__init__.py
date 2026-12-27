@@ -57,6 +57,7 @@ from . import history as history_mod
 from . import links as links_mod
 from .survey import BPSSurveyAPI, async_setup_survey, async_shutdown_survey
 from .survey_core import identity_link_kind
+from . import placement as placement_mod
 from .zone_adjust import adjust_zones, adjust_subzones
 
 _LOGGER = logging.getLogger(__name__)
@@ -2150,6 +2151,7 @@ async def async_setup(hass, config):
             hass.http.register_view(BPSTrackerTuneAPI())
             hass.http.register_view(BPSHistoryAPI(hass))
             hass.http.register_view(BPSSurveyAPI())
+            hass.http.register_view(BPSPlacementAPI())
             hass.data["bps_views_registered"] = True
 
         config_path = hass.config.path()
@@ -3320,3 +3322,81 @@ class BPSSelfTestAPI(HomeAssistantView):
         samples = {k: list(v) for k, v in get_calibration_state(self.hass).get("samples", {}).items()}
         data = await self.hass.async_add_executor_job(run_selftest, self.hass, samples)
         return web.json_response(data)
+
+
+PLACEMENT_MAX_EXCLUDE = 100   # trackers a request may name in exclude / include
+
+
+def _placement_exclude(raw):
+    """A comma-separated `exclude` / `include` query value as tracker names.
+
+    Absent or empty is an empty list. Bounded, so a hand-made URL cannot hand
+    the executor a giant set.
+    """
+    if raw is None:
+        return []
+    names = [n.strip() for n in str(raw).split(",")]
+    return [n for n in names if n and len(n) <= 255][:PLACEMENT_MAX_EXCLUDE]
+
+
+class BPSPlacementAPI(HomeAssistantView):
+    """Receiver placement advice (issue #81, adapted from upstream Hogster/BPS).
+
+    GET returns, per floor, the expected position error on a grid, the zones
+    worst first, and the one or two spots where an extra receiver would lower
+    the time-weighted error most (placement.py). Nothing is changed.
+
+    Administrators only, although it only reads: it is the advice for whoever
+    places receivers, it summarises where every tracked person spent their
+    week, and each request costs a moment of the executor. The inputs are
+    snapshotted on the event loop (the tracking loop appends to the history and
+    the calibration samples there) and the analysis runs in the executor, one
+    at a time: a request whose client went away (the page was closed) cannot
+    stop its executor job, so the next request waits for that job to finish
+    before it starts its own.
+
+    Query: `exclude` lists trackers whose time should not count, `include`
+    lists `_unfiltered` twins that should count after all (the others are
+    left out, so a tag is not counted twice).
+    """
+    url = "/api/bps/placement"
+    name = "api:bps:placement"
+    requires_auth = True
+
+    @admin_only
+    async def get(self, request):
+        hass = request.app["hass"]
+        exclude = _placement_exclude(request.query.get("exclude"))
+        include = _placement_exclude(request.query.get("include"))
+        dom = hass.data.setdefault(DOMAIN, {})
+        lock = dom.get("_placement_lock")
+        if lock is None:
+            lock = dom["_placement_lock"] = asyncio.Lock()
+        async with lock:
+            left = dom.get("_placement_job")
+            if left is not None and not left.done():
+                await asyncio.wait({left})
+            try:
+                layout = copy.deepcopy(get_bps_data(hass) or {})
+                cal = get_calibration_state(hass)
+                calib = {
+                    "results": copy.deepcopy(dict(cal.get("results") or {})),
+                    "samples": {k: list(v) for k, v in (cal.get("samples") or {}).items()},
+                }
+                cfg = history_mod.history_config(layout)
+                tracks = (placement_mod.snapshot_tracks(get_position_history(hass))
+                          if cfg.get("enabled", True) else {})
+                offline = list(dom.get("rl_offline", []))
+                job = asyncio.ensure_future(hass.async_add_executor_job(
+                    placement_mod.analyze, layout, calib, tracks, time.time(),
+                    exclude, offline, cfg["heartbeat"], include))
+                dom["_placement_job"] = job
+                # Shielded: if this request is cancelled the job runs on, and
+                # stays in dom for the next request to wait for.
+                report = await asyncio.shield(job)
+                report["history"] = {"enabled": bool(cfg.get("enabled", True)),
+                                     "max_age_h": round(cfg["max_age"] / 3600, 1)}
+            except Exception:
+                _LOGGER.exception("Placement analysis failed")
+                return web.json_response({"error": "Placement analysis failed"}, status=500)
+        return web.json_response(report)

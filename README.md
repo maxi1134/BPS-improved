@@ -50,6 +50,7 @@ Accuracy
 - [Trace path](#trace-path) — replay the route a tracked device took during the session, faded by age.
 - [Position history](#position-history) — scrub back through where a device has been, hours or days later, with a time slider and playback under the map.
 - [Receiver distances](#receiver-distances) — measured vs real distance between every receiver pair, colour-coded on the map to spot bad values fast.
+- [Receiver placement](#receiver-placement) — a heat map of where tracking is weakest, and the spots where one more receiver would help most.
 
 The Lovelace card
 - [Receivers on the map card](#receivers-on-the-map-card) — show your proxies, colored by online/offline status.
@@ -477,6 +478,45 @@ zero.
 
 Got a Roborock? Since 2.7.0 its survey runs calibrate BPS too, with auto
 calibration on or off: see [Let the runs calibrate BPS](#7-let-the-runs-calibrate-bps).
+
+## Receiver placement
+
+Once calibration has run, the remaining levers are physical: where the
+receivers sit, and how many there are. The **Receiver placement** card on the
+Receiver Calibration tab shows both. Press **Analyze** and you get:
+
+- a **heat map** of the expected position error across each floor, green where
+  BPS can pin someone down and red where it can't;
+- the **one or two spots** (the stars) where one more receiver would lower the
+  error most *where people actually spend their time*, with how much it helps;
+- the **zones, worst first**, with the receivers near each one, the time spent
+  there and the short visits (under a minute, between two other zones), plus
+  the jumps that went straight back (A → B → A), which is what position jitter
+  looks like.
+
+How it's worked out (adapted from upstream Hogster/BPS's placement advisor):
+
+- **Distance.** A distance estimate is off by a roughly fixed fraction of the
+  distance. How big that fraction is comes from your own calibration pairs, and
+  a receiver whose pairs are worse than the rest counts for less.
+- **Height.** Bermuda measures the slant distance and BPS removes the vertical
+  leg, so a receiver well above or below the tracker says little about where
+  it is when it's close. Each tracker is evaluated at its own height.
+- **Geometry.** Receivers need to surround you, not just be close: three in a
+  row on one side give a poor fix. Distance, number and spread fold into one
+  expected error (the Cramér-Rao bound).
+- **Time spent.** Each spot is weighted by how long the trackers spent near it,
+  from the [position history](#position-history). Untick a tag that isn't a
+  person, such as one riding a robot vacuum. Bermuda's `_unfiltered` twins are
+  left out unless you tick them, so a tag isn't counted twice. Every zone keeps
+  a small minimum weight.
+- **Suggestions** stay at least 1.5 m from every receiver and from each other:
+  two receivers side by side hear the same reflections.
+
+The map sees coverage, not reflections. In a well-covered home most of the
+error left is a reflection that misleads one receiver at one spot, which no
+map can predict, so trust the big picture and the relative gain more than the
+exact metres. Only administrators can run it, and it changes nothing.
 
 ## Kalman position smoothing
 

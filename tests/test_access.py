@@ -80,6 +80,12 @@ WRITE_ROUTES = {
     ("BPSHistoryAPI", "post"),
     ("BPSCalibrationAPI", "post"),
 }
+# Routes that only read, but are still for administrators: the placement
+# advice summarises everyone's week and costs the executor a moment per call.
+ADMIN_READ_ROUTES = {
+    ("BPSPlacementAPI", "get"),
+}
+ADMIN_ROUTES = WRITE_ROUTES | ADMIN_READ_ROUTES
 # Every route anyone logged in may use. Adding a route means deciding which
 # list it belongs on.
 OPEN_ROUTES = {
@@ -142,7 +148,7 @@ def test_every_view_is_inventoried():
     # a live route.
     classes = _view_classes()
     routes = {(n, m) for n, c in classes.items() for m in METHODS if m in vars(c)}
-    listed = WRITE_ROUTES | OPEN_ROUTES | PER_ACTION_ROUTES
+    listed = ADMIN_ROUTES | OPEN_ROUTES | PER_ACTION_ROUTES
     assert routes == listed, routes ^ listed
     src = (ROOT / "__init__.py").read_text(encoding="utf-8")
     registered = set(re.findall(r"register_view\(\s*(\w+)\(", src))
@@ -151,7 +157,7 @@ def test_every_view_is_inventoried():
 
 def test_every_write_route_is_admin_only_and_no_open_one_is():
     classes = _view_classes()
-    for name, method in WRITE_ROUTES:
+    for name, method in ADMIN_ROUTES:
         assert getattr(getattr(classes[name], method), "bps_admin_only", False), (name, method)
         assert classes[name].requires_auth is True, name
     for name, method in OPEN_ROUTES | PER_ACTION_ROUTES:
@@ -198,7 +204,7 @@ def test_denied_is_a_marked_403():
 # Refused requests change nothing
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("user", [NON_ADMIN, None], ids=["non-admin", "no-user"])
-@pytest.mark.parametrize("name,method", sorted(WRITE_ROUTES))
+@pytest.mark.parametrize("name,method", sorted(ADMIN_ROUTES))
 def test_write_routes_refuse_non_admins_before_reading_the_body(tmp_path, name, method, user):
     hass = make_hass(tmp_path)
     layout = {"floor": [], "tracker_ref_offsets": {"x": 1.0}}
