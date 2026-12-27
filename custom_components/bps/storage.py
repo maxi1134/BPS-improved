@@ -165,7 +165,7 @@ async def save_calib_state(hass, payload) -> None:
 
 
 # --- Robot survey (settings, registration, plan, run summaries) ---------------
-# Kept out of the layout on purpose: the layout is deep-copied per tracker on
+# Kept out of the layout on purpose: the layout is copied per tracker on
 # every tracking tick, and a stale panel save writes it back verbatim, which
 # would silently drop anything the survey stored there.
 

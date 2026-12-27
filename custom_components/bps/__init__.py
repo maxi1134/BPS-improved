@@ -678,12 +678,13 @@ async def update_tracked_entities(hass):
 
             cleaned = [item.split("_distance_to_")[0].replace("sensor.", "") for item in tracked_entities]
             unique_values = list(set(cleaned))
-            # Use a separate copy per entity to avoid cross-entity mutation side effects.
+            # Use a targeted per-entity clone to isolate mutable receiver fields
+            # without deep-copying read-only floor zones/subzones/metadata.
             layout = get_bps_data(hass)
             # "source": the layout object the copy was made from. A survey's
             # capture notes when it changes (a save replaces it), to record
             # the layout a run was solved under.
-            new_global_data = [{"entity": ent, "data": copy.deepcopy(layout), "source": layout}
+            new_global_data = [{"entity": ent, "data": _clone_layout_for_entity(layout), "source": layout}
                                for ent in unique_values]
 
             await process_entities(hass, new_global_data)
@@ -692,6 +693,46 @@ async def update_tracked_entities(hass):
             _LOGGER.info(f"Error executing Jinja code: {e}")
 
         await asyncio.sleep(secToUpdate)  # Run every X seconds, set timer in global variables
+
+
+def _clone_layout_for_entity(layout):
+    """Return a per-entity clone of the BPS layout dict isolating only mutable fields.
+
+    Per-entity processing (update_receiver_radii) only mutates receiver['distance']
+    and receiver['cords']['r']. All other structures (floor zones, subzones,
+    calibration, the tracker_* settings, floor metadata) are read-only during
+    tracking and are shared by reference with the live layout instead of
+    deep-copying the full layout every cycle. Tracking must therefore never
+    write into them: tests/test_zone_cache.py runs the loop over a layout that
+    refuses every write.
+    """
+    if not isinstance(layout, dict):
+        return copy.deepcopy(layout)
+    cloned = dict(layout)
+    floors = layout.get("floor")
+    if isinstance(floors, list):
+        new_floors = []
+        for fl in floors:
+            if not isinstance(fl, dict):
+                new_floors.append(copy.deepcopy(fl))
+                continue
+            fl_copy = dict(fl)
+            receivers = fl.get("receivers")
+            if isinstance(receivers, list):
+                new_receivers = []
+                for rec in receivers:
+                    if not isinstance(rec, dict):
+                        new_receivers.append(copy.deepcopy(rec))
+                        continue
+                    rec_copy = dict(rec)
+                    cords = rec.get("cords")
+                    if isinstance(cords, dict):
+                        rec_copy["cords"] = dict(cords)
+                    new_receivers.append(rec_copy)
+                fl_copy["receivers"] = new_receivers
+            new_floors.append(fl_copy)
+        cloned["floor"] = new_floors
+    return cloned
 
 
 # State strings that mean "not working" when a status/availability entity is read.
@@ -1800,6 +1841,43 @@ def _elect_floor(probs, incumbent, solved, challenge):
         return best, None
     return incumbent, {"floor": best, "count": count}
 
+
+_FLOOR_ZONE_POLY_CACHE: dict = {}
+_BUFFERED_POLY_CACHE: dict = {}
+_SNAP_REGION_CACHE: dict = {}
+
+
+def _get_buffered_polygon(polygon, buffer_size):
+    """Return cached polygon.buffer(buffer_size) for immutable Shapely geometries."""
+    key = (polygon, buffer_size)
+    buffered = _BUFFERED_POLY_CACHE.get(key)
+    if buffered is None:
+        if len(_BUFFERED_POLY_CACHE) >= 1024:
+            _BUFFERED_POLY_CACHE.clear()
+        buffered = polygon.buffer(buffer_size)
+        _BUFFERED_POLY_CACHE[key] = buffered
+    return buffered
+
+
+def _zone_cache_key(zone):
+    """What _floor_zone_polygons reads from a zone, as a cache key.
+
+    None for a zone it skips (fewer than 3 cords): those are never read
+    further, so a malformed short zone keeps being ignored instead of raising.
+    A zone this cannot describe (a point without y, a missing entity_id) makes
+    it raise, and an odd entity_id (an array) makes the key unhashable; either
+    way the caller builds that floor without the cache, so the tracking loop
+    sees what it saw before the caches. The name's type is part of the key:
+    1, 1.0 and True are equal, but each is reported as written.
+    """
+    cords = zone.get("cords") or ()
+    if len(cords) < 3:
+        return None
+    entity_id = zone["entity_id"]
+    return (type(entity_id), entity_id, bool(zone.get("poly")), bool(zone.get("no_go")),
+            tuple((c["x"], c["y"]) for c in cords))
+
+
 def _floor_zone_polygons(data, entity, floor_name):
     """Yield (zone entity_id, polygon, buffer_size, no_go) for the floor.
 
@@ -1830,7 +1908,22 @@ def _floor_zone_polygons(data, entity, floor_name):
         if entity_data["entity"] == entity:
             for floor in entity_data["data"]["floor"]:
                 if floor["name"] == floor_name:
-                    for zone in floor["zones"]:
+                    zones = floor["zones"]
+                    try:
+                        cache_key = (floor_name, tuple(_zone_cache_key(z) for z in zones))
+                        cached = _FLOOR_ZONE_POLY_CACHE.get(cache_key)
+                    except (TypeError, KeyError, AttributeError):
+                        # A hand-edited zone (or floor name) the key can't
+                        # describe or hash: build this floor uncached, so the
+                        # tracking loop gets the answer, or the error, it got
+                        # before the caches.
+                        cache_key = cached = None
+                    if cached is not None:
+                        yield from cached
+                        continue
+
+                    built = []
+                    for zone in zones:
                         coords = zone.get("cords") or []
                         if len(coords) < 3:
                             continue
@@ -1860,7 +1953,14 @@ def _floor_zone_polygons(data, entity, floor_name):
                         width = max(xs) - min(xs)
                         height = max(ys) - min(ys)
                         buffer_size = ((width + height) / 2) * buffer_percent
-                        yield zone["entity_id"], polygon, buffer_size, bool(zone.get("no_go"))
+                        built.append((zone["entity_id"], polygon, buffer_size, bool(zone.get("no_go"))))
+
+                    result_tuple = tuple(built)
+                    if cache_key is not None:
+                        if len(_FLOOR_ZONE_POLY_CACHE) >= 256:
+                            _FLOOR_ZONE_POLY_CACHE.clear()
+                        _FLOOR_ZONE_POLY_CACHE[cache_key] = result_tuple
+                    yield from result_tuple
 
 
 def _point_in_no_go(point, zone_polys):
@@ -1891,7 +1991,7 @@ def find_zone_for_point(data, entity, floor_name, point):
         # covers() also matches points on the polygon boundary.
         if polygon.covers(point):
             return zone_id  # Prioritize correct polygon
-        if polygon.buffer(buffer_size).contains(point):
+        if _get_buffered_polygon(polygon, buffer_size).contains(point):
             # Save candidate: (distance to edge, entity_id)
             # boundary works for Polygon and MultiPolygon alike.
             buffer_candidates.append((polygon.boundary.distance(point), zone_id))
@@ -1914,19 +2014,29 @@ def snap_point_into_zones(zone_polys, point):
     carves the void out of the room), and when the floor's only zones are
     no-go (the point is at least pushed off the dead-space footprint).
     """
-    allowed = [polygon for _zone_id, polygon, _buffer_size, no_go in zone_polys if not no_go]
-    nogo = [polygon for _zone_id, polygon, _buffer_size, no_go in zone_polys if no_go]
-    nogo_union = unary_union(nogo) if nogo else None
-    nogo_blocks = nogo_union is not None and not nogo_union.is_empty
+    snap_key = tuple((polygon, bool(no_go)) for _zone_id, polygon, _buffer_size, no_go in zone_polys)
+    cached_region = _SNAP_REGION_CACHE.get(snap_key)
+    if cached_region is None:
+        allowed = [polygon for _zone_id, polygon, _buffer_size, no_go in zone_polys if not no_go]
+        nogo = [polygon for _zone_id, polygon, _buffer_size, no_go in zone_polys if no_go]
+        nogo_union = unary_union(nogo) if nogo else None
+        nogo_blocks = nogo_union is not None and not nogo_union.is_empty
 
-    valid = None
-    if allowed:
-        valid = unary_union(allowed)
-        if nogo_blocks:
-            # Grow-and-subtract: the snap target's boundary ends up
-            # NO_GO_SNAP_MARGIN_PX outside the dead space, so the snapped point
-            # is not still read as inside it by the boundary-inclusive tests.
-            valid = valid.difference(nogo_union.buffer(NO_GO_SNAP_MARGIN_PX))
+        valid = None
+        if allowed:
+            valid = unary_union(allowed)
+            if nogo_blocks:
+                # Grow-and-subtract: the snap target's boundary ends up
+                # NO_GO_SNAP_MARGIN_PX outside the dead space, so the snapped point
+                # is not still read as inside it by the boundary-inclusive tests.
+                valid = valid.difference(nogo_union.buffer(NO_GO_SNAP_MARGIN_PX))
+        nogo_boundary = nogo_union.buffer(NO_GO_SNAP_MARGIN_PX).boundary if nogo_blocks else None
+        if len(_SNAP_REGION_CACHE) >= 256:
+            _SNAP_REGION_CACHE.clear()
+        cached_region = (valid, nogo_union, nogo_blocks, nogo_boundary)
+        _SNAP_REGION_CACHE[snap_key] = cached_region
+    else:
+        valid, nogo_union, nogo_blocks, nogo_boundary = cached_region
 
     if valid is not None and not valid.is_empty:
         if valid.covers(point):
@@ -1937,7 +2047,7 @@ def snap_point_into_zones(zone_polys, point):
     # No allowed space to land in. If the point sits in declared dead space,
     # at least push it just off the no-go footprint; otherwise leave it as-is.
     if nogo_blocks and nogo_union.covers(point):
-        snapped, _ = nearest_points(nogo_union.buffer(NO_GO_SNAP_MARGIN_PX).boundary, point)
+        snapped, _ = nearest_points(nogo_boundary, point)
         return snapped
     return None
 
