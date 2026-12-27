@@ -447,6 +447,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     let new_floor = true;
     let removefile = false;
     let imgfilename = "";
+    // True while a save is on its way (see savedata). Only one runs at a
+    // time: Delete Floor hands its remove=<file> to savedata through
+    // removefile and imgfilename, so a second save starting meanwhile could
+    // send that remove for whichever floor is picked by then.
+    let saveInFlight = false;
     // Multi-device tracking. `trackedDevices` holds the entity keys (no
     // "sensor." prefix) currently being tracked, in add order — that order is a
     // device's stable slot, which sets its base hue (see deviceBaseHue), so its
@@ -5957,6 +5962,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             { confirmText: "Delete floor", danger: true }
         );
         if (!userConfirmed) return;
+        // Delete is greyed out while a save runs, but one can start while
+        // this dialog is open. Bail out before touching anything.
+        if (saveInFlight) {
+            bpsToast("A save is still on its way. Try Delete Floor again in a moment.");
+            return;
+        }
 
         // Keep the removed entries so a failed save can restore them.
         const removedFloors = finalcords.floor.filter(floor => sameFloorName(floor.name, SelMapName));
@@ -5997,12 +6008,22 @@ document.addEventListener('DOMContentLoaded', async () => {
                 floorImageSeq++; // a download of the deleted floor must not land now
                 ctx.clearRect(0, 0, canvas.width, canvas.height);
                 mapname.value = "";
+                // Nothing may name the deleted floor now. img still holds its
+                // picture, and mapReady() lets a zoom or redraw paint it again
+                // for as long as SelMapName is set.
+                SelMapName = "";
+                imgfilename = "";
+                deleteButton.remove();
             }
             getSavedMaps();
         }
     });
 
     async function savedata(skipScaleCheck = false){
+        if (saveInFlight) {
+            bpsToast("Still saving. Try again in a moment.");
+            return;
+        }
         if(!skipScaleCheck && myScaleVal == null){
             bpsToast("You have not added a scale, it won't work without it!");
             return;
@@ -6041,18 +6062,26 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         }
 
+        // Every new floor picture bumps floorImageSeq. A floor picked or an
+        // image uploaded while this save is on its way is newer than what it
+        // sent: the clean-up below must leave that picture's tools and its
+        // pending upload (new_floor) alone.
+        const seqAtSave = floorImageSeq;
+        saveInFlight = saveButton.disabled = deleteButton.disabled = true;
         try {
             const response = await bpsFetch('/api/bps/save_text', {
                 method: 'POST',
                 body: data,
             });
             if (response.ok) {
-                drawAreaButton.remove();
-                addDeviceButton.remove();
-                clearCanvasButton.remove();
-                SetScaleButton.remove();
-                saveButton.remove();
-                new_floor = false;
+                if (floorImageSeq === seqAtSave) {
+                    drawAreaButton.remove();
+                    addDeviceButton.remove();
+                    clearCanvasButton.remove();
+                    SetScaleButton.remove();
+                    saveButton.remove();
+                    new_floor = false;
+                }
                 return true;
             } else {
                 bpsToast(bpsDenied(response) ? BPS_DENIED_TEXT : 'Error saving data!');
@@ -6060,6 +6089,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (error) {
             console.error('Error saving data:', error);
             bpsToast('Error saving data!');
+        } finally {
+            saveInFlight = saveButton.disabled = deleteButton.disabled = false;
         }
     }
 
