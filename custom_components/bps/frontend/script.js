@@ -8760,20 +8760,26 @@ document.addEventListener('DOMContentLoaded', async () => {
         try { localStorage.setItem(PL_CHOICE_KEY, JSON.stringify({ off, on })); } catch (e) { /* private mode */ }
     }
 
-    function plFloorImageUrl(floorName) {
+    // The floor's file in the map list. Floor plans need a login since 2.2.4,
+    // so the picture comes through fetchFloorImage (a blob: URL), never a
+    // plain <img> pointed at /local/ or the API.
+    function plFloorImageName(floorName) {
         const opt = Array.from(mapSelector.options)
             .find(o => o.value && sameFloorName(floorName, removeExtension(o.value)));
-        return opt ? `/local/bps_maps/${encodeURIComponent(opt.value)}` : null;
+        return opt ? opt.value : null;
     }
 
-    function plLoadImage(url) {
-        if (!url) return Promise.resolve(null);
-        if (plImgCache[url]) return Promise.resolve(plImgCache[url]);
+    async function plLoadImage(name) {
+        if (!name) return null;
+        if (plImgCache[name]) return plImgCache[name];
+        const src = await fetchFloorImage(name);
+        if (!src) return null;
         return new Promise((resolve) => {
             const im = new Image();
-            im.onload = () => { plImgCache[url] = im; resolve(im); };
-            im.onerror = () => resolve(null);
-            im.src = url;
+            // Decoded once loaded, so the blob: URL can go straight away.
+            im.onload = () => { URL.revokeObjectURL(src); plImgCache[name] = im; resolve(im); };
+            im.onerror = () => { URL.revokeObjectURL(src); resolve(null); };
+            im.src = src;
         });
     }
 
@@ -8841,7 +8847,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!plRunning) status.textContent = plStatusText(fl);
         body.style.display = "";
         const seq = ++plRenderSeq;
-        const im = await plLoadImage(plFloorImageUrl(fl.name));
+        const im = await plLoadImage(plFloorImageName(fl.name));
         if (seq !== plRenderSeq || plFloor() !== fl) return;   // a newer render owns the canvas
         const g = fl.grid;
         const cv = document.getElementById("plCanvas");

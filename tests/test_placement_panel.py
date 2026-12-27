@@ -52,9 +52,24 @@ function el(id) {
 }
 // Floor images load at once unless a test holds one back with imgGates[url].
 const imgGates = {};
+// The panel's logged-in fetch of a floor plan (fetchFloorImage): it records
+// the file asked for and hands back a blob: URL, or null for a file in
+// failImages.
+const imageFetches = [];
+const failImages = new Set();
+const revoked = [];
+async function fetchFloorImage(name) {
+    imageFetches.push(name);
+    return failImages.has(name) ? null : `blob:${name}`;
+}
+URL.revokeObjectURL = (u) => { revoked.push(u); };
+const brokenImages = new Set();     // blob: URLs whose picture won't decode
 class Image {
     set src(u) {
-        const go = () => { this.naturalWidth = 2000; this.naturalHeight = 1000; this.onload(); };
+        const go = () => {
+            if (brokenImages.has(u)) { this.onerror(); return; }
+            this.naturalWidth = 2000; this.naturalHeight = 1000; this.onload();
+        };
         if (imgGates[u]) imgGates[u].then(go); else setTimeout(go, 0);
     }
 }
@@ -217,7 +232,7 @@ def test_a_failed_rerun_still_draws_the_floor_that_was_picked(tmp_path):
         await new Promise(r => setTimeout(r, 10));
         const home = el("plZones").innerHTML;
         let release;
-        imgGates["/local/bps_maps/Garage.png"] = new Promise(r => { release = r; });
+        imgGates["blob:Garage.png"] = new Promise(r => { release = r; });
         el("plFloor").value = "Garage";
         el("plFloor").listeners.change();          // waits for Garage's image
         respond = () => new Response("x", {status: 500});
@@ -272,3 +287,66 @@ def test_tracker_names_are_escaped(tmp_path):
     """)
     assert "<img" not in out["html"] and "&lt;img" in out["html"]
     assert 'data-pl-tracker="&lt;img src=x onerror=alert(1)&gt;&quot;"' in out["html"]
+
+
+def test_the_heat_map_fetches_the_floor_plan_with_the_login(tmp_path):
+    out = _run(tmp_path, TWO_FLOORS, r"""
+        mapSelector.options = [{value: "Home.png"}, {value: "Garage.png"}];
+        await plRun();
+        await new Promise(r => setTimeout(r, 10));
+        el("plFloor").value = "Garage";
+        el("plFloor").listeners.change();
+        await new Promise(r => setTimeout(r, 10));
+        el("plFloor").value = "Home";
+        el("plFloor").listeners.change();       // drawn from the cache
+        await new Promise(r => setTimeout(r, 10));
+        console.log(JSON.stringify({fetched: imageFetches, revoked, requests,
+                                    zones: el("plZones").innerHTML}));
+    """)
+    # By file name through fetchFloorImage, once per floor, and each blob: URL
+    # is freed once its picture has loaded.
+    assert out["fetched"] == ["Home.png", "Garage.png"]
+    assert out["revoked"] == ["blob:Home.png", "blob:Garage.png"]
+    assert not any("bps_maps" in u or "/api/bps/map/" in u for u in out["requests"])
+    assert "Kitchen" in out["zones"]
+
+
+def test_a_floor_plan_that_cannot_be_fetched_still_draws_the_floor(tmp_path):
+    out = _run(tmp_path, TWO_FLOORS, r"""
+        mapSelector.options = [{value: "Home.png"}, {value: "Garage.png"}];
+        failImages.add("Home.png");
+        await plRun();
+        await new Promise(r => setTimeout(r, 10));
+        console.log(JSON.stringify({fetched: imageFetches, revoked, zones: el("plZones").innerHTML}));
+    """)
+    assert out["fetched"] == ["Home.png"]
+    assert out["revoked"] == []
+    assert "Kitchen" in out["zones"]
+
+
+def test_a_floor_plan_that_will_not_decode_is_freed_and_the_floor_still_draws(tmp_path):
+    out = _run(tmp_path, TWO_FLOORS, r"""
+        mapSelector.options = [{value: "Home.png"}, {value: "Garage.png"}];
+        brokenImages.add("blob:Home.png");
+        await plRun();
+        await new Promise(r => setTimeout(r, 10));
+        console.log(JSON.stringify({revoked, zones: el("plZones").innerHTML}));
+    """)
+    assert out["revoked"] == ["blob:Home.png"]
+    assert "Kitchen" in out["zones"]
+
+
+def test_a_floor_without_a_picture_fetches_nothing(tmp_path):
+    out = _run(tmp_path, TWO_FLOORS, r"""
+        mapSelector.options = [{value: "Garage.png"}];   // Home has no picture
+        await plRun();
+        await new Promise(r => setTimeout(r, 10));
+        console.log(JSON.stringify({fetched: imageFetches, zones: el("plZones").innerHTML}));
+    """)
+    assert out["fetched"] == []
+    assert "Kitchen" in out["zones"]
+
+
+def test_no_panel_code_points_at_the_old_public_folder():
+    # Floor plans left www/bps_maps in 2.2.4; /local/bps_maps serves nothing now.
+    assert "/local/bps_maps" not in SCRIPT
