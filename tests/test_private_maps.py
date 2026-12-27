@@ -102,7 +102,7 @@ def test_map_list_reads_the_private_folder(tmp_path):
     assert resp.json_body == ["Ground.png"]
 
 
-def test_setup_creates_the_private_folder_and_registers_the_view(tmp_path, monkeypatch):
+def test_setup_creates_the_private_folder_and_registers_the_view(tmp_path, monkeypatch, caplog):
     # Drive the real initialize_bps with its long-running parts stubbed: it
     # must create config/bps_maps (not www/bps_maps), register the map view
     # and run the migration before the layout loads.
@@ -110,7 +110,8 @@ def test_setup_creates_the_private_folder_and_registers_the_view(tmp_path, monke
     hass.is_running = True
     views, made, order = [], [], []
     hass.http = types.SimpleNamespace(register_view=views.append)
-    hass.bus = types.SimpleNamespace(async_listen_once=lambda *a, **k: None)
+    hass.bus = types.SimpleNamespace(async_listen_once=lambda *a, **k: None,
+                                     async_listen=lambda *a, **k: (lambda: None))
     hass.async_create_task = lambda coro: coro.close()
 
     async def makedirs(path, exist_ok=False):
@@ -129,11 +130,13 @@ def test_setup_creates_the_private_folder_and_registers_the_view(tmp_path, monke
     monkeypatch.setattr(bps, "migrate_legacy", migrate)
     monkeypatch.setattr(bps, "load_bps_data", load)
     for name in ("restore_position_history", "async_restore_calibration_state",
-                 "async_start_auto_if_enabled", "update_tracked_entities"):
+                 "async_start_auto_if_enabled", "update_tracked_entities", "async_setup_survey"):
         monkeypatch.setattr(bps, name, nothing)
     config = types.SimpleNamespace(options={bps.OPTION_SHOW_SIDEBAR_PANEL: False})
 
-    assert run(bps.async_setup(hass, config)) is True
+    with caplog.at_level(logging.ERROR, logger="bps"):
+        assert run(bps.async_setup(hass, config)) is True
+    assert not caplog.records, [r.getMessage() for r in caplog.records]
     assert tmp_path / "bps_maps" in made
     assert tmp_path / "www" / "bps_maps" not in made
     assert any(isinstance(v, bps.BPSMapImageAPI) for v in views)
