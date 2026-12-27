@@ -63,6 +63,12 @@ def _floor_state():
     return m.group(0)
 
 
+def _save_state():
+    m = re.search(r"\n    let saveInFlight = false;\n", SCRIPT)
+    assert m, "save state declaration"
+    return m.group(0)
+
+
 PANEL_PRELUDE = r"""
 console.error = () => {};
 let created = [], revoked = [];
@@ -74,7 +80,7 @@ const pending = [];
 const sent = [];
 async function bpsFetch(url, opts) {
   sent.push(url);
-  return new Promise((resolve, reject) => pending.push({ url, resolve, reject }));
+  return new Promise((resolve, reject) => pending.push({ url, opts, resolve, reject }));
 }
 const png = () => new Response(new Blob(["png"], { type: "image/png" }), { status: 200 });
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -103,7 +109,8 @@ const img = {
 };
 const canvas = { getContext: () => ({}) };
 const messdiv = { innerHTML: "" };
-const button = () => ({ className: "", innerHTML: "", setAttribute() {}, remove() {}, addEventListener() {} });
+const button = () => ({ className: "", innerHTML: "", disabled: false, removed: 0, setAttribute() {},
+                        remove() { this.removed += 1; }, addEventListener() {} });
 const drawAreaButton = button(), drawSubZoneButton = button(), addDeviceButton = button();
 const SetScaleButton = button(), adjustZonesButton = button(), adjustSubZonesButton = button();
 const saveButton = button(), deleteButton = button();
@@ -124,47 +131,94 @@ const checkCanvasImage = () => true;
 const drawElements = () => { drawn += 1; };
 const setupImageSize = () => { sized += 1; };
 const removeExtension = (n) => n.replace(/\.[^/.]+$/, "");
+// Like a file <input>: clearing its value drops the chosen file.
+let changeHandler = null;
+const upload = {
+  files: [], _value: "x",
+  set value(v) { this._value = v; if (v === "") this.files = []; },
+  get value() { return this._value; },
+  addEventListener(type, fn) { if (type === "change") changeHandler = fn; },
+};
+"""
+
+# The floors both Delete Floor and the real savedata work on.
+FLOOR_DATA = r"""
+let removefile = false;
+const finalcords = { floor: [{ name: "Attic" }, { name: "Basement" }] };
+const sameFloorName = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+mapSelector.options = [{ value: "Attic.png" }, { value: "Basement.png" }];
+let toasts = [], cleared = 0;
+const bpsToast = (t) => { toasts.push(t); }, getSavedMaps = () => {};
+ctx.clearRect = () => { cleared += 1; };
+"""
+
+# The real savedata and Save Floor Plan handler. Every save_text request
+# waits in `pending` like a download; saves() lists them and form() reads
+# what one sent.
+SAVE_STUBS = r"""
+let saveHandler = null;
+saveButton.addEventListener = (t, fn) => { saveHandler = fn; };
+let myScaleVal = 1, tmpfinalcords = null, scannerLinkingLoading = false;
+const bpsDenied = () => false, BPS_DENIED_TEXT = "denied";
+const pollCalibration = () => {}, loadScannerLinking = () => {};
+const ok = () => new Response("{}", { status: 200 });
+const saves = () => pending.filter((p) => p.url === "/api/bps/save_text");
+const form = (p) => {
+  const f = p.opts.body.get("file");
+  return { newFloor: p.opts.body.get("new_floor"), remove: p.opts.body.get("remove"),
+           file: f ? f.name : null,
+           floors: JSON.parse(p.opts.body.get("coordinates")).floor.map((x) => x.name) };
+};
+const pick = (file) => { upload.files = [new File(["png"], file, { type: "image/png" })];
+                         changeHandler({ target: upload }); };
 """
 
 
-def _panel(tmp_path, body, with_upload=False, with_clear=False, with_delete=False):
+def _panel(tmp_path, body, with_upload=False, with_clear=False, with_delete=False,
+           with_save=False):
     js = PANEL_PRELUDE
     if with_upload:
         js += r"""
-let changeHandler = null, readers = [];
-const upload = { addEventListener(type, fn) { if (type === "change") changeHandler = fn; } };
+let readers = [];
 class FileReader {
   constructor() { readers.push(this); }
   readAsDataURL(file) { this.result = "data:image/png;base64," + file.name; }
 }
 """
-    js += "(async () => { try {\n"
-    js += _floor_state()
-    js += _between("    // Floor images are served only to logged-in users, from", "selectExistingMap")
-    js += _fn("setupCanvasWithImage")
-    if with_upload:
-        js += _listener("    upload.addEventListener('change', event => {")
-    if with_clear:
-        js += _listener("    clearCanvasButton.addEventListener('click', () => {")
-    if with_delete:
+    if with_delete or with_save:
+        js += FLOOR_DATA
+    if with_delete and not with_save:
         js += r"""
-let deleteHandler = null, removefile = false;
-deleteButton.addEventListener = (t, fn) => { deleteHandler = fn; };
-const finalcords = { floor: [{ name: "Attic" }, { name: "Basement" }] };
-const sameFloorName = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
-mapSelector.options = [{ value: "Attic.png" }, { value: "Basement.png" }];
-const upload = { value: "x" };
-let saved = [], toasts = [], cleared = 0, holdSave = null;
-const bpsConfirm = async () => true;
+let saved = [], holdSave = null;
 const savedata = async () => {
   saved.push({ file: imgfilename, remove: removefile });
   if (holdSave) await holdSave;
   return true;
 };
-const bpsToast = (t) => { toasts.push(t); }, getSavedMaps = () => {};
-ctx.clearRect = () => { cleared += 1; };
 """
+    if with_save:
+        js += SAVE_STUBS
+    if with_delete:
+        js += r"""
+let deleteHandler = null, confirmGate = null;
+deleteButton.addEventListener = (t, fn) => { deleteHandler = fn; };
+const bpsConfirm = async () => { if (confirmGate) await confirmGate; return true; };
+"""
+    js += "(async () => { try {\n"
+    js += _floor_state()
+    js += _save_state()
+    js += _between("    // Floor images are served only to logged-in users, from", "selectExistingMap")
+    js += _fn("setupCanvasWithImage")
+    js += _fn("mapReady")
+    if with_upload:
+        js += _listener("    upload.addEventListener('change', event => {")
+    if with_clear:
+        js += _listener("    clearCanvasButton.addEventListener('click', () => {")
+    if with_delete:
         js += _listener('    deleteButton.addEventListener("click", async function () {')
+    if with_save:
+        js += _fn("savedata")
+        js += _listener("    saveButton.addEventListener('click', async () => {")
     js += body
     js += "\n} catch (e) { console.log(JSON.stringify({ error: String(e && e.stack || e) })); } })();\n"
     return _node(tmp_path, js)
@@ -463,6 +517,141 @@ console.log(JSON.stringify({ name: SelMapName, field: mapname.value, sets: img.s
                              freed: revoked.includes(created[0]) }));
 """, with_clear=True)
     assert out == {"name": "", "field": "", "sets": 0, "buttons": 0, "drawn": 0, "freed": True}
+
+
+# --------------------------------------------------------------------------- #
+# Saves racing Delete Floor, uploads and picks (2.2.5)
+# --------------------------------------------------------------------------- #
+def test_panel_save_during_a_delete_never_removes_the_picked_floor(tmp_path):
+    # Delete Floor hands remove=<file> to savedata through removefile. A Save
+    # pressed before the delete's save came back used to send that remove
+    # again, for whichever floor was picked by then: Basement lost its picture.
+    out = _panel(tmp_path, r"""
+SelMapName = "Attic"; imgfilename = "Attic.png"; mapname.value = "Attic"; new_floor = false;
+const d = deleteHandler();
+await tick();                              // the delete's save is on its way
+const during = { save: saveButton.disabled, del: deleteButton.disabled };
+const b = selectExistingMap("Basement.png");
+await tick();
+pending.find((p) => p.url === "/api/bps/map/Basement.png").resolve(png());
+await b;
+const s = saveHandler();                   // an edit on Basement is saved
+await tick();
+const sentDuring = saves().map(form);
+saves().forEach((p) => p.resolve(ok()));
+await d; await s;
+const after = { save: saveButton.disabled, del: deleteButton.disabled };
+const s2 = saveHandler();                  // with the delete back, Save works again
+await tick();
+const sentAfter = saves().slice(sentDuring.length).map(form);
+saves().forEach((p) => p.resolve(ok()));
+await s2;
+console.log(JSON.stringify({ during, sentDuring, after, sentAfter, toasts, name: SelMapName }));
+""", with_delete=True, with_save=True)
+    assert out == {
+        "during": {"save": True, "del": True},
+        "sentDuring": [{"newFloor": "false", "remove": "Attic.png", "file": None,
+                        "floors": ["Basement"]}],
+        "after": {"save": False, "del": False},
+        "sentAfter": [{"newFloor": "false", "remove": None, "file": None, "floors": ["Basement"]}],
+        "toasts": ["Still saving. Try again in a moment.",
+                   "The floor named Attic has been removed!", "Saved successfully!"],
+        "name": "Basement",
+    }
+
+
+def test_panel_delete_confirmed_while_a_save_runs_changes_nothing(tmp_path):
+    # Delete is greyed out while a save runs, but Save can still be pressed
+    # (keyboard) behind the open Delete dialog. Confirming then must not
+    # touch the floors, the pending upload or the file input.
+    out = _panel(tmp_path, r"""
+mapname.value = "Attic";
+pick("Attic.png");                         // a new picture for Attic, not saved yet
+readers[0].onload();
+await tick();
+let confirm; confirmGate = new Promise((r) => { confirm = r; });
+const d = deleteHandler();                 // the dialog is open...
+await tick();
+const s = saveHandler();                   // ...and Save is pressed behind it
+await tick();
+confirm();
+await d;
+const state = { floors: finalcords.floor.map((f) => f.name), newFloor: new_floor,
+                files: upload.files.length, file: imgfilename, removefile, sent: saves().length };
+saves()[0].resolve(new Response("", { status: 500 }));   // that save fails
+await s;
+const s2 = saveHandler();                  // the retry still carries the picture
+await tick();
+const retry = saves()[1] ? form(saves()[1]) : null;
+saves().forEach((p) => p.resolve(ok()));
+await s2;
+console.log(JSON.stringify({ state, retry, toasts }));
+""", with_upload=True, with_delete=True, with_save=True)
+    assert out == {
+        "state": {"floors": ["Attic", "Basement"], "newFloor": True, "files": 1, "file": "",
+                  "removefile": False, "sent": 1},
+        "retry": {"newFloor": "true", "remove": None, "file": "Attic.png",
+                  "floors": ["Attic", "Basement"]},
+        "toasts": ["A save is still on its way. Try Delete Floor again in a moment.",
+                   "Error saving data!", "Saved successfully!"],
+    }
+
+
+def test_panel_an_upload_during_a_save_is_sent_by_the_next_save(tmp_path):
+    # A save that comes back used to reset new_floor and take the tools away,
+    # even when a new picture was uploaded while it was on its way.
+    out = _panel(tmp_path, r"""
+pick("Loft.png");
+readers[0].onload();
+await tick();
+const s = saveHandler();
+await tick();                              // Loft's save is on its way
+pick("Loft v2.png");                       // a better picture is chosen meanwhile
+readers[1].onload();
+await tick();
+saves()[0].resolve(ok());
+await s;
+const kept = { newFloor: new_floor, tools: drawAreaButton.removed };
+const s2 = saveHandler();
+await tick();
+const second = form(saves()[1]);
+saves()[1].resolve(ok());
+await s2;
+console.log(JSON.stringify({ first: form(saves()[0]), kept, second,
+                             cleanedUp: { newFloor: new_floor, tools: drawAreaButton.removed } }));
+""", with_upload=True, with_save=True)
+    assert out == {
+        "first": {"newFloor": "true", "remove": None, "file": "Loft.png",
+                  "floors": ["Attic", "Basement"]},
+        "kept": {"newFloor": True, "tools": 0},
+        "second": {"newFloor": "true", "remove": None, "file": "Loft v2.png",
+                   "floors": ["Attic", "Basement"]},
+        # Nothing changed during the second save: it cleans up as before.
+        "cleanedUp": {"newFloor": False, "tools": 1},
+    }
+
+
+def test_panel_a_deleted_floor_is_never_painted_again(tmp_path):
+    # img keeps the deleted floor's picture, and mapReady() let a zoom or a
+    # redraw paint it again for as long as SelMapName still named that floor.
+    out = _panel(tmp_path, r"""
+const a = selectExistingMap("Attic.png");
+await tick();
+pending[0].resolve(png());
+await a;                                   // Attic is on screen
+const before = mapReady();
+const d = deleteHandler();
+await tick();
+saves()[0].resolve(ok());
+await d;
+console.log(JSON.stringify({ before, ready: mapReady(), picture: img.naturalWidth > 0,
+                             name: SelMapName, file: imgfilename, field: mapname.value,
+                             deleteRemoved: deleteButton.removed, sent: form(saves()[0]) }));
+""", with_delete=True, with_save=True)
+    assert out == {"before": True, "ready": False, "picture": True, "name": "", "file": "",
+                   "field": "", "deleteRemoved": 1,
+                   "sent": {"newFloor": "false", "remove": "Attic.png", "file": None,
+                            "floors": ["Basement"]}}
 
 
 # --------------------------------------------------------------------------- #
