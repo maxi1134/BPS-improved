@@ -655,9 +655,10 @@ async def update_tracked_entities(hass):
 
             cleaned = [item.split("_distance_to_")[0].replace("sensor.", "") for item in tracked_entities]
             unique_values = list(set(cleaned))
-            # Use a separate copy per entity to avoid cross-entity mutation side effects.
+            # Use a targeted per-entity clone to isolate mutable receiver fields
+            # without deep-copying read-only floor zones/subzones/metadata.
             layout = get_bps_data(hass)
-            new_global_data = [{"entity": ent, "data": copy.deepcopy(layout)} for ent in unique_values]
+            new_global_data = [{"entity": ent, "data": _clone_layout_for_entity(layout)} for ent in unique_values]
 
             await process_entities(hass, new_global_data)
 
@@ -665,6 +666,46 @@ async def update_tracked_entities(hass):
             _LOGGER.info(f"Error executing Jinja code: {e}")
 
         await asyncio.sleep(secToUpdate)  # Run every X seconds, set timer in global variables
+
+
+def _clone_layout_for_entity(layout):
+    """Return a per-entity clone of the BPS layout dict isolating only mutable fields.
+
+    Per-entity processing (update_receiver_radii) only mutates receiver['distance']
+    and receiver['cords']['r']. All other structures (floor zones, subzones,
+    calibration, the tracker_* settings, floor metadata) are read-only during
+    tracking and are shared by reference with the live layout instead of
+    deep-copying the full layout every cycle. Tracking must therefore never
+    write into them: tests/test_zone_cache.py runs the loop over a layout that
+    refuses every write.
+    """
+    if not isinstance(layout, dict):
+        return copy.deepcopy(layout)
+    cloned = dict(layout)
+    floors = layout.get("floor")
+    if isinstance(floors, list):
+        new_floors = []
+        for fl in floors:
+            if not isinstance(fl, dict):
+                new_floors.append(copy.deepcopy(fl))
+                continue
+            fl_copy = dict(fl)
+            receivers = fl.get("receivers")
+            if isinstance(receivers, list):
+                new_receivers = []
+                for rec in receivers:
+                    if not isinstance(rec, dict):
+                        new_receivers.append(copy.deepcopy(rec))
+                        continue
+                    rec_copy = dict(rec)
+                    cords = rec.get("cords")
+                    if isinstance(cords, dict):
+                        rec_copy["cords"] = dict(cords)
+                    new_receivers.append(rec_copy)
+                fl_copy["receivers"] = new_receivers
+            new_floors.append(fl_copy)
+        cloned["floor"] = new_floors
+    return cloned
 
 
 # State strings that mean "not working" when a status/availability entity is read.
@@ -1667,6 +1708,44 @@ def _elect_floor(probs, incumbent, solved, challenge):
         return best, None
     return incumbent, {"floor": best, "count": count}
 
+
+_FLOOR_ZONE_POLY_CACHE: dict = {}
+_FLOOR_SUBZONE_POLY_CACHE: dict = {}
+_BUFFERED_POLY_CACHE: dict = {}
+_SNAP_REGION_CACHE: dict = {}
+
+
+def _get_buffered_polygon(polygon, buffer_size):
+    """Return cached polygon.buffer(buffer_size) for immutable Shapely geometries."""
+    key = (polygon, buffer_size)
+    buffered = _BUFFERED_POLY_CACHE.get(key)
+    if buffered is None:
+        if len(_BUFFERED_POLY_CACHE) >= 1024:
+            _BUFFERED_POLY_CACHE.clear()
+        buffered = polygon.buffer(buffer_size)
+        _BUFFERED_POLY_CACHE[key] = buffered
+    return buffered
+
+
+def _zone_cache_key(zone):
+    """What _floor_zone_polygons reads from a zone, as a cache key.
+
+    None for a zone it skips (fewer than 3 cords): those are never read
+    further, so a malformed short zone keeps being ignored instead of raising.
+    A zone this cannot describe (a point without y, a missing entity_id) makes
+    it raise, and an odd entity_id (an array) makes the key unhashable; either
+    way the caller builds that floor without the cache, so the tracking loop
+    sees what it saw before the caches. The name's type is part of the key:
+    1, 1.0 and True are equal, but each is reported as written.
+    """
+    cords = zone.get("cords") or ()
+    if len(cords) < 3:
+        return None
+    entity_id = zone["entity_id"]
+    return (type(entity_id), entity_id, bool(zone.get("poly")), bool(zone.get("no_go")),
+            tuple((c["x"], c["y"]) for c in cords))
+
+
 def _floor_zone_polygons(data, entity, floor_name):
     """Yield (zone entity_id, polygon, buffer_size, no_go) for the floor.
 
@@ -1697,7 +1776,22 @@ def _floor_zone_polygons(data, entity, floor_name):
         if entity_data["entity"] == entity:
             for floor in entity_data["data"]["floor"]:
                 if floor["name"] == floor_name:
-                    for zone in floor["zones"]:
+                    zones = floor["zones"]
+                    try:
+                        cache_key = (floor_name, tuple(_zone_cache_key(z) for z in zones))
+                        cached = _FLOOR_ZONE_POLY_CACHE.get(cache_key)
+                    except (TypeError, KeyError, AttributeError):
+                        # A hand-edited zone (or floor name) the key can't
+                        # describe or hash: build this floor uncached, so the
+                        # tracking loop gets the answer, or the error, it got
+                        # before the caches.
+                        cache_key = cached = None
+                    if cached is not None:
+                        yield from cached
+                        continue
+
+                    built = []
+                    for zone in zones:
                         coords = zone.get("cords") or []
                         if len(coords) < 3:
                             continue
@@ -1727,7 +1821,14 @@ def _floor_zone_polygons(data, entity, floor_name):
                         width = max(xs) - min(xs)
                         height = max(ys) - min(ys)
                         buffer_size = ((width + height) / 2) * buffer_percent
-                        yield zone["entity_id"], polygon, buffer_size, bool(zone.get("no_go"))
+                        built.append((zone["entity_id"], polygon, buffer_size, bool(zone.get("no_go"))))
+
+                    result_tuple = tuple(built)
+                    if cache_key is not None:
+                        if len(_FLOOR_ZONE_POLY_CACHE) >= 256:
+                            _FLOOR_ZONE_POLY_CACHE.clear()
+                        _FLOOR_ZONE_POLY_CACHE[cache_key] = result_tuple
+                    yield from result_tuple
 
 
 def _point_in_no_go(point, zone_polys):
@@ -1758,7 +1859,7 @@ def find_zone_for_point(data, entity, floor_name, point):
         # covers() also matches points on the polygon boundary.
         if polygon.covers(point):
             return zone_id  # Prioritize correct polygon
-        if polygon.buffer(buffer_size).contains(point):
+        if _get_buffered_polygon(polygon, buffer_size).contains(point):
             # Save candidate: (distance to edge, entity_id)
             # boundary works for Polygon and MultiPolygon alike.
             buffer_candidates.append((polygon.boundary.distance(point), zone_id))
@@ -1781,19 +1882,29 @@ def snap_point_into_zones(zone_polys, point):
     carves the void out of the room), and when the floor's only zones are
     no-go (the point is at least pushed off the dead-space footprint).
     """
-    allowed = [polygon for _zone_id, polygon, _buffer_size, no_go in zone_polys if not no_go]
-    nogo = [polygon for _zone_id, polygon, _buffer_size, no_go in zone_polys if no_go]
-    nogo_union = unary_union(nogo) if nogo else None
-    nogo_blocks = nogo_union is not None and not nogo_union.is_empty
+    snap_key = tuple((polygon, bool(no_go)) for _zone_id, polygon, _buffer_size, no_go in zone_polys)
+    cached_region = _SNAP_REGION_CACHE.get(snap_key)
+    if cached_region is None:
+        allowed = [polygon for _zone_id, polygon, _buffer_size, no_go in zone_polys if not no_go]
+        nogo = [polygon for _zone_id, polygon, _buffer_size, no_go in zone_polys if no_go]
+        nogo_union = unary_union(nogo) if nogo else None
+        nogo_blocks = nogo_union is not None and not nogo_union.is_empty
 
-    valid = None
-    if allowed:
-        valid = unary_union(allowed)
-        if nogo_blocks:
-            # Grow-and-subtract: the snap target's boundary ends up
-            # NO_GO_SNAP_MARGIN_PX outside the dead space, so the snapped point
-            # is not still read as inside it by the boundary-inclusive tests.
-            valid = valid.difference(nogo_union.buffer(NO_GO_SNAP_MARGIN_PX))
+        valid = None
+        if allowed:
+            valid = unary_union(allowed)
+            if nogo_blocks:
+                # Grow-and-subtract: the snap target's boundary ends up
+                # NO_GO_SNAP_MARGIN_PX outside the dead space, so the snapped point
+                # is not still read as inside it by the boundary-inclusive tests.
+                valid = valid.difference(nogo_union.buffer(NO_GO_SNAP_MARGIN_PX))
+        nogo_boundary = nogo_union.buffer(NO_GO_SNAP_MARGIN_PX).boundary if nogo_blocks else None
+        if len(_SNAP_REGION_CACHE) >= 256:
+            _SNAP_REGION_CACHE.clear()
+        cached_region = (valid, nogo_union, nogo_blocks, nogo_boundary)
+        _SNAP_REGION_CACHE[snap_key] = cached_region
+    else:
+        valid, nogo_union, nogo_blocks, nogo_boundary = cached_region
 
     if valid is not None and not valid.is_empty:
         if valid.covers(point):
@@ -1804,7 +1915,7 @@ def snap_point_into_zones(zone_polys, point):
     # No allowed space to land in. If the point sits in declared dead space,
     # at least push it just off the no-go footprint; otherwise leave it as-is.
     if nogo_blocks and nogo_union.covers(point):
-        snapped, _ = nearest_points(nogo_union.buffer(NO_GO_SNAP_MARGIN_PX).boundary, point)
+        snapped, _ = nearest_points(nogo_boundary, point)
         return snapped
     return None
 
@@ -1828,12 +1939,87 @@ def find_nearest_zone(data, entity, floor_name, point):
     return nearest_id
 
 
+_SUBZONE_BUILD_FAILED = object()  # cached for a floor Shapely refuses to build
+
+
+def _name_cache_key(name):
+    """A name as a cache key: its value, its type, and a float's sign.
+
+    1, 1.0 and True are equal, and so are 0.0 and -0.0, but each is reported
+    as written, so an edit from one to another must miss.
+    """
+    if type(name) is float:
+        return (float, name, math.copysign(1.0, name))
+    return (type(name), name)
+
+
+def _sub_zone_cache_key(sub):
+    """What _build_floor_sub_zone_polygons reads from a sub-zone, as a cache key.
+
+    None for a sub-zone it skips (fewer than 3 cords): its points are never
+    read, so a broken draft keeps being ignored instead of raising. As with
+    _zone_cache_key, a point this cannot describe makes it raise and an odd
+    value (an array) makes the key unhashable, and the caller then builds the
+    floor uncached. The name and the parent go in through _name_cache_key.
+    """
+    cords = sub.get("cords") or ()
+    if len(cords) < 3:
+        return None
+    return (_name_cache_key(sub.get("entity_id")), _name_cache_key(sub.get("parent")),
+            tuple((c["x"], c["y"]) for c in cords))
+
+
+def _floor_sub_zone_cache_key(floor_name, floor):
+    """Everything _build_floor_sub_zone_polygons reads from a floor, as a cache key.
+
+    That is each zone's (zone_id or entity_id, entity_id) pair, which names
+    the sub-zones' parents (so renaming a parent zone misses), and each
+    sub-zone's _sub_zone_cache_key, all in their saved order. The zone_id is
+    only looked up, never reported, so it needs no _name_cache_key.
+    """
+    parents = []
+    for zone in floor.get("zones") or ():
+        name = zone.get("entity_id")
+        parents.append((zone.get("zone_id") or name, _name_cache_key(name)))
+    return (floor_name, tuple(parents),
+            tuple(_sub_zone_cache_key(sub) for sub in floor.get("subzones") or ()))
+
+
+def _build_floor_sub_zone_polygons(floor):
+    """Yield (sub-zone name, parent zone name, polygon) for one floor, uncached."""
+    # Sub-zones link to their parent by the zone's stable id; resolve it
+    # to the zone's display name for the parent_zone attribute.
+    zone_name_by_id = {}
+    for z in floor.get("zones") or []:
+        zone_name_by_id[z.get("zone_id") or z.get("entity_id")] = z.get("entity_id")
+    for sub in floor.get("subzones") or []:
+        coords = sub.get("cords") or []
+        if len(coords) < 3:
+            continue
+        polygon = Polygon([(c["x"], c["y"]) for c in coords])
+        if not polygon.is_valid:
+            repaired = (
+                shapely_make_valid(polygon)
+                if shapely_make_valid
+                else polygon.buffer(0)
+            )
+            if repaired is None or repaired.is_empty:
+                continue
+            polygon = repaired
+        parent_ref = sub.get("parent")
+        yield sub.get("entity_id"), zone_name_by_id.get(parent_ref, parent_ref), polygon
+
+
 def _floor_sub_zone_polygons(data, entity, floor_name):
     """Yield (sub-zone name, parent zone name, polygon) for the entity's floor.
 
     Sub-zones are small precise areas drawn inside a zone (a couch, a desk), so
     they are matched strictly (no soft buffer). They live in a separate
     "subzones" list, so the main-zone election/snap/nearest logic is untouched.
+
+    Each floor's polygons are cached on what the floor says (see
+    _floor_sub_zone_cache_key), so the tracking loop does not rebuild them for
+    every tracker on every pass, and a saved edit is a new key.
     """
     for entity_data in data:
         if entity_data["entity"] != entity:
@@ -1841,27 +2027,30 @@ def _floor_sub_zone_polygons(data, entity, floor_name):
         for floor in entity_data["data"]["floor"]:
             if floor["name"] != floor_name:
                 continue
-            # Sub-zones link to their parent by the zone's stable id; resolve it
-            # to the zone's display name for the parent_zone attribute.
-            zone_name_by_id = {}
-            for z in floor.get("zones") or []:
-                zone_name_by_id[z.get("zone_id") or z.get("entity_id")] = z.get("entity_id")
-            for sub in floor.get("subzones") or []:
-                coords = sub.get("cords") or []
-                if len(coords) < 3:
-                    continue
-                polygon = Polygon([(c["x"], c["y"]) for c in coords])
-                if not polygon.is_valid:
-                    repaired = (
-                        shapely_make_valid(polygon)
-                        if shapely_make_valid
-                        else polygon.buffer(0)
-                    )
-                    if repaired is None or repaired.is_empty:
-                        continue
-                    polygon = repaired
-                parent_ref = sub.get("parent")
-                yield sub.get("entity_id"), zone_name_by_id.get(parent_ref, parent_ref), polygon
+            try:
+                cache_key = _floor_sub_zone_cache_key(floor_name, floor)
+                cached = _FLOOR_SUBZONE_POLY_CACHE.get(cache_key)
+            except (TypeError, KeyError, AttributeError):
+                # A hand-edited sub-zone, zone or floor name the key can't
+                # describe or hash: build this floor uncached, so the tracking
+                # loop gets the answer, or the error, it got before the cache.
+                cache_key = cached = None
+            if cached is None and cache_key is not None:
+                try:
+                    cached = tuple(_build_floor_sub_zone_polygons(floor))
+                except Exception:  # noqa: BLE001
+                    # A point the key took but Shapely refuses (a word for a
+                    # number). Remember that, so later passes go straight to
+                    # the lazy build below, which raises it again after the
+                    # sub-zones ahead of it have matched, as before the cache.
+                    cached = _SUBZONE_BUILD_FAILED
+                if len(_FLOOR_SUBZONE_POLY_CACHE) >= 256:
+                    _FLOOR_SUBZONE_POLY_CACHE.clear()
+                _FLOOR_SUBZONE_POLY_CACHE[cache_key] = cached
+            if cached is None or cached is _SUBZONE_BUILD_FAILED:
+                yield from _build_floor_sub_zone_polygons(floor)
+                continue
+            yield from cached
 
 
 def find_sub_zone_for_point(data, entity, floor_name, point):
