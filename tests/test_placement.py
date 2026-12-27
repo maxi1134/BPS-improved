@@ -373,6 +373,29 @@ def test_unfiltered_twins_are_left_out_by_default():
     assert fl["tracked_h"] == pytest.approx(3.0, abs=0.05)
 
 
+def test_a_robots_tag_is_left_out_unless_ticked():
+    tr = _track(_stay(2, 2, 0, 3600, zone="Left"))
+    tracks = {"phone": tr, "ro_tag": copy.deepcopy(tr), "ro_tag_unfiltered": copy.deepcopy(tr)}
+    rep, fl = _floor_report(_house(), tracks, now=3600, robots={"ro_tag"})
+    rows = {t["entity"]: t for t in rep["trackers"]}
+    assert {e: r["used"] for e, r in rows.items()} == {
+        "phone": True, "ro_tag": False, "ro_tag_unfiltered": False}
+    assert {e: r["robot"] for e, r in rows.items()} == {
+        "phone": False, "ro_tag": True, "ro_tag_unfiltered": False}
+    assert fl["tracked_h"] == pytest.approx(1.0, abs=0.05)
+    # Ticked (include), it counts; a list to leave out doesn't bring it back.
+    rep, fl = _floor_report(_house(), tracks, now=3600, robots={"ro_tag"}, include=["ro_tag"])
+    assert {t["entity"]: t["used"] for t in rep["trackers"]}["ro_tag"] is True
+    assert fl["tracked_h"] == pytest.approx(2.0, abs=0.05)
+    rep, _ = _floor_report(_house(), tracks, now=3600, robots={"ro_tag"}, exclude=["phone"])
+    assert {t["entity"]: t["used"] for t in rep["trackers"]} == {
+        "phone": False, "ro_tag": False, "ro_tag_unfiltered": False}
+    # Without a robot survey nothing changes.
+    rep, _ = _floor_report(_house(), tracks, now=3600)
+    assert {t["entity"]: t["used"] for t in rep["trackers"]}["ro_tag"] is True
+    assert not any(t["robot"] for t in rep["trackers"])
+
+
 def test_each_tracker_is_weighed_at_its_own_height():
     recs = [_rx("rx_a", 1, 1, 2.5), _rx("rx_b", 7, 1, 2.5), _rx("rx_c", 1, 4, 2.5),
             _rx("rx_d", 7, 4, 2.5)]
@@ -580,6 +603,27 @@ def test_the_view_reads_exclusions_from_the_query(tmp_path):
         "robot": True, "tag": True, "tag_unfiltered": True}
     # Leaving a tracker out wins over counting it.
     assert used({"exclude": "tag_unfiltered", "include": "tag_unfiltered"})["tag_unfiltered"] is False
+
+
+def test_the_view_leaves_the_robot_surveys_tags_out(tmp_path):
+    hass = _api_hass(tmp_path)
+    hist = bps.get_position_history(hass)
+    for ent in ("phone", "ro_tag", "old_tag"):
+        for i in range(10):
+            hist.record(ent, 1_000_000.0 + 30 * i, 12.0, 2.5, "Home", SCALE, "Right")
+    used = lambda q: {t["entity"]: t["used"]
+                      for t in run(bps.BPSPlacementAPI().get(_Req(hass, query=q))).json_body["trackers"]}
+    assert used({}) == {"old_tag": True, "phone": True, "ro_tag": True}     # no survey yet
+    # The survey's tag, and the tag an earlier run used, start out unticked.
+    hass.data["bps"]["survey"] = types.SimpleNamespace(data={
+        "settings": {"tracker": "ro_tag"},
+        "runs": [{"tracker": "old_tag"}, {"tracker": None}, "junk"]})
+    assert used({}) == {"old_tag": False, "phone": True, "ro_tag": False}
+    assert used({"include": "ro_tag"}) == {"old_tag": False, "phone": True, "ro_tag": True}
+    hass.data["bps"]["survey"] = types.SimpleNamespace(data={"settings": None, "runs": None})
+    assert used({}) == {"old_tag": True, "phone": True, "ro_tag": True}
+    hass.data["bps"]["survey"] = object()                                    # no data at all
+    assert used({}) == {"old_tag": True, "phone": True, "ro_tag": True}
 
 
 def test_exclusion_parsing_is_bounded():

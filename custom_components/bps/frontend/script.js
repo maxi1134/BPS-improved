@@ -134,6 +134,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     // first await, so no handler can ever reach them in their dead zone.
     let floorImageSeq = 0;
     let floorObjectUrl = null;
+    // The floorImageSeq whose picture img last finished loading. Until the
+    // picked floor's own picture is in, img still holds the previous one, so
+    // mapReady() waits for the two to match.
+    let floorImageLoadedSeq = -1;
     let tmpcords = null;
     let finalcords = {
         floor: [] // Array to manage multiple floors
@@ -233,9 +237,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // A map is ready to draw/navigate only while a floor is selected; Clear
     // Canvas leaves the last image loaded but blanks SelMapName, so this stops
-    // a stray wheel/pan from resurrecting the cleared floor.
+    // a stray wheel/pan from resurrecting the cleared floor. The floor also
+    // switches before its picture arrives (fetchFloorImage), and img keeps
+    // the previous floor's picture till then: a click in that gap (a survey
+    // pin, say) would land on the wrong floor's picture, so it waits too.
     function mapReady() {
-        return img.naturalWidth > 0 && !!SelMapName;
+        return img.naturalWidth > 0 && !!SelMapName && floorImageLoadedSeq === floorImageSeq;
     }
 
     // Synchronously drawable images. Icons drawn via fresh Image objects and
@@ -5685,7 +5692,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             const ctx = canvas.getContext('2d');
             
             img.onload = () => {
-                if (isCurrent()) setupImageSize(img, canvas);
+                if (isCurrent()) {
+                    floorImageLoadedSeq = floorImageSeq;
+                    setupImageSize(img, canvas);
+                }
                 resolve(); // Resolve when completed
             };
             img.onerror = () => {
@@ -8733,10 +8743,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     // The user's own tracker choices, saved in this browser: trackers they
-    // unticked (off) and `_unfiltered` twins they ticked (on). Every other
-    // tracker keeps the server's default, so a tracker that is not in the
-    // history right now keeps its choice, and a twin that shows up later
-    // stays out instead of counting a tag twice.
+    // unticked (off), and `_unfiltered` twins or robot survey tags they ticked
+    // (on). Every other tracker keeps the server's default, so a tracker that
+    // is not in the history right now keeps its choice, and a twin that shows
+    // up later stays out instead of counting a tag twice.
     function plSavedChoice() {
         const list = (a) => (Array.isArray(a) ? a.filter(x => typeof x === "string") : []);
         try {
@@ -8752,7 +8762,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const off = choice.off.filter(e => e !== entity);
         const on = choice.on.filter(e => e !== entity);
         const t = ((plData && plData.trackers) || []).find(x => x.entity === entity);
-        if (t && t.twin_of) {
+        if (t && (t.twin_of || t.robot)) {
             if (ticked) on.push(entity);
         } else if (!ticked) {
             off.push(entity);
@@ -8769,18 +8779,27 @@ document.addEventListener('DOMContentLoaded', async () => {
         return opt ? opt.value : null;
     }
 
-    async function plLoadImage(name) {
-        if (!name) return null;
-        if (plImgCache[name]) return plImgCache[name];
-        const src = await fetchFloorImage(name);
-        if (!src) return null;
-        return new Promise((resolve) => {
-            const im = new Image();
-            // Decoded once loaded, so the blob: URL can go straight away.
-            im.onload = () => { URL.revokeObjectURL(src); plImgCache[name] = im; resolve(im); };
-            im.onerror = () => { URL.revokeObjectURL(src); resolve(null); };
-            im.src = src;
-        });
+    // One download per floor: renders that overlap (Analyze, then a toggle
+    // while a big plan loads) share it. A picture that couldn't be fetched or
+    // decoded is forgotten, so the next render tries again.
+    function plLoadImage(name) {
+        if (!name) return Promise.resolve(null);
+        let p = plImgCache[name];
+        if (!p) {
+            p = plImgCache[name] = (async () => {
+                const src = await fetchFloorImage(name);
+                if (!src) return null;
+                return new Promise((resolve) => {
+                    const im = new Image();
+                    // Decoded once loaded, so the blob: URL can go straight away.
+                    im.onload = () => { URL.revokeObjectURL(src); resolve(im); };
+                    im.onerror = () => { URL.revokeObjectURL(src); resolve(null); };
+                    im.src = src;
+                });
+            })();
+            p.then((im) => { if (!im && plImgCache[name] === p) delete plImgCache[name]; });
+        }
+        return p;
     }
 
     function plFmtH(h) {
@@ -8797,9 +8816,16 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function plStatusText(fl) {
         const m = plData.model;
+        // Corrections the robot survey set leave no receiver pairs behind (only
+        // auto calibration measures those), so the floor is calibrated while
+        // the noise model still has nothing to fit on.
+        const fromRobot = !m.calibrated && fl && calibInUseSource
+            && selectedFloorResult(calibInUseSource, fl.name) === "robot";
         const parts = [m.calibrated
             ? `Noise model fitted on ${m.pairs} receiver pairs from the calibration.`
-            : "No receiver calibration yet, so a generic noise model is used. Run calibration above for wall-aware results."];
+            : fromRobot
+                ? "The corrections in use on this floor came from the robot survey, which measures no receiver pairs, so a generic noise model is used. Auto calibration's pairs would make it wall-aware."
+                : "No receiver calibration yet, so a generic noise model is used. Run calibration above for wall-aware results."];
         const hist = plData.history || {};
         const secs = fl ? (typeof fl.tracked_s === "number" ? fl.tracked_s : (fl.tracked_h || 0) * 3600) : 0;
         if (secs > 0) {
@@ -8824,7 +8850,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         host.style.display = "";
         host.innerHTML = '<span class="bps-pl-trk-title">Time counted from:</span>' + list.map(t =>
             `<label class="bps-pl-check" title="${escHtml(t.entity)}"><input type="checkbox" data-pl-tracker="${escHtml(t.entity)}"${t.used ? " checked" : ""}> `
-            + `${escHtml(t.entity)} <span class="bps-pl-muted">${plFmtH(t.hours)} · ${t.height} m${t.twin_of ? " · unfiltered twin" : ""}</span></label>`
+            + `${escHtml(t.entity)} <span class="bps-pl-muted">${plFmtH(t.hours)} · ${t.height} m${t.twin_of ? " · unfiltered twin" : ""}${t.robot ? " · robot's tag" : ""}</span></label>`
         ).join("");
     }
 

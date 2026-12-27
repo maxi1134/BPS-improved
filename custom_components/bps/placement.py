@@ -671,7 +671,7 @@ def twin_of(entity, entities):
 
 
 def analyze(layout, calibration, tracks, now_ts, exclude=None, offline=(), heartbeat=None,
-            include=None):
+            include=None, robots=None):
     """Whole-house report.
 
     layout: the BPS layout (floors, receivers, zones, tracker heights).
@@ -681,6 +681,9 @@ def analyze(layout, calibration, tracks, now_ts, exclude=None, offline=(), heart
     include: `_unfiltered` twins whose time should count after all. Every
     other twin of a listed tracker is left out, also one that first shows up
     after the user made their choice, so a tag is never counted twice.
+    robots: trackers that ride a robot (the robot survey's tag). Left out like
+    the twins unless `include` lists them: a tag on its dock all week is not
+    someone living next to it.
     offline: receiver names Bermuda reports offline right now (marked only;
     the map is about the layout, so they still count).
     """
@@ -698,7 +701,8 @@ def analyze(layout, calibration, tracks, now_ts, exclude=None, offline=(), heart
 
     tracks = tracks if isinstance(tracks, dict) else {}
     twins = {e for e in tracks if twin_of(e, tracks)}
-    exclude = set(exclude or ()) | (twins - set(include or ()))
+    robots = {e for e in (robots or ()) if isinstance(e, str)}
+    exclude = set(exclude or ()) | ((twins | robots) - set(include or ()))
     use = sorted(e for e in tracks if e not in exclude)
     trackers = []
     for ent in sorted(tracks):
@@ -708,6 +712,7 @@ def analyze(layout, calibration, tracks, now_ts, exclude=None, offline=(), heart
                          "height": round(tracker_height(layout, ent), 2),
                          "used": ent not in exclude,
                          "twin_of": twin_of(ent, tracks),
+                         "robot": ent in robots,
                          "since": round(float(tr["t"][0]), 0) if len(tr["t"]) else None})
 
     floors = []

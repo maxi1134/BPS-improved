@@ -507,8 +507,9 @@ How it's worked out (adapted from upstream Hogster/BPS's placement advisor):
   expected error (the Cramér-Rao bound).
 - **Time spent.** Each spot is weighted by how long the trackers spent near it,
   from the [position history](#position-history). Untick a tag that isn't a
-  person, such as one riding a robot vacuum. Bermuda's `_unfiltered` twins are
-  left out unless you tick them, so a tag isn't counted twice. Every zone keeps
+  person, such as one riding a robot vacuum; the robot survey's tag starts out
+  unticked. Bermuda's `_unfiltered` twins are left out unless you tick them,
+  so a tag isn't counted twice. Every zone keeps
   a small minimum weight.
 - **Suggestions** stay at least 1.5 m from every receiver and from each other:
   two receivers side by side hear the same reflections.

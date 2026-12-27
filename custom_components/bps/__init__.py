@@ -3339,6 +3339,20 @@ def _placement_exclude(raw):
     return [n for n in names if n and len(n) <= 255][:PLACEMENT_MAX_EXCLUDE]
 
 
+def _robot_survey_tags(hass):
+    """The trackers that ride the robot: the robot survey's tag, and the tags
+    its kept runs used. The placement map leaves them out unless ticked."""
+    manager = (hass.data.get(DOMAIN) or {}).get("survey")
+    data = getattr(manager, "data", None)
+    if not isinstance(data, dict):
+        return set()
+    settings = data.get("settings")
+    tags = [settings.get("tracker") if isinstance(settings, dict) else None]
+    runs = data.get("runs")
+    tags += [r.get("tracker") for r in (runs if isinstance(runs, list) else []) if isinstance(r, dict)]
+    return {t for t in tags if isinstance(t, str) and t}
+
+
 class BPSPlacementAPI(HomeAssistantView):
     """Receiver placement advice (issue #81, adapted from upstream Hogster/BPS).
 
@@ -3356,8 +3370,9 @@ class BPSPlacementAPI(HomeAssistantView):
     before it starts its own.
 
     Query: `exclude` lists trackers whose time should not count, `include`
-    lists `_unfiltered` twins that should count after all (the others are
-    left out, so a tag is not counted twice).
+    lists `_unfiltered` twins, and robot survey tags, that should count after
+    all (the others are left out: a tag is not counted twice, and a robot's
+    tag is not a person).
     """
     url = "/api/bps/placement"
     name = "api:bps:placement"
@@ -3387,9 +3402,10 @@ class BPSPlacementAPI(HomeAssistantView):
                 tracks = (placement_mod.snapshot_tracks(get_position_history(hass))
                           if cfg.get("enabled", True) else {})
                 offline = list(dom.get("rl_offline", []))
+                robots = _robot_survey_tags(hass)
                 job = asyncio.ensure_future(hass.async_add_executor_job(
                     placement_mod.analyze, layout, calib, tracks, time.time(),
-                    exclude, offline, cfg["heartbeat"], include))
+                    exclude, offline, cfg["heartbeat"], include, robots))
                 dom["_placement_job"] = job
                 # Shielded: if this request is cancelled the job runs on, and
                 # stays in dom for the next request to wait for.

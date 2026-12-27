@@ -34,6 +34,12 @@ def _helper(name):
     return m.group(0)
 
 
+def _function(name):
+    m = re.search(r"\n( *)function %s\(.*?\n\1\}\n" % name, SCRIPT, re.S)
+    assert m, name
+    return m.group(0)
+
+
 PRELUDE = r"""
 const els = {};
 // A 2D context that accepts every call: the tests read the DOM text, not pixels.
@@ -98,12 +104,15 @@ async function bpsFetch(url, opts = {}) {
 function removeExtension(f) { return f.replace(/\.[^/.]+$/, ""); }
 const mapSelector = { options: [] };
 let SelMapName = "";
+// The calibration tab's {floor: "robot"} for corrections the robot survey set.
+let calibInUseSource = null;
+const mapname = { value: "" };
 """
 
 
 def _run(tmp_path, report, body):
     js = ("const REPORT = %s;\n" % json.dumps(report) + PRELUDE
-          + _helper("sameFloorName") + _helper("escHtml") + _block()
+          + _helper("sameFloorName") + _helper("escHtml") + _function("selectedFloorResult") + _block()
           + "\n(async () => { try {\n" + body
           + "\n} catch (e) { console.log(JSON.stringify({error: String(e && e.stack || e)})); } })();\n")
     f = tmp_path / "h.js"
@@ -350,3 +359,93 @@ def test_a_floor_without_a_picture_fetches_nothing(tmp_path):
 def test_no_panel_code_points_at_the_old_public_folder():
     # Floor plans left www/bps_maps in 2.2.4; /local/bps_maps serves nothing now.
     assert "/local/bps_maps" not in SCRIPT
+
+
+def test_a_robots_tag_is_marked_and_a_tick_counts_it(tmp_path):
+    trackers = [{"entity": "phone", "hours": 3, "height": 1.2, "used": True, "twin_of": None, "robot": False},
+                {"entity": "ro_tag", "hours": 9, "height": 0.1, "used": False, "twin_of": None, "robot": True}]
+    out = _run(tmp_path, dict(EMPTY, trackers=trackers), r"""
+        const key = "bpsPlacementTrackers";
+        await plRun();
+        const html = el("plTrackers").innerHTML;
+        const tick = (ent, checked) => el("plTrackers").listeners.change(
+            {target: {matches: () => true, checked, dataset: {plTracker: ent}}});
+        const saved = [];
+        tick("ro_tag", true); saved.push(JSON.parse(store[key]));
+        await new Promise(r => setTimeout(r, 80));
+        tick("ro_tag", false); saved.push(JSON.parse(store[key]));
+        console.log(JSON.stringify({html, saved, requests}));
+    """)
+    # (node prints UTF-8 and the harness reads the locale's codec, so the
+    # labels are checked without their middle dots)
+    labels = {lab.split('data-pl-tracker="')[1].split('"')[0]: lab
+              for lab in out["html"].split("<label")[1:]}
+    assert labels["ro_tag"].endswith("robot's tag</span></label>")
+    assert "robot's tag" not in labels["phone"] and "checked" in labels["phone"]
+    assert "checked" not in labels["ro_tag"]
+    # Like a twin: ticked is remembered in "on", unticked is its default.
+    assert out["saved"] == [{"off": [], "on": ["ro_tag"]}, {"off": [], "on": []}]
+    assert out["requests"][1] == "/api/bps/placement?include=ro_tag"
+
+
+def test_overlapping_renders_share_one_download(tmp_path):
+    out = _run(tmp_path, TWO_FLOORS, r"""
+        mapSelector.options = [{value: "Home.png"}, {value: "Garage.png"}];
+        let release;
+        imgGates["blob:Home.png"] = new Promise(r => { release = r; });
+        await plRun();                          // its render waits for the picture
+        el("plShowZones").listeners.change();   // two more renders meanwhile
+        el("plShowPicks").listeners.change();
+        await new Promise(r => setTimeout(r, 10));
+        release();
+        await new Promise(r => setTimeout(r, 10));
+        console.log(JSON.stringify({fetched: imageFetches, revoked, zones: el("plZones").innerHTML}));
+    """)
+    assert out["fetched"] == ["Home.png"]
+    assert out["revoked"] == ["blob:Home.png"]
+    assert "Kitchen" in out["zones"]
+
+
+def test_a_failed_download_is_tried_again_by_the_next_render(tmp_path):
+    out = _run(tmp_path, TWO_FLOORS, r"""
+        mapSelector.options = [{value: "Home.png"}, {value: "Garage.png"}];
+        failImages.add("Home.png");
+        await plRun();
+        await new Promise(r => setTimeout(r, 10));
+        failImages.delete("Home.png");
+        el("plShowZones").listeners.change();
+        await new Promise(r => setTimeout(r, 10));
+        el("plShowZones").listeners.change();   // now from the cache
+        await new Promise(r => setTimeout(r, 10));
+        console.log(JSON.stringify({fetched: imageFetches, revoked}));
+    """)
+    assert out["fetched"] == ["Home.png", "Home.png"]
+    assert out["revoked"] == ["blob:Home.png"]
+
+
+def test_a_floor_the_robot_calibrated_is_not_called_uncalibrated(tmp_path):
+    out = _run(tmp_path, TWO_FLOORS, r"""
+        calibInUseSource = {home: "robot"};     // floor names match loosely
+        await plRun();
+        await new Promise(r => setTimeout(r, 10));
+        const home = el("plStatus").textContent;
+        el("plFloor").value = "Garage";
+        el("plFloor").listeners.change();
+        await new Promise(r => setTimeout(r, 10));
+        const garage = el("plStatus").textContent;
+        console.log(JSON.stringify({home, garage}));
+    """)
+    assert out["home"].startswith("The corrections in use on this floor came from the robot survey")
+    assert "No receiver calibration yet" not in out["home"]
+    assert out["garage"].startswith("No receiver calibration yet")
+
+
+def test_pairs_from_auto_calibration_still_win_over_the_robot_note(tmp_path):
+    report = dict(TWO_FLOORS, model={"a": 0.6, "b": 0, "pairs": 12, "calibrated": True})
+    out = _run(tmp_path, report, r"""
+        calibInUseSource = {Home: "robot"};
+        await plRun();
+        await new Promise(r => setTimeout(r, 10));
+        console.log(JSON.stringify({status: el("plStatus").textContent}));
+    """)
+    assert out["status"].startswith("Noise model fitted on 12 receiver pairs")

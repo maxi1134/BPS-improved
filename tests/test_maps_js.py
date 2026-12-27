@@ -58,7 +58,8 @@ def _listener(start_marker):
 
 def _floor_state():
     # The panel declares these at the top of its closure, next to img.
-    m = re.search(r"\n    let floorImageSeq = 0;\n    let floorObjectUrl = null;\n", SCRIPT)
+    m = re.search(r"\n    let floorImageSeq = 0;\n    let floorObjectUrl = null;\n.*?"
+                  r"\n    let floorImageLoadedSeq = -1;\n", SCRIPT, re.S)
     assert m, "floor image state declarations"
     return m.group(0)
 
@@ -127,7 +128,8 @@ const removeExtension = (n) => n.replace(/\.[^/.]+$/, "");
 """
 
 
-def _panel(tmp_path, body, with_upload=False, with_clear=False, with_delete=False):
+def _panel(tmp_path, body, with_upload=False, with_clear=False, with_delete=False,
+           with_map_ready=False):
     js = PANEL_PRELUDE
     if with_upload:
         js += r"""
@@ -142,6 +144,8 @@ class FileReader {
     js += _floor_state()
     js += _between("    // Floor images are served only to logged-in users, from", "selectExistingMap")
     js += _fn("setupCanvasWithImage")
+    if with_map_ready:
+        js += _fn("mapReady")
     if with_upload:
         js += _listener("    upload.addEventListener('change', event => {")
     if with_clear:
@@ -189,6 +193,43 @@ console.log(JSON.stringify({
         "revokedAfterLoad": True, "revokedAtLoad": False, "sized": 1, "buttons": 7,
         "name": "Main floor #2", "file": "Main floor #2.png", "newFloor": False, "drawn": 1,
     }
+
+
+def test_the_map_waits_for_the_picked_floors_own_picture(tmp_path):
+    # The floor switches at once, but img keeps the last floor's picture until
+    # the new one is in: a click in that gap (a robot survey pin) would land
+    # on the wrong picture, so the map isn't ready until then.
+    out = _panel(tmp_path, r"""
+const states = [];
+const p1 = selectExistingMap("Attic.png"); await tick();
+states.push(mapReady());                       // nothing loaded yet
+pending[0].resolve(png()); await p1;
+states.push(mapReady());                       // Attic is in
+const p2 = selectExistingMap("Basement.png"); await tick();
+states.push([mapReady(), SelMapName, img.naturalWidth > 0]);   // Attic still shown
+pending[1].resolve(png()); await p2;
+states.push(mapReady());                       // Basement is in
+const reading = changeHandler({ target: { files: [{ name: "Cellar.png" }] } });
+states.push([mapReady(), SelMapName]);         // an upload still being read
+readers[0].onload(); await tick(); await tick();
+states.push(mapReady());                       // the upload is in
+// A pick lands while the previous picture is still decoding: that picture
+// arrives late, and must not make the new floor look ready.
+autoLoad = false;
+const p4 = selectExistingMap("Attic.png"); await tick();
+pending[2].resolve(png()); await tick(); await tick();   // Attic decoding
+const p5 = selectExistingMap("Basement.png"); await tick();
+img.finishLoad(); await p4;                    // Attic's late load
+states.push([mapReady(), SelMapName]);
+pending[3].resolve(png()); await tick(); await tick();
+img.finishLoad(); await p5;
+states.push(mapReady());                       // Basement's own picture
+clearHandler();
+states.push(mapReady());                       // cleared
+console.log(JSON.stringify({ states }));
+""", with_upload=True, with_clear=True, with_map_ready=True)
+    assert out["states"] == [False, True, [False, "Basement", True], True,
+                             [False, "Cellar"], True, [False, "Basement"], True, False]
 
 
 def test_panel_switches_floor_at_once_not_when_the_picture_arrives(tmp_path):

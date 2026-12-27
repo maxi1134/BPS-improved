@@ -5,8 +5,9 @@ update_tracked_entities over a layout that refuses every write. This runs the
 same loop with what the stack adds to each pass switched on:
   - a robot-survey capture (the real survey.InputLog().add) on two trackers,
   - an identity link (links.py): ro_tag reads g2 through a renamed sensor,
-  - the slow diagnostics (liveness, self-test, history flush), once,
-  - with and without the real identity-link refresh.
+    either seeded, or worked out by the real refresh from an entity registry
+    whose unique_ids say which probe each sensor is for,
+  - the slow diagnostics (liveness, self-test, history flush), once.
 The controls check the check: a write into a part the copy shares with the
 saved layout (tracker_* dicts, a zone, a floor's calibration, the sub-zone
 list) must be caught, and a write into a part copied per tracker (a receiver,
@@ -27,6 +28,20 @@ from bps.const import IDENTITY_LINKS_KEY, SURVEY_CAPTURE_KEY
 import test_zone_cache as zc
 
 RENAMED = "sensor.ro_tag_distance_to_renamed_probe"
+
+
+def _registry(sensor_ids):
+    """An entity registry holding Bermuda's distance sensors. Each unique_id
+    is "<tracker device>_<scanner>_range", and the renamed probe's sensor
+    carries g2's scanner: the identity the refresh links by."""
+    entries = {}
+    for eid in sensor_ids:
+        tracker, rx = eid[len("sensor."):].split("_distance_to_")
+        rx = "g2" if eid == RENAMED else rx
+        entries[eid] = types.SimpleNamespace(
+            entity_id=eid, platform="bermuda", unique_id=f"{tracker}dev_key{rx}_range",
+            original_name=None, disabled_by=None)
+    return types.SimpleNamespace(entities=entries)
 
 
 class _States:
@@ -65,12 +80,14 @@ def _run_loop(monkeypatch, tmp_path, caplog, *, refresh_links, mutate=None):
         monkeypatch.setattr(bps.update_trilateration_and_zone, attr, {}, raising=False)
     if not refresh_links:
         monkeypatch.setattr(links_mod, "refresh_due", lambda h, now=None: False)
+    registry = types.SimpleNamespace(entities={})
+    monkeypatch.setattr(survey_mod.er, "async_get", lambda h: registry, raising=False)
 
     async def _end_of_pass(_secs):
         raise zc._LoopDone
 
     monkeypatch.setattr(bps.asyncio, "sleep", _end_of_pass)
-    calls = {}
+    calls, returns = {}, {}
 
     def _spy(mod, name):
         real = getattr(mod, name)
@@ -81,7 +98,9 @@ def _run_loop(monkeypatch, tmp_path, caplog, *, refresh_links, mutate=None):
         else:
             def wrapper(*a, **k):
                 calls[name] = calls.get(name, 0) + 1
-                return real(*a, **k)
+                out = real(*a, **k)
+                returns.setdefault(name, []).append(copy.deepcopy(out))
+                return out
         monkeypatch.setattr(mod, name, wrapper)
 
     for name in ("update_receiver_liveness", "run_selftest", "flush_position_history"):
@@ -93,7 +112,8 @@ def _run_loop(monkeypatch, tmp_path, caplog, *, refresh_links, mutate=None):
     bucket = hass.data.setdefault("bps", {})
     logs = {"ro_phone": survey_mod.InputLog(), "ro_tag": survey_mod.InputLog()}
     bucket[SURVEY_CAPTURE_KEY] = {t: log.add for t, log in logs.items()}
-    bucket[IDENTITY_LINKS_KEY] = {"ro_tag": {"g2": RENAMED}}
+    if not refresh_links:
+        bucket[IDENTITY_LINKS_KEY] = {"ro_tag": {"g2": RENAMED}}
 
     # From cycle 12 a saved edit moves the divider, so the capture sees two layouts.
     plain = [zc._tracking_layout(), zc._tracking_layout(divider=260)]
@@ -111,6 +131,7 @@ def _run_loop(monkeypatch, tmp_path, caplog, *, refresh_links, mutate=None):
         # ro_tag's g2 only exists under the renamed probe's sensor.
         readings[RENAMED] = readings.pop("sensor.ro_tag_distance_to_g2")
         states.d.update(readings)
+        registry.entities = _registry(readings).entities
         with pytest.raises(zc._LoopDone):
             zc.run(bps.update_tracked_entities(hass))
         if zc._WRITES:
@@ -122,7 +143,7 @@ def _run_loop(monkeypatch, tmp_path, caplog, *, refresh_links, mutate=None):
         zones_seen.update(r["zone"] for r in rows.values())
     for lay, before in zip(live, plain):
         assert json.loads(json.dumps(lay)) == before
-    return {"writes": [], "logs": logs, "zones": zones_seen, "calls": calls}
+    return {"writes": [], "logs": logs, "zones": zones_seen, "calls": calls, "returns": returns}
 
 
 @pytest.mark.parametrize("refresh_links", [False, True], ids=["links held", "links refreshed"])
@@ -134,13 +155,17 @@ def test_the_stack_machinery_never_writes_the_live_layout(monkeypatch, tmp_path,
     assert calls.get("update_receiver_liveness") == 1 and calls.get("run_selftest") == 1, calls
     assert calls.get("flush_position_history") == 1, calls
     assert bool(calls.get("refresh_identity_links")) == refresh_links, calls
+    if refresh_links:
+        # The refresh worked the link out from the registry, every time.
+        assert out["returns"]["refresh_identity_links"], out["returns"]
+        assert all(r == {"ro_tag": {"g2": RENAMED}} for r in out["returns"]["refresh_identity_links"]), \
+            out["returns"]
     for tracker, log in out["logs"].items():
         assert len(log) == 24, (tracker, len(log))                 # every pass captured
         assert len(log.layouts) == 2, (tracker, len(log.layouts))  # the saved edit was seen
-    if not refresh_links:
-        vias = [s[3] for s in out["logs"]["ro_tag"].settings]
-        assert any(dict(v).get("g2") == RENAMED for v in vias), vias   # the link was used
-        assert "g2" in out["logs"]["ro_tag"].receivers
+    vias = [s[3] for s in out["logs"]["ro_tag"].settings]
+    assert vias and all(dict(v).get("g2") == RENAMED for v in vias), vias   # the link was used
+    assert "g2" in out["logs"]["ro_tag"].receivers
 
 
 def _wrap(name, write):
