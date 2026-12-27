@@ -440,6 +440,20 @@ def test_a_floor_the_robot_calibrated_is_not_called_uncalibrated(tmp_path):
     assert out["garage"].startswith("No receiver calibration yet")
 
 
+def test_a_few_pairs_say_so_rather_than_blame_the_robot(tmp_path):
+    # A joint solve (auto calibration on, the robot's stops added) on a house
+    # with few receivers: pairs exist, too few for the noise fit.
+    report = dict(TWO_FLOORS, model={"a": 0.6, "b": 0, "pairs": 5, "calibrated": False})
+    out = _run(tmp_path, report, r"""
+        calibInUseSource = {Home: "robot"};
+        await plRun();
+        await new Promise(r => setTimeout(r, 10));
+        console.log(JSON.stringify({status: el("plStatus").textContent}));
+    """)
+    assert out["status"].startswith("The calibration has 5 receiver pairs, too few to fit a noise model")
+    assert "robot survey" not in out["status"]
+
+
 def test_pairs_from_auto_calibration_still_win_over_the_robot_note(tmp_path):
     report = dict(TWO_FLOORS, model={"a": 0.6, "b": 0, "pairs": 12, "calibrated": True})
     out = _run(tmp_path, report, r"""

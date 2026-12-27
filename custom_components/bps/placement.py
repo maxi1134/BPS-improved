@@ -683,7 +683,9 @@ def analyze(layout, calibration, tracks, now_ts, exclude=None, offline=(), heart
     after the user made their choice, so a tag is never counted twice.
     robots: trackers that ride a robot (the robot survey's tag). Left out like
     the twins unless `include` lists them: a tag on its dock all week is not
-    someone living next to it.
+    someone living next to it. The same name with `_unfiltered` added or
+    dropped is the same tag, so it counts as the robot's too, whichever of
+    the two is in the history.
     offline: receiver names Bermuda reports offline right now (marked only;
     the map is about the layout, so they still count).
     """
@@ -701,7 +703,11 @@ def analyze(layout, calibration, tracks, now_ts, exclude=None, offline=(), heart
 
     tracks = tracks if isinstance(tracks, dict) else {}
     twins = {e for e in tracks if twin_of(e, tracks)}
-    robots = {e for e in (robots or ()) if isinstance(e, str)}
+    named = [e for e in (robots or ()) if isinstance(e, str) and e]
+    robots = set()
+    for name in named:
+        base = name[: -len(UNFILTERED_SUFFIX)] if name.endswith(UNFILTERED_SUFFIX) else name
+        robots |= {name, base, base + UNFILTERED_SUFFIX}
     exclude = set(exclude or ()) | ((twins | robots) - set(include or ()))
     use = sorted(e for e in tracks if e not in exclude)
     trackers = []

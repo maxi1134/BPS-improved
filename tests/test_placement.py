@@ -380,9 +380,25 @@ def test_a_robots_tag_is_left_out_unless_ticked():
     rows = {t["entity"]: t for t in rep["trackers"]}
     assert {e: r["used"] for e, r in rows.items()} == {
         "phone": True, "ro_tag": False, "ro_tag_unfiltered": False}
+    # The twin is the same tag read without smoothing: a robot's too.
     assert {e: r["robot"] for e, r in rows.items()} == {
-        "phone": False, "ro_tag": True, "ro_tag_unfiltered": False}
+        "phone": False, "ro_tag": True, "ro_tag_unfiltered": True}
     assert fl["tracked_h"] == pytest.approx(1.0, abs=0.05)
+    # The survey set to the twin itself: the tag it shadows is the robot's too.
+    rep, fl = _floor_report(_house(), tracks, now=3600, robots={"ro_tag_unfiltered"})
+    assert {t["entity"]: (t["used"], t["robot"]) for t in rep["trackers"]} == {
+        "phone": (True, False), "ro_tag": (False, True), "ro_tag_unfiltered": (False, True)}
+    assert fl["tracked_h"] == pytest.approx(1.0, abs=0.05)
+    # Only one of the two in the history (the other sensors were switched
+    # off since): still the robot's, whichever name the survey has.
+    for history_has, survey_names in (("ro_tag_unfiltered", "ro_tag"), ("ro_tag", "ro_tag_unfiltered")):
+        lone = {"phone": tr, history_has: copy.deepcopy(tr)}
+        rep, _ = _floor_report(_house(), lone, now=3600, robots={survey_names})
+        assert {t["entity"]: (t["used"], t["robot"]) for t in rep["trackers"]} == {
+            "phone": (True, False), history_has: (False, True)}, (history_has, survey_names)
+    # Another tag that merely starts with the robot's name is not the robot's.
+    rep, _ = _floor_report(_house(), {"ro_tag2": tr}, now=3600, robots={"ro_tag", ""})
+    assert [(t["used"], t["robot"]) for t in rep["trackers"]] == [(True, False)]
     # Ticked (include), it counts; a list to leave out doesn't bring it back.
     rep, fl = _floor_report(_house(), tracks, now=3600, robots={"ro_tag"}, include=["ro_tag"])
     assert {t["entity"]: t["used"] for t in rep["trackers"]}["ro_tag"] is True
@@ -614,12 +630,15 @@ def test_the_view_leaves_the_robot_surveys_tags_out(tmp_path):
     used = lambda q: {t["entity"]: t["used"]
                       for t in run(bps.BPSPlacementAPI().get(_Req(hass, query=q))).json_body["trackers"]}
     assert used({}) == {"old_tag": True, "phone": True, "ro_tag": True}     # no survey yet
-    # The survey's tag, and the tag an earlier run used, start out unticked.
+    # The survey's tag starts out unticked; a tag an older run used doesn't
+    # (it may be back on someone's keys).
     hass.data["bps"]["survey"] = types.SimpleNamespace(data={
         "settings": {"tracker": "ro_tag"},
         "runs": [{"tracker": "old_tag"}, {"tracker": None}, "junk"]})
-    assert used({}) == {"old_tag": False, "phone": True, "ro_tag": False}
-    assert used({"include": "ro_tag"}) == {"old_tag": False, "phone": True, "ro_tag": True}
+    assert used({}) == {"old_tag": True, "phone": True, "ro_tag": False}
+    assert used({"include": "ro_tag"}) == {"old_tag": True, "phone": True, "ro_tag": True}
+    hass.data["bps"]["survey"] = types.SimpleNamespace(data={"settings": {"tracker": ""}})
+    assert used({}) == {"old_tag": True, "phone": True, "ro_tag": True}
     hass.data["bps"]["survey"] = types.SimpleNamespace(data={"settings": None, "runs": None})
     assert used({}) == {"old_tag": True, "phone": True, "ro_tag": True}
     hass.data["bps"]["survey"] = object()                                    # no data at all

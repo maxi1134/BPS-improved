@@ -8823,9 +8823,11 @@ document.addEventListener('DOMContentLoaded', async () => {
             && selectedFloorResult(calibInUseSource, fl.name) === "robot";
         const parts = [m.calibrated
             ? `Noise model fitted on ${m.pairs} receiver pairs from the calibration.`
-            : fromRobot
-                ? "The corrections in use on this floor came from the robot survey, which measures no receiver pairs, so a generic noise model is used. Auto calibration's pairs would make it wall-aware."
-                : "No receiver calibration yet, so a generic noise model is used. Run calibration above for wall-aware results."];
+            : m.pairs > 0
+                ? `The calibration has ${m.pairs} receiver pair${m.pairs > 1 ? "s" : ""}, too few to fit a noise model, so a generic one is used.`
+                : fromRobot
+                    ? "The corrections in use on this floor came from the robot survey, which measures no receiver pairs, so a generic noise model is used. Auto calibration's pairs would make it wall-aware."
+                    : "No receiver calibration yet, so a generic noise model is used. Run calibration above for wall-aware results."];
         const hist = plData.history || {};
         const secs = fl ? (typeof fl.tracked_s === "number" ? fl.tracked_s : (fl.tracked_h || 0) * 3600) : 0;
         if (secs > 0) {

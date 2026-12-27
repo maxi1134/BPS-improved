@@ -3340,17 +3340,15 @@ def _placement_exclude(raw):
 
 
 def _robot_survey_tags(hass):
-    """The trackers that ride the robot: the robot survey's tag, and the tags
-    its kept runs used. The placement map leaves them out unless ticked."""
+    """The tracker that rides the robot: the robot survey's tag (runs use the
+    saved one). The placement map leaves it, and its `_unfiltered` twin, out
+    unless ticked. Not the tags of older runs: a tag once taped to the robot
+    may be back on someone's keys."""
     manager = (hass.data.get(DOMAIN) or {}).get("survey")
     data = getattr(manager, "data", None)
-    if not isinstance(data, dict):
-        return set()
-    settings = data.get("settings")
-    tags = [settings.get("tracker") if isinstance(settings, dict) else None]
-    runs = data.get("runs")
-    tags += [r.get("tracker") for r in (runs if isinstance(runs, list) else []) if isinstance(r, dict)]
-    return {t for t in tags if isinstance(t, str) and t}
+    settings = data.get("settings") if isinstance(data, dict) else None
+    tag = settings.get("tracker") if isinstance(settings, dict) else None
+    return {tag} if isinstance(tag, str) and tag else set()
 
 
 class BPSPlacementAPI(HomeAssistantView):
