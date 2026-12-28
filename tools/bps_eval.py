@@ -1401,6 +1401,10 @@ def cmd_survey_plan(args):
     return 0
 
 
+# The longest update_interval BPS accepts (custom_components/bps/const.py).
+_MAX_UPDATE_INTERVAL_S = 10
+
+
 def _publish_spacing(base, token, tracker, budget_s=35.0, poll_s=0.5,
                      clock=time.monotonic, pause=time.sleep):
     """Seconds between BPS's positions for `tracker`, measured, or None.
@@ -1409,9 +1413,10 @@ def _publish_spacing(base, token, tracker, budget_s=35.0, poll_s=0.5,
     panel's robot survey makes them run every second while it records; a
     command-line survey can't ask for that, so it measures what it will get:
     the 'updated' stamps of three consecutive new positions, and the shorter
-    of the two gaps (a pass that missed the tag doesn't count against it).
-    None when that can't be told within budget_s: no positions coming in, an
-    older BPS without stamps, or BPS out of reach.
+    of the two gaps (one pass that missed the tag doesn't count against it).
+    When budget_s runs out after only two, their gap is the answer. None when
+    it can't be told: fewer than two new positions in budget_s, an older BPS
+    without stamps, or BPS out of reach.
     """
     seen = []                      # distinct 'updated' stamps, oldest first
     end = clock() + budget_s
@@ -1429,7 +1434,7 @@ def _publish_spacing(base, token, tracker, budget_s=35.0, poll_s=0.5,
             if len(seen) == 3:
                 return min(seen[1] - seen[0], seen[2] - seen[1])
         if clock() >= end:
-            return None
+            return seen[1] - seen[0] if len(seen) == 2 else None
         pause(poll_s)
 
 
@@ -1438,17 +1443,24 @@ def _dwell_problem(tracker, spacing, dwell, settle):
 
     Each stop counts the positions BPS publishes after its settle time and
     needs SURVEY_MIN_FIXES of them; with one every `spacing` seconds that
-    takes the settle plus SURVEY_MIN_FIXES + 1 spacings to be safe.
+    takes the settle plus SURVEY_MIN_FIXES + 1 spacings to be safe. The dwell
+    it suggests allows a second more per spacing and rounds up to 5 s, so the
+    next measurement's jitter doesn't refuse it again.
     """
     if spacing is None or spacing <= 1.5:
         return None
     need = settle + (SURVEY_MIN_FIXES + 1) * spacing
     if dwell >= need:
         return None
-    return (f"BPS updates '{tracker}' only every {spacing:.0f} s (its update_interval option), "
-            f"so a {dwell:g} s stop would hear too few positions after its {settle:g} s settle: "
-            "set update_interval to 1 while surveying (a survey run from the panel does that "
-            f"by itself), or use --dwell {math.ceil(need)} or more")
+    suggest = 5 * math.ceil((settle + (SURVEY_MIN_FIXES + 1) * (spacing + 1)) / 5)
+    why = (f"BPS published a position for '{tracker}' only every {spacing:.0f} s "
+           "(its update_interval option, or passes that didn't hear the tag), so a "
+           f"{dwell:g} s stop would hear too few positions after its {settle:g} s settle: "
+           f"use --dwell {suggest} or more")
+    if spacing <= _MAX_UPDATE_INTERVAL_S + 1:
+        why += (", or set update_interval to 1 while surveying (a survey run from the panel "
+                "does that by itself)")
+    return why
 
 
 def cmd_survey_drive(args):
@@ -1494,8 +1506,13 @@ def cmd_survey_drive(args):
                         "the part before _distance_to_ in its Bermuda sensors")
     else:
         print(f"Checking how often BPS updates {args.tracker}...")
-        slow = _dwell_problem(args.tracker, _publish_spacing(base, token, args.tracker),
-                              args.dwell, getattr(args, "settle", STOP_SETTLE_S))
+        spacing = _publish_spacing(base, token, args.tracker)
+        if spacing is None:
+            notes.append(f"couldn't tell how often BPS updates '{args.tracker}' (fewer than two new "
+                         "positions in 35 s, or BPS didn't say): if stops come back 'tag not heard', "
+                         "set update_interval to 1 or use a longer --dwell")
+        slow = _dwell_problem(args.tracker, spacing, args.dwell,
+                              getattr(args, "settle", STOP_SETTLE_S))
         if slow:
             problems.append(slow)
     # Receivers BPS can't hear the tag through: the run measures BPS without

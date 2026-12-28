@@ -94,6 +94,13 @@ def test_a_tag_that_stops_updating_runs_out_of_time(monkeypatch):
     assert 12.0 <= feed.now <= 12.5
 
 
+def test_two_positions_before_the_time_runs_out_are_an_answer(monkeypatch):
+    # The third would come at 40 s, past the 35 s budget: the one gap counts.
+    feed = _Feed([0.0, 20.5, 41.0])
+    assert _spacing(monkeypatch, feed) == pytest.approx(20.5)
+    assert 35.0 <= feed.now <= 35.5
+
+
 @pytest.mark.parametrize("spacing, dwell, refused", [
     (None, 45.0, False),     # couldn't tell: refuses nothing
     (1.0, 45.0, False),
@@ -111,10 +118,26 @@ def test_the_dwell_must_cover_the_settle_and_enough_positions(spacing, dwell, re
         assert "update_interval to 1" in problem and "--dwell" in problem
 
 
-def test_the_refusal_names_the_dwell_that_works():
-    problem = ev._dwell_problem("tag", 10.0, 60.0, 30.0)
-    assert "only every 10 s" in problem and "--dwell 70 or more" in problem
-    assert ev._dwell_problem("tag", 10.0, 70.0, 30.0) is None
+@pytest.mark.parametrize("spacing, suggested", [
+    (10.0, 75),      # 30 + 4 * (10 + 1) = 74, up to 75: a jittery next measurement can't refuse it
+    (10.24, 75),     # 30 + 4 * 11.24 = 74.96
+    (8.0, 70),       # 30 + 4 * 9 = 66
+    (17.0, 105),     # 30 + 4 * 18 = 102
+])
+def test_the_refusal_names_a_dwell_that_works(spacing, suggested):
+    problem = ev._dwell_problem("tag", spacing, 60.0, 30.0)
+    assert f"--dwell {suggested} or more" in problem
+    assert f"only every {spacing:.0f} s" in problem
+    assert "passes that didn't hear the tag" in problem
+    assert ev._dwell_problem("tag", spacing, float(suggested), 30.0) is None
+    assert ev._dwell_problem("tag", spacing * 1.025, float(suggested), 30.0) is None
+
+
+def test_gaps_no_interval_can_make_are_not_blamed_on_it():
+    # update_interval is 10 s at most: 17 s between positions means passes
+    # that didn't hear the tag, and update_interval 1 wouldn't help.
+    assert "update_interval to 1" in ev._dwell_problem("tag", 11.0, 60.0, 30.0)
+    assert "update_interval to 1" not in ev._dwell_problem("tag", 17.0, 60.0, 30.0)
 
 
 def _drive(tmp_path, monkeypatch, capsys, spacing, dwell=60.0):
@@ -133,7 +156,7 @@ def _drive(tmp_path, monkeypatch, capsys, spacing, dwell=60.0):
 def test_the_cli_refuses_a_dwell_too_short_for_the_interval(tmp_path, monkeypatch, capsys):
     rc, out, seen = _drive(tmp_path, monkeypatch, capsys, 10.0)
     assert rc == 1 and seen == ["tag"]
-    assert "Not driving:" in out and "--dwell 70 or more" in out, out
+    assert "Not driving:" in out and "--dwell 75 or more" in out, out
     assert "Type yes" not in out
 
 
@@ -146,4 +169,10 @@ def test_the_cli_drives_on_at_one_second(tmp_path, monkeypatch, capsys):
 
 def test_the_cli_drives_on_with_a_long_enough_dwell(tmp_path, monkeypatch, capsys):
     rc, out, _seen = _drive(tmp_path, monkeypatch, capsys, 10.0, dwell=90.0)
+    assert "Not driving:" not in out and "About to drive" in out, out
+
+
+def test_the_cli_says_when_it_could_not_tell(tmp_path, monkeypatch, capsys):
+    rc, out, _seen = _drive(tmp_path, monkeypatch, capsys, None)
+    assert "note: couldn't tell how often BPS updates 'tag'" in out, out
     assert "Not driving:" not in out and "About to drive" in out, out
