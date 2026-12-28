@@ -1401,6 +1401,56 @@ def cmd_survey_plan(args):
     return 0
 
 
+def _publish_spacing(base, token, tracker, budget_s=35.0, poll_s=0.5,
+                     clock=time.monotonic, pause=time.sleep):
+    """Seconds between BPS's positions for `tracker`, measured, or None.
+
+    BPS runs its tracking passes every update_interval seconds (1 to 10). The
+    panel's robot survey makes them run every second while it records; a
+    command-line survey can't ask for that, so it measures what it will get:
+    the 'updated' stamps of three consecutive new positions, and the shorter
+    of the two gaps (a pass that missed the tag doesn't count against it).
+    None when that can't be told within budget_s: no positions coming in, an
+    older BPS without stamps, or BPS out of reach.
+    """
+    seen = []                      # distinct 'updated' stamps, oldest first
+    end = clock() + budget_s
+    while True:
+        try:
+            rows = _get(base + "/api/bps/cords", token) or []
+        except Exception:  # noqa: BLE001 - a check that can't run refuses nothing
+            return None
+        upd = next((row.get("updated") for row in rows
+                    if isinstance(row, dict) and row.get("ent") == tracker), None)
+        if isinstance(upd, bool) or not isinstance(upd, (int, float)):
+            return None
+        if not seen or upd != seen[-1]:
+            seen.append(float(upd))
+            if len(seen) == 3:
+                return min(seen[1] - seen[0], seen[2] - seen[1])
+        if clock() >= end:
+            return None
+        pause(poll_s)
+
+
+def _dwell_problem(tracker, spacing, dwell, settle):
+    """Why the run can't go with this dwell, or None.
+
+    Each stop counts the positions BPS publishes after its settle time and
+    needs SURVEY_MIN_FIXES of them; with one every `spacing` seconds that
+    takes the settle plus SURVEY_MIN_FIXES + 1 spacings to be safe.
+    """
+    if spacing is None or spacing <= 1.5:
+        return None
+    need = settle + (SURVEY_MIN_FIXES + 1) * spacing
+    if dwell >= need:
+        return None
+    return (f"BPS updates '{tracker}' only every {spacing:.0f} s (its update_interval option), "
+            f"so a {dwell:g} s stop would hear too few positions after its {settle:g} s settle: "
+            "set update_interval to 1 while surveying (a survey run from the panel does that "
+            f"by itself), or use --dwell {math.ceil(need)} or more")
+
+
 def cmd_survey_drive(args):
     token = _token(args)
     if not token:
@@ -1442,6 +1492,12 @@ def cmd_survey_drive(args):
         problems.append(f"BPS has no position for '{args.tracker}' (it has: "
                         f"{', '.join(sorted(t for t in live if t)) or 'none'}); the tracker id is "
                         "the part before _distance_to_ in its Bermuda sensors")
+    else:
+        print(f"Checking how often BPS updates {args.tracker}...")
+        slow = _dwell_problem(args.tracker, _publish_spacing(base, token, args.tracker),
+                              args.dwell, getattr(args, "settle", STOP_SETTLE_S))
+        if slow:
+            problems.append(slow)
     # Receivers BPS can't hear the tag through: the run measures BPS without
     # them. Not a refusal (that is how BPS tracks the tag today).
     try:

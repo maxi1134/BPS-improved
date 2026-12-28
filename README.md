@@ -80,7 +80,10 @@ options by their keys:
   trackers or receivers, a slower cadence (e.g. 3–5 s) lowers the load on Home
   Assistant. Positions then follow more slowly, and so do floor changes: a new
   floor has to lead for about five passes before BPS switches, so at 5 s a floor
-  change takes about 25 s.
+  change takes about 25 s. While a robot survey runs from the panel (or the
+  `bps.start_survey` action), BPS tracks every second whatever this says. A
+  command-line survey (`bps_eval.py survey drive`) can't ask for that: it
+  checks how often BPS updates the tag and refuses a dwell too short for it.
 
 ### SciPy dependency
 

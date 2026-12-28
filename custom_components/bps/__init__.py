@@ -519,7 +519,7 @@ def _jump_weight(r, prev_r, min_wr):
     return 1.0 / (1.0 + ((rel - 1.0) / RADIUS_JUMP_TOL) ** 2)
 
 
-def _kalman_position_update(entity, floor_name, meas, scale, bounds):
+def _kalman_position_update(entity, floor_name, meas, scale, bounds, now=None):
     """Constant-velocity Kalman filter on the trilaterated pixel position.
 
     ``meas`` is the newest ``(x, y)`` fix in this floor's pixel space. Noise is
@@ -531,12 +531,15 @@ def _kalman_position_update(entity, floor_name, meas, scale, bounds):
     was out of range, so its velocity is meaningless). Returns the filtered
     ``(x, y)`` clipped to ``bounds``; the raw fix is what feeds the filter, so the
     estimate is never biased by zone snapping applied downstream.
+
+    ``now`` is the time the fix's readings were read (update_receiver_radii
+    stamps it); without one, the time of this call.
     """
     s = scale if isinstance(scale, (int, float)) and scale > 0 else 1.0
     r_var = (KF_MEAS_NOISE_M * s) ** 2          # measurement variance (px^2)
     a_var = (KF_ACCEL_NOISE_MS2 * s) ** 2       # accel variance (px^2/s^4)
     zx, zy = float(meas[0]), float(meas[1])
-    now = time.time()
+    now = time.time() if now is None else now
     st = _kf_position_state.get(entity)
 
     def _clip(px, py):
@@ -1353,9 +1356,16 @@ async def update_receiver_radii(hass, eids):
             else:
                 #_LOGGER.info(f"Entity had no value: {receiver['entity_id']}")
                 pass
+    # One clock per tracker per pass: the time these readings were read is
+    # both the survey capture's time and the Kalman's (process_entities hands
+    # it on through the plan). The pass's executor job sits between reading
+    # and publishing, so a clock read at publish time would step the filter
+    # by a different dt than a replay of the capture does.
+    now = time.time()
+    eids["t"] = now
     if capture is not None:
         try:
-            capture({"t": time.time(), "trim": tracker_factor, "h": tracker_h,
+            capture({"t": now, "trim": tracker_factor, "h": tracker_h,
                      "max_age": max_age, "readings": captured, "layout": eids.get("source"),
                      "via": linked})
         except Exception as e:  # noqa: BLE001 - a survey recording must never break tracking
@@ -1642,7 +1652,7 @@ async def _publish_trilateration(hass, new_global_data, plan, fits):
         # the zone snapping applied below); the filtered output is clipped to the
         # floor bounds inside the helper.
         avg_x, avg_y = _kalman_position_update(
-            entity, lowest_floor_name, tricords, scale, floor_bounds
+            entity, lowest_floor_name, tricords, scale, floor_bounds, now=plan.get("t")
         )
 
         # A fix outside every zone is physically implausible (BLE noise pushed
@@ -1829,7 +1839,9 @@ async def process_entities(hass, new_global_data):
     for index, eids in enumerate(new_global_data):
         try:
             await update_receiver_radii(hass, eids)
-            plans.append((index, _plan_floor_solves(new_global_data, eids["entity"])))
+            plan = _plan_floor_solves(new_global_data, eids["entity"])
+            plan["t"] = eids.get("t")  # when its readings were read (update_receiver_radii)
+            plans.append((index, plan))
         except Exception as err:
             errors[index] = err
         await _let_loop_in()  # let the rest of Home Assistant in between trackers

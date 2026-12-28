@@ -9,6 +9,7 @@ mhoogenbosch's PR #133.
 """
 import asyncio
 import importlib
+import logging
 import sys
 import threading
 import types
@@ -633,7 +634,7 @@ def test_yaml_style_config_reads_the_entry(hass):
     assert bps._configured_update_interval(hass, {}) == DEFAULT_UPDATE_INTERVAL
 
 
-def test_setup_hands_the_interval_to_the_tracking_loop(hass, monkeypatch, tmp_path):
+def test_setup_hands_the_interval_to_the_tracking_loop(hass, monkeypatch, tmp_path, caplog):
     # The interval is the module global the loop sleeps on. Setting it inside
     # async_setup's nested initialize_bps would only bind a local there.
     monkeypatch.setattr(bps, "secToUpdate", 1)
@@ -642,7 +643,8 @@ def test_setup_hands_the_interval_to_the_tracking_loop(hass, monkeypatch, tmp_pa
         return None
 
     for name in ("migrate_legacy", "load_bps_data", "restore_position_history",
-                 "async_restore_calibration_state", "async_start_auto_if_enabled"):
+                 "async_restore_calibration_state", "async_start_auto_if_enabled",
+                 "async_setup_survey"):
         monkeypatch.setattr(bps, name, nothing)
     created = []
 
@@ -657,6 +659,9 @@ def test_setup_hands_the_interval_to_the_tracking_loop(hass, monkeypatch, tmp_pa
                                      async_listen=lambda *a, **k: (lambda: None))
     hass.data["bps_views_registered"] = True
     entry = types.SimpleNamespace(options={OPTION_UPDATE_INTERVAL: 5, "show_sidebar_panel": False})
-    assert asyncio.run(bps.async_setup(hass, entry)) is True
+    with caplog.at_level(logging.ERROR, logger="bps"):
+        assert asyncio.run(bps.async_setup(hass, entry)) is True
+    # A setup step failing quietly (it is caught and logged) must not pass.
+    assert not caplog.records, [r.getMessage() for r in caplog.records]
     assert created == ["update_tracked_entities"]
     assert bps.secToUpdate == 5
