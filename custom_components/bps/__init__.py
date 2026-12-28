@@ -695,7 +695,9 @@ async def update_tracked_entities(hass):
         except Exception as e:
             _LOGGER.info(f"Error executing Jinja code: {e}")
 
-        await asyncio.sleep(secToUpdate)  # Run every X seconds, set timer in global variables
+        # Every X seconds (the update_interval option), but every second while
+        # a robot survey records its tag: see _tracking_interval.
+        await asyncio.sleep(_tracking_interval(hass))
 
 
 def _clone_layout_for_entity(layout):
@@ -1227,6 +1229,22 @@ def _survey_capture(hass, entity):
     bucket = bucket.get(DOMAIN) if isinstance(bucket, dict) else None
     captures = bucket.get(SURVEY_CAPTURE_KEY) if isinstance(bucket, dict) else None
     return captures.get(entity) if isinstance(captures, dict) else None
+
+
+def _tracking_interval(hass):
+    """Seconds until the next tracking pass.
+
+    The update_interval option, except while a robot survey records a tag
+    (it has a capture hook): then every second, as the survey was built for.
+    Each stop counts the fixes it hears after its settle time and wants a few,
+    so at 10 s some stops would fail as "tag not heard" for want of passes.
+    """
+    bucket = getattr(hass, "data", None)
+    bucket = bucket.get(DOMAIN) if isinstance(bucket, dict) else None
+    captures = bucket.get(SURVEY_CAPTURE_KEY) if isinstance(bucket, dict) else None
+    if isinstance(captures, dict) and captures:
+        return min(secToUpdate, 1)
+    return secToUpdate
 
 
 async def update_receiver_radii(hass, eids):
