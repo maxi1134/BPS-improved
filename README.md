@@ -69,6 +69,19 @@ Install this fork through HACS as a custom repository:
 Configure which Bluetooth devices to track through Bermuda, exactly as in the
 upstream docs.
 
+### Options
+
+**Settings → Devices & Services → BPS → Configure**. The form shows the
+options by their keys:
+
+- `show_sidebar_panel`: register the BPS panel in the sidebar.
+- `update_interval` (seconds, 1–10, default 1): how often every tracker is
+  re-solved. The default keeps the historical once-a-second cadence. With many
+  trackers or receivers, a slower cadence (e.g. 3–5 s) lowers the load on Home
+  Assistant. Positions then follow more slowly, and so do floor changes: a new
+  floor has to lead for about five passes before BPS switches, so at 5 s a floor
+  change takes about 25 s.
+
 ### SciPy dependency
 
 This integration depends on SciPy, which requires native binary support.
