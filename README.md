@@ -71,8 +71,8 @@ upstream docs.
 
 ### Options
 
-**Settings → Devices & Services → BPS → Configure**. The form shows the
-options by their keys:
+**Settings → Devices & Services → BLE Positioning System → Configure**. The
+form shows the options by their keys:
 
 - `show_sidebar_panel`: register the BPS panel in the sidebar.
 - `update_interval` (seconds, 1–10, default 1): how often every tracker is
@@ -1110,15 +1110,19 @@ an hour of day at least.
 
 Inside the window it looks every 15 minutes, and starts once the robot is on
 its dock with enough charge and no error: every check **Start survey** makes.
-It starts once per window at most. When something says no (the robot is out
-cleaning, say), it tries again at the next look, and the card shows what
+**Ignore the dock error** only counts for the panel's own Start, though: a run
+nobody watches never skips a dock error. If your dock nags about something
+harmless (mine says `water_empty`), sort it out first, or every look is
+refused. It starts once per window at most. When something says no (the robot
+is out cleaning, say), it tries again at the next look, and the card shows what
 stopped it. It never starts while a run is on, and never right as Home
 Assistant starts.
 
 If a run has already driven the plan, BPS plans again first, with the
 [new spots](#4-plan-the-spots) planner and the last plan's settings (spacing,
 per room, edge margin; the planner's defaults until you've planned once in
-2.8.0). That way every run adds places the calibration hasn't seen. Like
+2.8.0). That way each run adds places the calibration hasn't seen, until the
+rooms run out of new space. Like
 every plan, it keeps a metre clear of the [places you left out](#4-plan-the-spots),
 the ones you left out before 2.8.0 too. It only plans with the robot on its
 dock, once it has read where the dock is, so a robot out cleaning (or a
