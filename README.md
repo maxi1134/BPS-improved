@@ -1121,8 +1121,8 @@ Assistant starts.
 If a run has already driven the plan, BPS plans again first, with the
 [new spots](#4-plan-the-spots) planner and the last plan's settings (spacing,
 per room, edge margin; the planner's defaults until you've planned once in
-2.8.0). That way each run adds places the calibration hasn't seen, until the
-rooms run out of new space. Like
+2.8.0). That way each run adds places the runs in the list haven't stood at,
+until the rooms run out of new space. Like
 every plan, it keeps a metre clear of the [places you left out](#4-plan-the-spots),
 the ones you left out before 2.8.0 too. It only plans with the robot on its
 dock, once it has read where the dock is, so a robot out cleaning (or a
