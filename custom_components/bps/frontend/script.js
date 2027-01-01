@@ -364,6 +364,77 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     }
 
+    // A modal with one text input. Resolves to the text entered, or to
+    // undefined on cancel/Esc. check(text) returns "" or why it can't be
+    // taken: shown under the box, and the modal stays open. Used to rename
+    // a floor.
+    function bpsPromptText(message, opts = {}) {
+        const { initial = "", confirmText = "Save", maxLength = 0, check = () => "" } = opts;
+        return new Promise(resolve => {
+            const overlay = document.createElement("div");
+            overlay.className = "bps-modal-overlay";
+            const dialog = document.createElement("div");
+            dialog.className = "bps-modal";
+            const msg = document.createElement("div");
+            msg.className = "bps-modal-msg";
+            msg.textContent = message;
+            const input = document.createElement("input");
+            input.type = "text";
+            input.className = "bps-modal-input";
+            if (maxLength) input.maxLength = maxLength;
+            input.value = String(initial);
+            const why = document.createElement("div");
+            why.className = "bps-modal-why";
+            why.setAttribute("role", "alert");
+            const row = document.createElement("div");
+            row.className = "bps-modal-actions";
+            const cancelBtn = document.createElement("button");
+            cancelBtn.type = "button";
+            cancelBtn.className = "bps-btn bps-btn-outline";
+            cancelBtn.textContent = "Cancel";
+            const okBtn = document.createElement("button");
+            okBtn.type = "button";
+            okBtn.className = "bps-btn bps-btn-primary";
+            okBtn.textContent = confirmText;
+            row.appendChild(cancelBtn);
+            row.appendChild(okBtn);
+            dialog.appendChild(msg);
+            dialog.appendChild(input);
+            dialog.appendChild(why);
+            dialog.appendChild(row);
+            overlay.appendChild(dialog);
+            document.body.appendChild(overlay);
+            const openedAt = Date.now();
+            const close = (val) => {
+                overlay.remove();
+                document.removeEventListener("keydown", onKey);
+                resolve(val);
+            };
+            const commit = () => {
+                const problem = check(input.value);
+                if (problem) {
+                    why.textContent = problem;
+                    input.focus();
+                    return;                                 // keep the modal open
+                }
+                close(input.value);
+            };
+            input.addEventListener("input", () => { why.textContent = ""; });
+            cancelBtn.addEventListener("click", () => close(undefined));
+            okBtn.addEventListener("click", commit);
+            overlay.addEventListener("click", (e) => {
+                if (e.target === overlay && Date.now() - openedAt > 300) close(undefined);
+            });
+            function onKey(e) {
+                if (e.key === "Escape") close(undefined);
+                else if (e.key === "Enter" && document.activeElement !== cancelBtn) { e.preventDefault(); commit(); }
+            }
+            document.addEventListener("keydown", onKey);
+            input.focus();
+            input.select();
+        });
+    }
+
     // A modal with one numeric input. Resolves to the entered number, to null
     // when the value is cleared (empty Save), or to undefined on cancel/Esc.
     // Used for the receiver mount height.
@@ -2049,7 +2120,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             parts.push("select a floor to draw the trail");
         } else {
             if (floorName && !sameFloorName(floorName, SelMapName)) {
-                parts.push(`on ${floorName} — not this floor`);
+                // "\u0000...": a floor deleted since (floorEditRenameLocal).
+                parts.push(`on ${floorName.startsWith("\u0000") ? "a deleted floor" : floorName} — not this floor`);
             }
             if (!(currentFloor() || {}).scale) {
                 parts.push("this floor has no scale set, so the trail can't be drawn");
@@ -2702,7 +2774,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         
             if (!response.ok) {
                 console.error("Failed to fetch BPS data:", response.statusText); // Handle error status
-                return;
+                return false;
             }
         
             const data = await response.json();
@@ -2740,9 +2812,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                 option.textContent = ent;
                 entSelector.appendChild(option);
             });
+            return true;
 
             } catch (error) {
                 console.error("Error fetching BPS data:", error); // Handle possible error during fetch-call
+                return false;
             }
         }
 
@@ -3034,6 +3108,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     
     // Check if the image is loaded in the canvas
     function checkCanvasImage() {
+        // An edit on top of a picture not kept yet: Keep or Cancel first.
+        if (floorPicturePreview) {
+            bpsToast("Keep or cancel the new picture first.");
+            return false;
+        }
+        // Once it's there, the floor is opened again with it, which would
+        // cut off a tool started meanwhile.
+        if (floorPictureSaving) {
+            bpsToast("The new picture is still on its way.");
+            return false;
+        }
+        if (floorRenaming) {
+            bpsToast("The floor is being renamed.");
+            return false;
+        }
         if (canvas.width === 0 || canvas.height === 0) {
             bpsToast("Please load a floorplan first.");
             return false;
@@ -3341,6 +3430,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     clearCanvasButton.addEventListener('click', () => {
         if (!checkCanvasImage()) return;
+        cancelFloorPicture(false);
         floorImageSeq++; // a floor still downloading must not come back
         removeListeners();
         drawAreaButton.remove();
@@ -3374,6 +3464,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         // (Clear Canvas doesn't route through drawElements, which would re-scope it).
         const linking = document.getElementById("scannerlinking");
         if (linking) linking.innerHTML = "";
+        floorEditUpdate();
     });
 
     function clearCanvas(){
@@ -4444,7 +4535,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         const hit = hitReceiverAt(pos);
         // Receivers never move on the Robot survey tab: its Move switch is
         // on the hidden Map tab, and a drag there would be an edit nobody sees.
-        if (moveToggle.checked && !pollTrackActive && hit && !surveyTabShown()) {
+        if (moveToggle.checked && !pollTrackActive && hit && !surveyTabShown() && !floorPicturePreview
+            && !floorRenaming && !floorPictureSaving) {
             // Grab offset: the receiver moves with the cursor instead of
             // teleporting its center onto it.
             dragReceiverRef = hit;
@@ -5615,6 +5707,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // Display selected map
     async function selectExistingMap(value) {
+        cancelFloorPicture(false);   // a new picture on show goes with the floor it was for
         const seq = ++floorImageSeq;
         // Abandon any in-progress draw/edit so its handlers and half-built
         // polygon can't bleed onto the newly-selected floor.
@@ -5633,6 +5726,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         mapname.value = removeExtension(value);
         SelMapName = mapname.value;
         new_floor = false;
+        floorEditUpdate();
         const src = await fetchFloorImage(value);
         if (seq !== floorImageSeq) {
             // A newer pick, an upload or Clear Canvas came in meanwhile.
@@ -5667,6 +5761,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         // A new image switches floors: drop any open adjust preview so its
         // (previous-floor) ghost/bar can't linger or apply onto the new floor.
         cancelAdjust();
+        cancelFloorPicture(false);
 
         // A new image invalidates any running tracking session (it iterates
         // the selected floor's receivers, which are about to change).
@@ -5694,6 +5789,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         };
         reader.readAsDataURL(file);
         new_floor = true;
+        floorEditUpdate();
     });
 
     // isCurrent: false once the picture was cleared or replaced while it
@@ -5821,7 +5917,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             tmpfinalcords = finalcords;
             saveButton.remove();
             bpsToast('Saved successfully!');
-            getSavedMaps();
+            // A new floor's picture is in the list once this is back: it's a
+            // saved floor then, with Rename… and Change picture….
+            getSavedMaps().then(floorEditUpdate);
             // Placements changed: re-render the calibration report so its
             // missing-receiver block reconciles against the new data now
             // (the idle-state poll never fires on its own), and refresh the
@@ -5830,6 +5928,402 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (!scannerLinkingLoading) loadScannerLinking();
         }
     });
+
+    // =================================================================
+    // Edit a saved floor: rename it, change its picture (issue #134)
+    // =================================================================
+    // A floor has no id: its name keys its picture, its calibration, the
+    // robot survey and the history. So once a floor is saved its name box is
+    // read-only (typing there used to fork an empty copy of the floor on the
+    // next edit), and Rename… moves everything on the server in one go.
+    const floorEditRow = document.getElementById('floorEditRow');
+    const floorRenameBtn = document.getElementById('floorRename');
+    const floorPictureBtn = document.getElementById('floorPicture');
+    const floorPictureFile = document.getElementById('floorPictureFile');
+    let floorPicturePreview = null;   // {file, url, floor, w, h} while a new picture is shown
+    let floorRenaming = false;
+    let floorPictureSaving = false;   // a kept picture on its way to the server
+    const floorMapPanel = document.querySelector('[data-tabpanel="map"]');
+
+    // While a rename is on its way nothing on the map tab can be touched: an
+    // edit made meanwhile would be dropped when the renamed layout is read
+    // back (and a Save of it would write the old name back).
+    function floorRenamingSet(on) {
+        floorRenaming = on;
+        if (floorMapPanel) {
+            floorMapPanel.inert = on;
+            if (on) floorMapPanel.setAttribute('aria-busy', 'true');
+            else floorMapPanel.removeAttribute('aria-busy');
+        }
+        floorEditUpdate();
+    }
+
+    // The open floor's saved picture (its file in the floor list), or "".
+    function savedFloorFile(name) {
+        if (!name) return "";
+        return Array.from(mapSelector.options).map(o => o.value)
+            .find(v => v && sameFloorName(removeExtension(v), name)) || "";
+    }
+
+    // The buttons show for a saved floor only, and the name box is read-only then.
+    function floorEditUpdate() {
+        const saved = !!SelMapName && !new_floor && !!savedFloorFile(SelMapName)
+            && (finalcords.floor || []).some(f => sameFloorName(f.name, SelMapName));
+        floorEditRow.style.display = saved ? "" : "none";
+        mapname.readOnly = saved;
+        mapname.title = saved ? "Use Rename… to change a saved floor's name" : "";
+        floorRenameBtn.disabled = floorPictureBtn.disabled = !!floorPicturePreview || floorRenaming;
+    }
+
+    // Why the floor can't be renamed or get a new picture just now, or "".
+    // Unsaved edits would be lost by the reload after a rename, or saved
+    // later under the old name.
+    function floorEditBlocked() {
+        if (saveInFlight) return "A save is still on its way. Try again in a moment.";
+        if (saveButton.isConnected) return "Save Floor Plan first (or reload the page to drop the changes).";
+        if (adjustPreview) return "Apply or cancel Adjust first.";
+        if (floorPicturePreview) return "Keep or cancel the new picture first.";
+        if (floorPictureSaving) return "The new picture is still on its way.";
+        if (floorRenaming) return "The floor is being renamed.";
+        return "";
+    }
+
+    // The server checks the same (floor_edit.validate_name); this says it in the dialog.
+    function floorRenameProblem(name, current, floors) {
+        const clean = String(name || "").trim();
+        if (!clean) return "Give the floor a name.";
+        if (clean.length > 60) return "Keep the name to 60 characters or fewer.";
+        if (/[\\/:*?"<>|\u0000-\u001f\u007f]/.test(clean) || clean.startsWith(".") || clean.endsWith(".")) {
+            return 'A floor name can\'t contain / \\ : * ? " < > |, a line break, or start or end with a dot.';
+        }
+        if (clean === current) return "That is already the floor's name.";
+        const clash = (floors || []).find(f => sameFloorName(f.name, clean) && !sameFloorName(f.name, current));
+        if (clash) return `There is already a floor named "${clash.name}".`;
+        return "";
+    }
+
+    floorRenameBtn.addEventListener('click', async () => {
+        const blocked = floorEditBlocked();
+        if (blocked) { bpsToast(blocked); return; }
+        // The layout's spelling (the open floor's is its picture's file name).
+        const floorObj = (finalcords.floor || []).find(f => sameFloorName(f.name, SelMapName));
+        const old = floorObj ? floorObj.name : SelMapName;
+        const name = await bpsPromptText(
+            `Rename "${old}" to:\n\nIts picture, receivers, zones, calibration, robot survey and history `
+            + "come along. Outside BPS, update what names it yourself: a map card's floor: or map_file: "
+            + "option, and automations that check a tracker's floor sensor (it reads the new name from now on).",
+            { initial: old, confirmText: "Rename", maxLength: 60,
+              check: text => floorRenameProblem(text, old, finalcords.floor) });
+        if (name === undefined) return;
+        // Something may have changed while the dialog was open.
+        const again = floorEditBlocked() || (sameFloorName(SelMapName, old) ? "" : "Another floor is open now.");
+        if (again) { bpsToast(again); return; }
+        const asked = name.trim();
+        floorRenamingSet(true);
+        // Each trace's newest point now: a point under the new name from
+        // after this is the renamed floor's (no tracker can be on a floor the
+        // layout doesn't have).
+        const traceMarks = new Map();
+        tracePointsByDevice.forEach((points, ent) => traceMarks.set(ent, points[points.length - 1]));
+        let res, data;
+        // The map tab stays inert until the renamed layout is read back: an
+        // edit made before then would be dropped by the read.
+        try {
+            try {
+                res = await bpsFetch('/api/bps/rename_floor', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ old, new: asked }),
+                });
+                data = await res.json().catch(() => ({}));
+            } catch (e) {
+                console.error("Rename floor:", e);
+                res = null;     // no answer
+            }
+            if (res && res.ok) {
+                // The open floor is renamed here as on the server, so even a read
+                // back that fails leaves nothing that would write the old name back.
+                floorEditRenameLocal(old, data.name, data.renames, traceMarks);
+                const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+                if (!await floorEditReload(SelMapName, true)) {
+                    bpsToast(`Renamed to "${data.name}", but the panel couldn't read it back. Reload the page `
+                        + "before changing anything.");
+                    return;
+                }
+                bpsToast(`Renamed to "${data.name}".` + (warnings.length
+                    ? ` Its ${warnings.join(", ")} kept the old name: the Home Assistant log says why.` : ""));
+                return;
+            }
+            if (res && res.status < 500) {
+                bpsToast(bpsDenied(res) ? BPS_DENIED_TEXT : (data.error || "Could not rename the floor."));
+                return;
+            }
+            // No answer, or a proxy's (502, 504): it may have gone through. Read
+            // the floors again, so this page never saves the old name back.
+            const reread = await floorEditReread();
+            const floors = finalcords.floor || [];
+            // Whether it went through, from the layout read back alone (the
+            // list may have failed): the asked name there and the old one gone
+            // (spelled exactly, for a change of case only).
+            const caseOnly = sameFloorName(old, asked);
+            const now = floors.find(f => caseOnly ? f.name === asked : sameFloorName(f.name, asked));
+            const oldThere = floors.some(f => caseOnly ? f.name === old : sameFloorName(f.name, old));
+            if (reread.layout && now && !oldThere) {
+                // It did: the open floor follows, as when the answer comes.
+                floorEditRenameLocal(old, now.name, undefined, traceMarks);
+                await floorEditReload(SelMapName, false);
+                pollCalibration();
+                if (!scannerLinkingLoading) loadScannerLinking();
+                bpsToast(reread.list ? `Renamed to "${now.name}".`
+                    : `Renamed to "${now.name}", but the panel couldn't read the floor list back. Reload the page `
+                      + "before changing anything.");
+                return;
+            }
+            bpsToast(!(reread.layout && reread.list)
+                ? "No answer from Home Assistant. Reload the page before changing anything."
+                : res ? (data.error || "Could not rename the floor.")
+                : "No answer from Home Assistant: the floor list is read again. If the floor looks wrong, "
+                  + "reload the page.");
+        } finally {
+            floorRenamingSet(false);
+        }
+    });
+
+    // What this page keeps by floor name itself: its copy of the layout (and
+    // the rename count the server gave it), the open floor, the session's
+    // trace and the history trail already loaded.
+    // traceMarks {device: its newest trace point when the rename started}:
+    // only points up to it can be a deleted floor's. Without it, all can.
+    function floorEditRenameLocal(old, name, renames, traceMarks) {
+        (finalcords.floor || []).forEach(f => { if (sameFloorName(f.name, old)) f.name = name; });
+        // Only the count one up from this page's: a higher one takes in
+        // renames made elsewhere that this copy doesn't have, and a Save
+        // from it must go on being refused until it's read back.
+        if (Number.isInteger(renames) && renames === (Number(finalcords.floor_renames) || 0) + 1) {
+            finalcords.floor_renames = renames;
+        }
+        if (sameFloorName(SelMapName, old)) {
+            SelMapName = name;
+            mapname.value = name;
+        }
+        // What was under the new name before was a floor deleted since (the
+        // server drops its points): never drawn on the renamed floor.
+        const leftover = n => !sameFloorName(old, name) && sameFloorName(n, name);
+        const retired = "\u0000retired";
+        tracePointsByDevice.forEach((points, ent) => {
+            const last = traceMarks ? points.lastIndexOf(traceMarks.get(ent)) : points.length - 1;
+            points.forEach((p, i) => {
+                if (!p.floor) return;
+                if (i <= last && leftover(p.floor)) p.floor = retired;
+                else if (sameFloorName(p.floor, old)) p.floor = name;
+            });
+        });
+        const floors = historyState.data && historyState.data.floors;
+        if (Array.isArray(floors)) {
+            floors.forEach((f, i) => {
+                if (leftover(f)) floors[i] = retired;
+                else if (sameFloorName(f, old)) floors[i] = name;
+            });
+            // That hides the renamed floor's own points loaded while the
+            // rename ran too: the window is read again from the server, which
+            // tells them apart by time.
+            if (!sameFloorName(old, name)) {
+                Promise.resolve().then(historyLoad).catch(e => console.error("History after a rename:", e));
+            }
+        }
+    }
+
+    // The floor list again (and the layout, after a rename), then the floor
+    // under its name, with a fresh download of its picture. False when the
+    // layout couldn't be read back. The picture isn't waited for: its
+    // download can be overtaken by another pick, and never end.
+    async function floorEditReload(name, layoutToo) {
+        const ok = layoutToo ? await fetchBPSData() : true;
+        const listed = await getSavedMaps().catch(e => { console.error("Floor list:", e); return false; });
+        try { plForgetImages(); } catch (e) { /* the placement card isn't set up yet */ }
+        const file = savedFloorFile(name);
+        if (file) {
+            mapSelector.value = file;
+            selectExistingMap(file).catch(e => console.error("Floor edit: reopening the floor:", e));
+        }
+        if (layoutToo) {
+            pollCalibration();
+            if (!scannerLinkingLoading) loadScannerLinking();
+        }
+        floorEditUpdate();
+        return ok !== false && listed !== false;
+    }
+
+    // The layout and the floor list again, after a rename whose answer
+    // never came (or came from a proxy): {layout, list}, each true when read.
+    async function floorEditReread() {
+        const read = { layout: false, list: false };
+        try {
+            read.layout = (await fetchBPSData()) !== false;
+            read.list = (await getSavedMaps()) !== false;
+        } catch (e) {
+            console.error("Floor edit: reading the floors again:", e);
+        } finally {
+            floorEditUpdate();
+        }
+        return read;
+    }
+
+    floorPictureBtn.addEventListener('click', () => {
+        const blocked = floorEditBlocked();
+        if (blocked) { bpsToast(blocked); return; }
+        floorPictureFile.value = "";
+        floorPictureFile.click();
+    });
+
+    floorPictureFile.addEventListener('change', () => {
+        const file = floorPictureFile.files && floorPictureFile.files[0];
+        if (!file || !SelMapName) return;
+        const blocked = floorEditBlocked();
+        if (blocked) { bpsToast(blocked); return; }
+        const floor = SelMapName;
+        const seqAtPick = floorImageSeq;
+        const was = { w: img.naturalWidth, h: img.naturalHeight };
+        const url = URL.createObjectURL(file);
+        const probe = new Image();
+        probe.onload = () => {
+            // Another floor (or picture) came in while this one decoded.
+            if (seqAtPick !== floorImageSeq || !sameFloorName(SelMapName, floor) || floorPicturePreview) {
+                URL.revokeObjectURL(url);
+                return;
+            }
+            if (!probe.naturalWidth || !probe.naturalHeight) {
+                URL.revokeObjectURL(url);
+                bpsToast("That picture has no size the browser can read.");
+                return;
+            }
+            const seq = ++floorImageSeq;
+            floorPicturePreview = { file, url, floor, w: probe.naturalWidth, h: probe.naturalHeight };
+            removeListeners();
+            buttonreset();
+            showFloorImage(url, false);
+            const current = () => seq === floorImageSeq && !!floorPicturePreview;
+            setupCanvasWithImage(img, canvas, current).then(() => {
+                if (!current()) return;
+                drawElements();
+                showFloorPictureBar(was);
+            });
+            floorEditUpdate();
+        };
+        probe.onerror = () => {
+            URL.revokeObjectURL(url);
+            bpsToast("That file isn't a picture the browser can show.");
+        };
+        probe.src = url;
+    });
+
+    // "" when the new picture has the old one's shape, else what to look for.
+    function floorPictureAspectNote(was, now) {
+        if (!was.w || !was.h || !now.w || !now.h) return "";
+        const a = was.h / was.w, b = now.h / now.w;
+        if (Math.abs(a - b) / a <= 0.01) return "";
+        return ` Its shape isn't the old one's (${was.w}×${was.h} before, ${now.w}×${now.h} now): `
+            + "the receivers and zones keep their place from its top-left corner, so check they still "
+            + "sit where they should, and move them if not.";
+    }
+
+    // ✓ Keep / ✕ Cancel where the layout tools put theirs, and what the new
+    // picture changes in the strip above the map.
+    function showFloorPictureBar(was) {
+        hideFloorPictureBar();
+        const p = floorPicturePreview;
+        const actions = document.createElement('div');
+        actions.id = 'bpsPictureActions';
+        actions.className = 'bps-adjust-actions bps-picture-actions';
+        actions.innerHTML = `
+            <button type="button" id="bpsPictureKeep">✓ Keep this picture</button>
+            <button type="button" id="bpsPictureCancel">✕ Cancel</button>
+        `;
+        (document.querySelector('.bps-canvas-wrap') || document.body).appendChild(actions);
+        actions.querySelector('#bpsPictureKeep').addEventListener('click', keepFloorPicture);
+        actions.querySelector('#bpsPictureCancel').addEventListener('click', () => cancelFloorPicture(true));
+        const controls = document.getElementById('bpsAdjustControls');
+        if (controls) {
+            controls.textContent = `The new picture for "${p.floor}", under its receivers and zones.`
+                + floorPictureAspectNote(was, p) + " Nothing changes until you keep it.";
+            controls.style.display = '';
+        }
+    }
+
+    function hideFloorPictureBar() {
+        const actions = document.getElementById('bpsPictureActions');
+        if (actions) actions.remove();
+        const controls = document.getElementById('bpsAdjustControls');
+        if (controls && !adjustPreview) { controls.textContent = ''; controls.style.display = 'none'; }
+    }
+
+    // Drop the new picture. reload: show the saved one again (Cancel); not
+    // when the floor is being switched, cleared or deleted anyway.
+    async function cancelFloorPicture(reload) {
+        const p = floorPicturePreview;
+        if (!p) return;
+        floorPicturePreview = null;
+        hideFloorPictureBar();
+        URL.revokeObjectURL(p.url);
+        floorEditUpdate();
+        if (reload && sameFloorName(SelMapName, p.floor)) {
+            const file = savedFloorFile(p.floor);
+            if (file) await selectExistingMap(file);
+        }
+    }
+
+    async function keepFloorPicture() {
+        const p = floorPicturePreview;
+        if (!p || floorPictureSaving) return;
+        // The floor is opened again afterwards, and an edit made meanwhile
+        // would be left with no Save button.
+        if (saveButton.isConnected) {
+            bpsToast("Save Floor Plan first (or reload the page to drop the changes).");
+            return;
+        }
+        // Cancel too: the saved picture shown again mid-write would be the old one.
+        const keep = document.getElementById('bpsPictureKeep');
+        const cancel = document.getElementById('bpsPictureCancel');
+        const busy = on => { if (keep) keep.disabled = on; if (cancel) cancel.disabled = on; };
+        busy(true);
+        floorPictureSaving = true;
+        const body = new FormData();
+        body.append('floor', p.floor);
+        body.append('file', p.file, p.file.name);
+        try {
+            const res = await bpsFetch('/api/bps/floor_picture', { method: 'POST', body });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                floorPictureSaving = false;
+                bpsToast(bpsDenied(res) ? BPS_DENIED_TEXT : (data.error || "Could not save the new picture."));
+                busy(false);
+                return;
+            }
+            // Another floor may be open by now, with a new picture of its
+            // own on show: that one stays.
+            const stillHere = floorPicturePreview === p;
+            // The layout is as it was: only the list and the picture are read
+            // again. The floor is opened again whenever it's the one open with
+            // no other new picture on show (the survey tab may have dropped
+            // this one's preview while it was sent). The tools wait until
+            // then: opening it would cut one off.
+            try {
+                if (stillHere) await cancelFloorPicture(false);
+                if (sameFloorName(SelMapName, p.floor) && !floorPicturePreview) await floorEditReload(data.floor, false);
+                else { await getSavedMaps(); try { plForgetImages(); } catch (e) { /* not set up yet */ } }
+            } catch (e) {
+                console.error("Floor picture: reading the floors again:", e);
+            } finally {
+                floorPictureSaving = false;
+                floorEditUpdate();
+            }
+            bpsToast(`"${data.floor}" has its new picture.`);
+        } catch (e) {
+            floorPictureSaving = false;
+            console.error("Floor picture:", e);
+            bpsToast("Could not save the new picture.");
+            busy(false);
+        }
+    }
 
     // =================================================================
     // Adjust zones — square boxy rooms, snap shared boundaries, remove
@@ -5855,6 +6349,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         // no-op + toast, not silent destruction of the current preview.
         const floor = currentFloor();
         if (!floor) { bpsToast('Select a floor first.'); return; }
+        if (floorPicturePreview) { bpsToast('Keep or cancel the new picture first.'); return; }
+        if (floorPictureSaving) { bpsToast('The new picture is still on its way.'); return; }
         if (target === 'subzones') {
             if (!Array.isArray(floor.subzones) || floor.subzones.length < 1) {
                 bpsToast('Draw at least one sub-zone on this floor first.');
@@ -5982,7 +6478,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         const actions = document.getElementById('bpsAdjustActions');
         if (actions) actions.remove();
         const controls = document.getElementById('bpsAdjustControls');
-        if (controls) { controls.innerHTML = ''; controls.style.display = 'none'; }
+        // The strip says what the new picture on show changes: it stays.
+        if (controls && !floorPicturePreview) { controls.innerHTML = ''; controls.style.display = 'none'; }
     }
 
     function cancelAdjust() {
@@ -6027,6 +6524,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         // this dialog is open. Bail out before touching anything.
         if (saveInFlight) {
             bpsToast("A save is still on its way. Try Delete Floor again in a moment.");
+            return;
+        }
+        if (floorRenaming) {
+            bpsToast("The floor is being renamed. Try Delete Floor again in a moment.");
+            return;
+        }
+        if (floorPicturePreview || floorPictureSaving) {
+            bpsToast("Keep or cancel the new picture first.");
             return;
         }
 
@@ -6081,13 +6586,20 @@ document.addEventListener('DOMContentLoaded', async () => {
             // survey switches the map to its floor when none is shown).
             const gone = Array.from(mapSelector.options).findIndex(o => o.value === mapFile);
             if (mapFile && gone >= 0) mapSelector.remove(gone);
-            getSavedMaps();
+            floorEditUpdate();
+            getSavedMaps().then(floorEditUpdate);
         }
     });
 
     async function savedata(skipScaleCheck = false){
         if (saveInFlight) {
             bpsToast("Still saving. Try again in a moment.");
+            return;
+        }
+        // The rename saves the layout under the new name; this one still has
+        // the old name, and would write it back.
+        if (floorRenaming) {
+            bpsToast("The floor is being renamed. Save again in a moment.");
             return;
         }
         if(!skipScaleCheck && myScaleVal == null){
@@ -6110,14 +6622,20 @@ document.addEventListener('DOMContentLoaded', async () => {
                 bpsToast("No floor image is selected — please choose the floor image again.");
                 return;
             }
-            const extension = file.name.substring(file.name.lastIndexOf('.')); // Get the old file ending
+            // Lower case, as a rename and a new picture write it: a re-upload
+            // of "Plan.JPG" must overwrite "Ground.jpg", not fork "Ground.JPG".
+            const extension = file.name.substring(file.name.lastIndexOf('.')).toLowerCase();
             // Reuse the exact name of an already saved map for this floor so
             // re-uploads overwrite it instead of forking a case-variant file.
             const existingMap = Array.from(mapSelector.options)
                 .map(option => option.value)
                 .find(value => value && sameFloorName(removeExtension(value), SelMapName));
+            // A picture saved as "Ground.JPG" (before uploads were lower-cased)
+            // keeps its name, so the upload still replaces it.
+            const sameKind = existingMap
+                && existingMap.substring(existingMap.lastIndexOf('.')).toLowerCase() === extension;
             const newFileName = existingMap
-                ? removeExtension(existingMap) + extension
+                ? (sameKind ? existingMap : removeExtension(existingMap) + extension)
                 : `${SelMapName}${extension}`; // Build the new filename
             const renamedFile = new File([file], newFileName, { type: file.type });
 
@@ -6150,7 +6668,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
                 return true;
             } else {
-                bpsToast(bpsDenied(response) ? BPS_DENIED_TEXT : 'Error saving data!');
+                // 409: the server says why (a floor renamed since this page loaded).
+                const why = response.status === 409 ? await response.text().catch(() => "") : "";
+                bpsToast(bpsDenied(response) ? BPS_DENIED_TEXT : (why || 'Error saving data!'));
             }
         } catch (error) {
             console.error('Error saving data:', error);
@@ -8762,7 +9282,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (adjustPreview || document.getElementById('bpsAdjustActions')) cancelAdjust();
             endReceiverDrag();
             pollSurvey();
-            surveyEnsureFloor();
+            // A new picture not kept goes: the survey draws on the saved one.
+            if (floorPicturePreview) cancelFloorPicture(true).finally(() => surveyEnsureFloor());
+            else surveyEnsureFloor();
         } else {
             if (surveyPinMode) surveySetPinMode(false);
             surveySchedule();   // idle polling is only for this tab
@@ -8788,6 +9310,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     let plAbort = null;
     let plTickTimer = null;
     const plImgCache = {};
+    // A floor's picture changed or was renamed (floor edit): fetch it afresh.
+    function plForgetImages() {
+        for (const name of Object.keys(plImgCache)) delete plImgCache[name];
+    }
 
     function plColor(err, alpha) {
         // 0.5 m green -> 1.75 m yellow -> 3 m + red (the legend's gradient)

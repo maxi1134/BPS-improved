@@ -876,6 +876,12 @@ class RobotCalibration:
         self._pending = {}       # floor -> checks asked for and not yet over
         self.tasks = set()
 
+    @property
+    def check_lock(self):
+        """Held by a check while it runs, and by a floor rename
+        (BPSRenameFloorAPI), so no check reads one name and writes another."""
+        return self._check_lock
+
     def is_checking(self, floor_name=None):
         """A check is asked for or running (on this floor, or on any). Kept
         by the name as BPS compares it, so a floor spelled another way while
@@ -996,6 +1002,61 @@ class RobotCalibration:
                     table[tracker] = new
         _LOGGER.info("Robot calibration: floor '%s' is spelled '%s' now; its stops follow", old, new)
 
+    def _drop_leftovers(self, key):
+        """What a floor deleted since left under a name (any spelling): its
+        stops, reports, Undo, joint solve and the trims it set. Nothing prunes
+        them when a floor goes, so a floor renamed to that name would merge
+        with them, and a leftover Undo or stop is another floor's. True when
+        anything went."""
+        data = self.data
+        hit = lambda name: isinstance(name, str) and _normalize(name) == key  # noqa: E731
+        before = len(data["evidence"])
+        data["evidence"] = [s for s in data["evidence"] if not hit(s.get("floor"))]
+        dropped = before - len(data["evidence"])
+        for table in ("last", "previous", "joint"):
+            for name in [n for n in data[table] if hit(n)]:
+                data[table].pop(name)
+                dropped += 1
+        for tracker in [t for t, owner in data["trim_owner"].items() if hit(owner)]:
+            data["trim_owner"].pop(tracker)
+            dropped += 1
+        # Another floor's Undo says the deleted floor owned a trim before its
+        # check took it: an Undo there now gives it back to nobody (None), not
+        # to the renamed floor, and still lets go of it.
+        for prev in data["previous"].values():
+            table = prev.get("trim_owner") if isinstance(prev, dict) else None
+            if isinstance(table, dict):
+                for tracker in [t for t, owner in table.items() if hit(owner)]:
+                    table[tracker] = None
+                    dropped += 1
+        if dropped:
+            _LOGGER.info("Robot calibration: dropped %d things a deleted floor left under '%s'", dropped, key)
+        return dropped > 0
+
+    async def async_rename_floor(self, old, new):
+        """A floor renamed in the panel (floor_edit): what's kept under its
+        name, any spelling of it, goes to the new name, with its reports.
+        Called with the layout already renamed. True when anything moved."""
+        await self.async_ensure_loaded()
+        key = _normalize(old)
+        moved = False
+        if _normalize(new) != key:
+            moved = self._drop_leftovers(_normalize(new))
+        for name in sorted(self._kept_names()):
+            if _normalize(name) == key and name != new:
+                self._move_floor(name, new)
+                moved = True
+        # The reports say which floor they're about too (the panel shows it).
+        for table in ("last", "previous", "joint"):
+            for entry in self.data[table].values():
+                if isinstance(entry, dict) and isinstance(entry.get("floor"), str) \
+                        and _normalize(entry["floor"]) == key and entry["floor"] != new:
+                    entry["floor"] = new
+                    moved = True
+        if moved:
+            await self._save()
+        return moved
+
     async def async_forget_run(self, run_id):
         """A run deleted from the survey: its stops stop counting. Its id
         stays seen, so the backfill never brings it back. Returns the floors
@@ -1074,6 +1135,12 @@ class RobotCalibration:
         layout = copy.deepcopy(get_bps_data(hass))
         await self.async_match_floor_names(layout)
         floor_name = self.resolve_floor(floor_name, layout)
+        names = _layout_floor_names(layout)
+        # Asked for under a name the floor had before a rename (a check that
+        # waited while the rename held the lock): it checks the floor.
+        renamed = (hass.data.get("bps_renamed_floors") or {}).get(_normalize(floor_name))
+        if floor_name not in names and renamed in names:
+            floor_name = renamed
         cal = get_calibration_state(hass)
         probe = None
         if isinstance(layout, dict) and layout.get("auto_calibration"):

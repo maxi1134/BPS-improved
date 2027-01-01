@@ -45,6 +45,7 @@ from homeassistant.util import dt as dt_util
 
 from . import links as links_mod
 from . import robot_calibration as robot_cal
+from . import floor_edit
 from . import survey_core as core
 from .access import is_admin
 from .calibration import (
@@ -2360,6 +2361,57 @@ class SurveyManager:
             await robot.async_undo(self._calibrate_floor(body))
         except ValueError as e:
             raise SurveyError(str(e)) from e
+
+    @property
+    def lock(self):
+        """The panel's action lock. A floor rename (BPSRenameFloorAPI) holds
+        it, so no Start, plan or line-up lands halfway through."""
+        return self._lock
+
+    async def async_rename_floor_locked(self, old, new):
+        """A floor renamed in the panel (floor_edit), with self.lock held
+        and no run on: what's picked, the line-up and its plan (which still
+        matches it), the runs and the places switched off follow the name.
+        True when anything moved."""
+        await self.async_ensure_loaded()
+        # The last run, still shown from memory, and the floor list the
+        # status keeps for a few seconds.
+        if isinstance(self.run, dict) and floor_edit.same(self.run.get("floor"), old):
+            self.run["floor"] = new
+        self._candidates = None
+        dropped, runs = self._drop_leftovers(new) if not floor_edit.same(old, new) else (False, [])
+        if not floor_edit.rename_survey(self.data, old, new, core.registration_fingerprint) and not dropped:
+            return False
+        await self._save()
+        # The dropped runs' recordings go too, as a deleted run's do: nothing
+        # could reach them any more.
+        for run_id in runs:
+            if _RUN_ID_RE.match(run_id):
+                await self.hass.async_add_executor_job(_remove_file, self._raw_path(run_id))
+        return True
+
+    def _drop_leftovers(self, name):
+        """What a floor deleted since left under a name (no floor has it, or
+        the rename is refused): its line-up and plan, its runs and its places
+        switched off. Nothing prunes them when a floor goes, so a floor
+        renamed to that name would take them over: a Start would map the
+        robot onto it with the other floor's line-up. Returns (anything
+        went, the ids of the runs that went)."""
+        data = self.data
+        hit = lambda holder: isinstance(holder, dict) and floor_edit.same(holder.get("floor"), name)  # noqa: E731
+        gone = False
+        if hit(data.get("registration")) or hit(data.get("fit_for")) or hit(data.get("plan")):
+            self._clear_line_up()
+            gone = True
+        runs = [r.get("id") for r in data.get("runs") or [] if hit(r) and isinstance(r.get("id"), str)]
+        for key in ("runs", "off_places"):
+            kept = [item for item in data.get(key) or [] if not hit(item)]
+            if len(kept) != len(data.get(key) or []):
+                data[key] = kept
+                gone = True
+        if gone:
+            _LOGGER.info("Robot survey: dropped what a deleted floor left under '%s'", name)
+        return gone, runs
 
     async def _act_schedule(self, body, context):
         """Turn the schedule on or off, or change its days or window."""

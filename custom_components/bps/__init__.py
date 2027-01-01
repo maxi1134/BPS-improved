@@ -38,6 +38,7 @@ from .calibration import (
     BPSCalibrationAPI,
     async_restore_calibration_state,
     async_shutdown_calibration,
+    save_calibration_state,
     async_start_auto_if_enabled,
     get_calibration_state,
     refresh_receivers_from_coords,
@@ -56,7 +57,9 @@ from .const import ACCURACY_ENTITY_ID, IDENTITY_LINKS_KEY, SURVEY_CAPTURE_KEY
 from .access import admin_only, is_admin
 from . import history as history_mod
 from . import links as links_mod
-from .survey import BPSSurveyAPI, async_setup_survey, async_shutdown_survey
+from .survey import BPSSurveyAPI, async_setup_survey, async_shutdown_survey, get_survey_manager
+from .robot_calibration import get_robot_calibration
+from . import floor_edit
 from .survey_core import identity_link_kind
 from . import placement as placement_mod
 from .zone_adjust import adjust_zones, adjust_subzones
@@ -690,8 +693,10 @@ async def update_tracked_entities(hass):
             # "source": the layout object the copy was made from. A survey's
             # capture notes when it changes (a save replaces it), to record
             # the layout a run was solved under.
-            new_global_data = [{"entity": ent, "data": _clone_layout_for_entity(layout), "source": layout}
-                               for ent in unique_values]
+            # "gen": the floor names it has (_floor_names_gen): a rename
+            # landing while the pass runs makes the whole pass stale.
+            new_global_data = [{"entity": ent, "data": _clone_layout_for_entity(layout), "source": layout,
+                                "gen": _floor_names_gen} for ent in unique_values]
 
             await process_entities(hass, new_global_data)
 
@@ -1434,7 +1439,11 @@ def _plan_floor_solves(new_global_data, entity):
     if not hasattr(update_trilateration_and_zone, "last_floor"):
         update_trilateration_and_zone.last_floor = {}
 
-    plan = {"entity": entity, "candidates": False, "jobs": [], "floors": []}
+    # The floor names the pass's copy of the layout has (stamped when it was
+    # made): a rename since leaves them stale, however late this tracker is.
+    gen = next((e.get("gen", _floor_names_gen) for e in new_global_data or []
+                if isinstance(e, dict) and e.get("entity") == entity), _floor_names_gen)
+    plan = {"entity": entity, "candidates": False, "jobs": [], "floors": [], "gen": gen}
     candidates = extract_candidate_floors(new_global_data, entity)
     if not candidates:
         return plan
@@ -1542,6 +1551,10 @@ async def _publish_trilateration(hass, new_global_data, plan, fits):
     global apitricords
 
     entity = plan["entity"]
+    if plan.get("gen", _floor_names_gen) != _floor_names_gen:
+        # Planned before a floor rename, with the old names: publishing it
+        # would undo _rename_floor_in_tracking. The next pass has the new ones.
+        return
     if not plan["candidates"]:
         # No receiver reports any distance for this device: it is out of
         # range. The zone/floor sensors keep their last value (historical
@@ -2390,6 +2403,8 @@ async def async_setup(hass, config):
             hass.http.register_view(BPSFrontendView())
             hass.http.register_view(BPSSaveAPIText())
             hass.http.register_view(BPSMapsListAPI())
+            hass.http.register_view(BPSRenameFloorAPI())
+            hass.http.register_view(BPSFloorPictureAPI())
             hass.http.register_view(BPSMapImageAPI())
             hass.http.register_view(BPSTrackerIconsListAPI())
             hass.http.register_view(BPSUploadTrackerIconAPI())
@@ -2717,6 +2732,13 @@ class BPSSaveAPIText(HomeAssistantView):
         write+delete). The layout goes to the Store (atomic); only the map
         images live under maps_path.
         """
+        # A panel loaded before a floor rename would write the old name back
+        # over it (the pictures and everything else have the new one).
+        if _layout_renames(coords_obj) < _layout_renames(get_bps_data(hass)):
+            return web.Response(status=409, text=(
+                "A floor was renamed since this page was loaded (here or on another device). "
+                "Reload the page, then make your changes again."))
+
         # --- Validate the optional new-floor map upload ---
         map_target = None
         map_bytes = None
@@ -2739,7 +2761,14 @@ class BPSSaveAPIText(HomeAssistantView):
         remove_target = None
         remove_file = data.get("remove")
         if remove_file:
-            remove_target = _safe_maps_child(maps_path, remove_file, None)
+            # A link is removed itself, never what it points to (another
+            # floor's picture, say).
+            link = Path(maps_path) / str(remove_file)
+            if Path(str(remove_file)).name == remove_file and not str(remove_file).startswith(".") \
+                    and os.path.islink(link):
+                remove_target = link
+            else:
+                remove_target = _safe_maps_child(maps_path, remove_file, None)
             if remove_target is None or remove_target.name in _PROTECTED_MAPS_FILES:
                 return web.Response(status=400, text="Invalid remove target")
 
@@ -2756,13 +2785,17 @@ class BPSSaveAPIText(HomeAssistantView):
         await save_bps_data(hass, coords_obj)
 
         # Never delete the map we just wrote (a replace with the same filename).
-        if remove_target is not None and remove_target != map_target and remove_target.exists():
+        if remove_target is not None and remove_target != map_target \
+                and (remove_target.exists() or remove_target.is_symlink()):
             try:
                 remove_target.unlink()
                 _LOGGER.info(f"Removed file: {remove_target.name}")
             except Exception as e:
                 _LOGGER.error(f"Failed to remove file {remove_target.name}: {e}")
                 return web.Response(status=500, text="Failed to remove file")
+        if remove_target is not None:
+            await hass.async_add_executor_job(
+                _remove_deleted_floor_copies, maps_path, remove_target.name, coords_obj, map_target)
         return None
 
 
@@ -2927,7 +2960,21 @@ class BPSMapImageAPI(HomeAssistantView):
         image allowlist, keeps it to an image directly in config/bps_maps.
         """
         target = _safe_maps_child(maps_path, filename, _ALLOWED_MAP_EXTS)
-        return target, target is not None and target.is_file()
+        if target is None or target.is_file():
+            return target, target is not None
+        # The floor's picture under another extension now (Change picture…
+        # replaced a .png with a .jpg): a map card set up with map_file: or
+        # image: still finds it. Only pictures directly in bps_maps, as above.
+        stem = floor_edit.norm(Path(target.name).stem)
+        try:
+            with os.scandir(maps_path) as entries:
+                same = [(e.stat().st_mtime, e.name) for e in entries
+                        if e.is_file() and Path(e.name).suffix.lower() in _ALLOWED_MAP_EXTS
+                        and floor_edit.norm(Path(e.name).stem) == stem]
+        except OSError:
+            same = []
+        found = _safe_maps_child(maps_path, max(same)[1], _ALLOWED_MAP_EXTS) if same else None
+        return (found, True) if found is not None else (target, False)
 
     async def get(self, request, filename):
         hass = request.app["hass"]
@@ -2952,6 +2999,457 @@ class BPSMapImageAPI(HomeAssistantView):
         )
 
 
+# A floor renamed (BPSRenameFloorAPI) bumps this. A tracking pass planned
+# before the rename works with the old names, and publishing it would undo
+# _rename_floor_in_tracking: it's dropped instead, and the next pass plans
+# with the new names (_plan_floor_solves / _publish_trilateration).
+_floor_names_gen = 0
+
+# In the layout: how many floor renames it has been through. A panel
+# loaded before a rename (left open on another device, or a tab whose rename
+# answer got lost) posts its older count back with the old name, and its
+# Save would write that name back over the rename: BPSSaveAPIText refuses
+# it. Kept in the layout itself, so it holds across a restart, and a count
+# tells a stale page apart where names can't (two floors swapping names).
+_RENAMES_KEY = "floor_renames"
+
+# hass.data key: {old name, normalized: the name it has now} for the floors
+# renamed since Home Assistant started. A robot check or a calibration solve
+# asked for under the old name while the rename ran follows it.
+_RENAMED_FLOORS = "bps_renamed_floors"
+
+# A rename runs as a task of its own (BPSRenameFloorAPI.post): kept here so
+# it isn't garbage collected while the request that started it is gone.
+_FLOOR_EDIT_TASKS = set()
+
+
+def _record_floor_rename(hass, old, new):
+    log = hass.data.setdefault(_RENAMED_FLOORS, {})
+    old_key = floor_edit.norm(old)
+    # A floor renamed twice: a panel from before either rename has the first name.
+    for key, name in list(log.items()):
+        if floor_edit.norm(name) == old_key:
+            log[key] = new
+    log[old_key] = new
+    for key in [k for k, name in log.items() if k == floor_edit.norm(name)]:
+        log.pop(key)   # renamed back: nothing to refuse
+
+
+def _layout_renames(layout):
+    """The layout's rename count (_RENAMES_KEY): 0 when it has none."""
+    count = layout.get(_RENAMES_KEY) if isinstance(layout, dict) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
+
+
+def _remove_deleted_floor_copies(maps_path, removed, layout, keep):
+    """A floor deleted in the panel sends its listed picture to remove; a
+    copy of it under another extension (saved once as .jfif, again as .jpg)
+    would then show up in the floor list as the deleted floor. It goes too,
+    unless a floor of that name is still in the layout. Blocking: run in the
+    executor."""
+    stem = Path(removed).stem
+    floors = layout.get("floor") if isinstance(layout, dict) else None
+    if floor_edit.floors_named({"floor": floors if isinstance(floors, list) else []}, stem):
+        return
+    keep_name = keep.name if keep is not None else None
+    for name in floor_edit.floor_files(_list_maps(maps_path), stem, MAP_IMAGE_EXTS):
+        if name in (removed, keep_name) or name in _PROTECTED_MAPS_FILES:
+            continue
+        try:
+            os.remove(Path(maps_path) / name)
+            _LOGGER.info("Removed %s too: a copy of the deleted floor's picture", name)
+        except OSError as e:
+            _LOGGER.warning("Could not remove %s, a copy of the deleted floor's picture: %s", name, e)
+
+
+def _rename_floor_in_tracking(hass, old, new):
+    """The tracking loop's memory of floors, renamed with the floor
+    (BPSRenameFloorAPI). Without it each tracker on that floor would lose its
+    smoothed floor probability, its pending challenge and its Kalman state
+    (they key floors by name), and could flick to another floor for a few
+    cycles. What's published from it goes too: the map's tracker rows and
+    each tracker's floor sensor, which would keep the old name until the
+    tracker is placed again. Runs on the event loop, right after the layout
+    is saved."""
+    global _floor_names_gen
+    _floor_names_gen += 1
+    key = floor_edit.norm(old)
+
+    def hit(name):
+        return isinstance(name, str) and floor_edit.norm(name) == key
+
+    def move_keys(table):
+        for name in [f for f in table if hit(f) and f != new]:
+            table[new] = table.get(new, 0.0) + table.pop(name)
+
+    for probs in _floor_probability.values():
+        move_keys(probs)
+    for challenge in _floor_challenge.values():
+        if isinstance(challenge, dict) and hit(challenge.get("floor")):
+            challenge["floor"] = new
+    last = getattr(update_trilateration_and_zone, "last_floor", None) or {}
+    for entity, name in list(last.items()):
+        if hit(name):
+            last[entity] = new
+    for state in _kf_position_state.values():
+        if isinstance(state, dict) and hit(state.get("floor")):
+            state["floor"] = new
+    for row in apitricords:
+        if not isinstance(row, dict):
+            continue
+        if hit(row.get("floor")):
+            row["floor"] = new
+        if isinstance(row.get("floors"), dict):
+            move_keys(row["floors"])
+    for entity_id, sensor in list((hass.data.get("bps_sensors") or {}).items()):
+        if str(entity_id).endswith("_bps_floor") and hit(getattr(sensor, "_state", None)):
+            try:
+                update_bps_sensor_state(hass, entity_id, new)
+            except Exception as e:  # noqa: BLE001  (a disabled sensor has no hass to write to)
+                sensor._state = new
+                _LOGGER.debug("Rename floor: %s not written: %s", entity_id, e)
+
+
+async def _rename_floor_history(hass, old, new, before=None):
+    """The position history's points on the floor: in memory, queued, and
+    on disk (every day segment rewritten, as a per-tracker clear does).
+    before: when the layout took the new name (history_mod.rename_floor_segments).
+    Returns (rows changed on disk, days that couldn't be rewritten)."""
+    hist = get_position_history(hass)
+    async with _history_lock(hass):
+        hist.rename_floor(old, new, before)
+        open_cuts = set()
+        result = await hass.async_add_executor_job(
+            history_mod.rename_floor_segments, history_dir(hass), old, new, before, open_cuts)
+        # Still under the lock: no flush has taken the rows queued after them.
+        hist.mark_next_dropout(open_cuts)
+        return result
+
+
+def _floor_error(message, status=400):
+    return web.json_response({"error": message}, status=status)
+
+
+def _list_maps(maps_path):
+    """File names directly in bps_maps, or [] before there is a folder."""
+    try:
+        with os.scandir(maps_path) as entries:
+            return [e.name for e in entries if e.is_file()]
+    except FileNotFoundError:
+        return []
+
+
+class _MoveFailed(OSError):
+    """_move_files failed; stuck: the moved files that couldn't go back."""
+
+    def __init__(self, error, stuck):
+        super().__init__(str(error))
+        self.stuck = stuck
+
+
+def _move_files(pairs):
+    """os.replace each (src, dst) in turn; on a failure, put back the ones
+    already moved and raise _MoveFailed. Blocking: run in the executor."""
+    done = []
+    try:
+        for src, dst in pairs:
+            os.replace(src, dst)
+            done.append((src, dst))
+    except OSError as e:
+        raise _MoveFailed(e, _put_back([(dst, src) for src, dst in reversed(done)])) from e
+
+
+def _put_back(pairs):
+    """os.replace each (src, dst) it can, going on past one that fails
+    (never undoing the ones that worked). Returns the names it couldn't move.
+    Blocking: run in the executor."""
+    failed = []
+    for src, dst in pairs:
+        try:
+            os.replace(src, dst)
+        except OSError as e:
+            _LOGGER.error("Rename floor: could not put %s back as %s: %s", src.name, dst.name, e)
+            failed.append(src.name)
+    return failed
+
+
+async def _rename_floor_files_and_layout(hass, old, new):
+    """With BPS_FILE_LOCK held: the floor's pictures, then the layout. The
+    pictures go first and come back if the layout can't be saved, so the
+    layout never names a floor whose picture has another name. Returns
+    (the new name, {old file: new file}) or an error Response."""
+    layout = get_bps_data_for_edit(hass)
+    if not isinstance(layout, dict):
+        return _floor_error("Nothing is saved in BPS yet.")
+    new, error = floor_edit.validate_name(layout, old, new)
+    if error:
+        return _floor_error(error)
+    maps_path = maps_dir(hass)
+    base = Path(maps_path)
+    files = await hass.async_add_executor_job(_list_maps, maps_path)
+    mine = floor_edit.floor_files(files, old, MAP_IMAGE_EXTS)
+    moves = []
+    targets = {}
+    for name in mine:
+        target = new + Path(name).suffix.lower()
+        if _safe_maps_child(maps_path, target, _ALLOWED_MAP_EXTS) is None:
+            return _floor_error(floor_edit.BAD_NAME_TEXT)
+        targets.setdefault(target.casefold(), []).append(name)
+        # The entry as listed (a link itself, never what it points to), and
+        # the new one spelled as asked: resolving can hand back an existing
+        # file's case on a disk that ignores case, undoing a case-only rename.
+        if name != target:
+            moves.append((base / name, base / target))
+    # Ground.png and ground.png (a disk that tells case apart) would both
+    # become Main.png, and the second would overwrite the first.
+    twins = next((names for names in targets.values() if len(names) > 1), None)
+    if twins:
+        return _floor_error(
+            f'The floor has two pictures that would both get the same name: {" and ".join(twins)}. '
+            "Give it a new picture with Change picture… first (that keeps one), then rename it.", 409)
+    # A picture with the new name that isn't this floor's (a stray one, or
+    # one left by a floor deleted by hand): moving onto it would lose it, or
+    # leave the floor with two pictures. With none to move (the floor has no
+    # picture), the floor takes that one.
+    taken = [f for f in floor_edit.floor_files(files, new, MAP_IMAGE_EXTS) if f not in mine]
+    if taken and moves:
+        return _floor_error(f'There is already a picture named "{taken[0]}" in bps_maps. '
+                            "Move it away, or pick another name.", 409)
+    try:
+        await hass.async_add_executor_job(_move_files, moves)
+    except OSError as e:
+        _LOGGER.error("Rename floor: could not rename its picture: %s", e)
+        stuck = getattr(e, "stuck", None)
+        if stuck:
+            return _floor_error("Could not rename the floor's picture, and some of it kept the new name "
+                                f"({', '.join(stuck)}): the Home Assistant log says why.", 500)
+        return _floor_error("Could not rename the floor's picture.", 500)
+    floor_edit.rename_layout(layout, old, new)
+    layout[_RENAMES_KEY] = _layout_renames(layout) + 1
+    # From here the tracking loop may record the floor under its new name:
+    # what the history has under it from before was a deleted floor's.
+    renamed_at = time.time()
+    try:
+        # Shielded: cut off here (Home Assistant stopping), the write still
+        # lands, and the layout follows the pictures that moved.
+        await asyncio.shield(save_bps_data(hass, layout))
+    except Exception as e:  # noqa: BLE001
+        _LOGGER.error("Rename floor: could not save the layout: %s", e)
+        stuck = await hass.async_add_executor_job(_put_back, [(d, s) for s, d in moves])
+        if stuck:
+            return _floor_error("Could not save the renamed floor, and its picture kept the new name "
+                                f"({', '.join(stuck)}): the Home Assistant log says why.", 500)
+        return _floor_error("Could not save the renamed floor.", 500)
+    _record_floor_rename(hass, old, new)
+    try:
+        _rename_floor_in_tracking(hass, old, new)
+    except Exception as e:  # noqa: BLE001
+        _LOGGER.error("Rename floor: the tracking loop's memory: %s", e)
+    return new, {s.name: d.name for s, d in moves}, layout[_RENAMES_KEY], renamed_at
+
+
+class BPSRenameFloorAPI(HomeAssistantView):
+    """Rename a saved floor (issue #134): POST {"old": name, "new": name}.
+
+    A floor has no id: its name keys its picture, its calibration, the robot
+    survey, robot calibration and the position history, so they all move
+    together (floor_edit). The survey's lock comes first, then robot
+    calibration's check lock, then the layout lock: the order survey actions
+    and checks already take them in, so no Start or check lands halfway.
+    What names the floor outside BPS (a map card's floor: or map_file:
+    option, automations reading a tracker's floor sensor) is the user's to
+    update: the panel says so before it renames. Started from upstream
+    Hogster/BPS 0.4.2's rename (MIT)."""
+
+    url = "/api/bps/rename_floor"
+    name = "api:bps:rename_floor"
+    requires_auth = True
+
+    @admin_only
+    async def post(self, request):
+        hass = request.app["hass"]
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        if not isinstance(body, dict) or not isinstance(body.get("old"), str):
+            return _floor_error("Send the floor's name and its new name.")
+        survey = get_survey_manager(hass)
+        robot = get_robot_calibration(hass)
+        try:
+            await survey.async_ensure_loaded()
+            await robot.async_ensure_loaded()
+        except Exception as e:  # noqa: BLE001
+            _LOGGER.error("Rename floor: could not load the robot survey's state: %s", e)
+            return _floor_error("Could not read the robot survey's state. Try again.", 500)
+        # Once started, a rename runs to its end even if the request goes
+        # (the page closed, a proxy gave up): stopped halfway, the pictures
+        # would have the new name and the layout the old one.
+        # A Home Assistant task, so a restart waits for it too.
+        coro = self._rename(hass, survey, robot, body["old"], body.get("new"))
+        create = getattr(hass, "async_create_task", None)
+        task = create(coro) if callable(create) else asyncio.ensure_future(coro)
+        _FLOOR_EDIT_TASKS.add(task)
+        task.add_done_callback(_FLOOR_EDIT_TASKS.discard)
+        return await asyncio.shield(task)
+
+    @staticmethod
+    async def _rename(hass, survey, robot, old, asked):
+        warnings = []
+        moved = {}
+        async with survey.lock:
+            cal = get_calibration_state(hass)
+            if cal.get("state") == "sampling" and cal.get("mode") == "manual":
+                return _floor_error("A calibration run is on. Rename the floor once it's over.", 409)
+            if survey.active:
+                return _floor_error("A robot survey is running. Rename the floor once it's over.", 409)
+            if robot.is_checking():
+                return _floor_error("Robot calibration is checking the runs. Try again in a minute.", 409)
+            async with robot.check_lock, BPS_FILE_LOCK:
+                result = await _rename_floor_files_and_layout(hass, old, asked)
+                if isinstance(result, web.Response):
+                    return result
+                new, moved["files"], renames, renamed_at = result
+                moved["layout"] = True
+                # The layout has the new name now: the rest follows, each on
+                # its own, so one that fails doesn't hold up the others (the
+                # log and the answer say which).
+                try:
+                    moved["calibration"] = floor_edit.rename_calibration(cal, old, new)
+                    if moved["calibration"] and not await save_calibration_state(hass):
+                        warnings.append("calibration")
+                except Exception as e:  # noqa: BLE001
+                    _LOGGER.error("Rename floor: calibration: %s", e)
+                    warnings.append("calibration")
+                try:
+                    moved["robot_calibration"] = await robot.async_rename_floor(old, new)
+                except Exception as e:  # noqa: BLE001
+                    _LOGGER.error("Rename floor: robot calibration: %s", e)
+                    warnings.append("robot calibration")
+                try:
+                    moved["survey"] = await survey.async_rename_floor_locked(old, new)
+                except Exception as e:  # noqa: BLE001
+                    _LOGGER.error("Rename floor: robot survey: %s", e)
+                    warnings.append("robot survey")
+            # The layout is free again (the tracking loop and calibration
+            # want it); the survey's lock stays held, so a second rename
+            # right after can't rewrite the history before this one does.
+            try:
+                moved["history"], stuck = await _rename_floor_history(hass, old, new, renamed_at)
+                if stuck:
+                    _LOGGER.error("Rename floor: position history of %s kept the old name", ", ".join(stuck))
+                    warnings.append("position history")
+            except Exception as e:  # noqa: BLE001
+                _LOGGER.error("Rename floor: position history: %s", e)
+                warnings.append("position history")
+        _LOGGER.info('Renamed floor "%s" to "%s": %s', old, new, moved)
+        return web.json_response({"name": new, "moved": moved, "warnings": warnings, "renames": renames})
+
+
+class BPSFloorPictureAPI(HomeAssistantView):
+    """Change a saved floor's picture (issue #134): multipart {floor, file}.
+
+    Receivers, zones and the scale stay as they are: they're kept in a frame
+    2000 px wide laid over whatever picture is shown (as tall as the picture's
+    shape makes it), so a picture of the same plan at another size lines up
+    as before, and one of another shape doesn't (the panel says so, and shows
+    the new picture under them before sending it). The file is written next
+    to the old one and moved into place, so a failed write keeps the old
+    picture, and copies under another extension (a .png replaced by a .jpg)
+    are removed after."""
+
+    url = "/api/bps/floor_picture"
+    name = "api:bps:floor_picture"
+    requires_auth = True
+
+    @admin_only
+    async def post(self, request):
+        hass = request.app["hass"]
+        try:
+            data = await request.post()
+        except web.HTTPRequestEntityTooLarge:
+            # Home Assistant takes at most 16 MB in one request.
+            return _floor_error("That picture is too large for Home Assistant to take (16 MB at most).", 413)
+        except Exception:  # noqa: BLE001
+            return _floor_error("Send the floor and its new picture.")
+        floor = data.get("floor")
+        upload = data.get("file")
+        if not isinstance(floor, str) or not floor.strip() or upload is None \
+                or not hasattr(upload, "file"):
+            return _floor_error("Send the floor and its new picture.")
+        suffix = Path(str(getattr(upload, "filename", "") or "")).suffix.lower()
+        if suffix not in _ALLOWED_MAP_EXTS:
+            return _floor_error("That isn't a picture BPS takes: "
+                                + ", ".join(sorted(e.lstrip(".") for e in _ALLOWED_MAP_EXTS)) + ".")
+        content = await hass.async_add_executor_job(upload.file.read, MAX_MAP_UPLOAD_BYTES + 1)
+        if len(content) > MAX_MAP_UPLOAD_BYTES:
+            return _floor_error("That picture is too large (25 MB at most).", 413)
+        if not content:
+            return _floor_error("That picture is empty.")
+        maps_path = maps_dir(hass)
+        base = Path(maps_path)
+        async with BPS_FILE_LOCK:
+            layout = get_bps_data(hass)
+            mine = floor_edit.floors_named(layout if isinstance(layout, dict) else {}, floor)
+            if not mine:
+                return _floor_error(f'There is no floor named "{floor}".')
+            name = mine[0]["name"]
+            files = await hass.async_add_executor_job(_list_maps, maps_path)
+            old = floor_edit.floor_files(files, name, MAP_IMAGE_EXTS)
+            # The file keeps the spelling the floor's picture already had. A
+            # floor with none gets one under its name, if that can be a file
+            # name (a floor saved by hand may have a "/" in it, say).
+            if not old and not floor_edit.file_safe(name):
+                return _floor_error("This floor's name can't be a file name. Rename it first, "
+                                    "then give it a picture.")
+            file_name = (Path(old[0]).stem if old else name) + suffix
+            # Entries as listed, never what a link points to: a link that
+            # stood for this floor's picture is replaced (or removed) itself,
+            # wherever it points.
+            target = base / file_name
+            if Path(file_name).name != file_name or file_name.startswith(".") or (
+                    not os.path.islink(target)
+                    and _safe_maps_child(maps_path, file_name, _ALLOWED_MAP_EXTS) is None):
+                return _floor_error(floor_edit.BAD_NAME_TEXT)
+            gone = [base / f for f in old if f != file_name]
+            try:
+                removed = await hass.async_add_executor_job(
+                    _write_floor_picture, maps_path, target, content, gone)
+            except OSError as e:
+                _LOGGER.error("Floor picture: could not write %s: %s", target.name, e)
+                return _floor_error("Could not save the new picture.", 500)
+        _LOGGER.info('Floor "%s" has a new picture: %s', name, target.name)
+        return web.json_response({"floor": name, "file": target.name, "removed": removed})
+
+
+def _write_floor_picture(maps_path, target, content, gone):
+    """Write target through a temp file, then drop the floor's other
+    pictures. Returns the names removed. Blocking: run in the executor."""
+    os.makedirs(maps_path, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(content)
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    removed = []
+    for path in gone:
+        try:
+            # On a disk that ignores case, "Plan.PNG" is the file just written.
+            if os.path.exists(path) and os.path.samefile(path, target):
+                continue
+            os.remove(path)
+            removed.append(path.name)
+        except OSError as e:
+            _LOGGER.warning("Floor picture: could not remove the old %s: %s", path.name, e)
+    return removed
+
+
 class BPSMapsListAPI(HomeAssistantView):
     """API to list map files in config/bps_maps."""
     url = "/api/bps/maps"
@@ -2960,13 +3458,23 @@ class BPSMapsListAPI(HomeAssistantView):
 
     @staticmethod
     def _list_map_files(maps_path):
-        """List map file names from disk (runs in executor)."""
+        """List map file names from disk (runs in executor): every picture
+        an upload takes (a .gif or .svg floor plan used to save, then never
+        show up in the list), sorted so the list keeps its order. One per
+        name: a floor saved once under an extension the list didn't show and
+        again under another has both on disk, and the newest is its picture
+        (Change picture… removes the other)."""
+        newest = {}
         with os.scandir(maps_path) as entries:
-            return [
-                entry.name
-                for entry in entries
-                if entry.is_file() and entry.name.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
-            ]
+            for entry in entries:
+                if not entry.is_file() or Path(entry.name).suffix.lower() not in MAP_IMAGE_EXTS:
+                    continue
+                key = floor_edit.norm(Path(entry.name).stem)
+                rank = (entry.stat().st_mtime, entry.name)
+                if key not in newest or rank > newest[key]:
+                    newest[key] = rank
+        names = [name for _mtime, name in newest.values()]
+        return sorted(names, key=lambda n: (n.casefold(), n))
 
     async def get(self, request):
         """Return a list of map files as JSON."""

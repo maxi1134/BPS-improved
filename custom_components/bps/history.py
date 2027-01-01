@@ -156,6 +156,49 @@ class _Track:
             self.scales.append(float(scale) if scale else 0.0)
             return len(self.floors) - 1
 
+    def retire_floors(self, gone, merge, before=None):
+        """A floor renamed (PositionHistory.rename_floor). gone {index:
+        index, or None}: the table entries under the name the floor takes,
+        left by a floor deleted since. Their points recorded before `before`
+        (all of them, when None) go: another floor's, drawn on another
+        picture at another scale. Later ones are the renamed floor's own,
+        recorded under its new name while the rename ran: they move to the
+        entry given. merge {index: index kept}: two spellings of the floor
+        become one name, and lookups by name find the first entry only, so
+        the points move onto the entry kept. Entries left with no point go
+        out of use under a name no floor can have: every index stays what
+        it was."""
+        def goes(fi, ts):
+            return fi in gone and (before is None or ts < before)
+
+        keep = [j for j in range(len(self.f)) if not goes(self.f[j], self.t[j])]
+        if len(keep) != len(self.f):
+            for name in ("t", "x", "y", "f", "gap", "z"):
+                column = getattr(self, name)
+                setattr(self, name, array(column.typecode, (column[j] for j in keep)))
+            for k, j in enumerate(keep):
+                if j != (keep[k - 1] + 1 if k else 0):
+                    # Points went just before this one: the device wasn't on
+                    # this floor then, so nothing (a line, its room) runs on
+                    # across. The head has nothing before it left.
+                    self.gap[k] = GAP_DROPOUT if k else (self.gap[k] or GAP_FRAME)
+        remap = dict(merge)
+        remap.update({i: to for i, to in gone.items() if to is not None})
+        if remap:
+            for j, fi in enumerate(self.f):
+                if fi in remap:
+                    self.f[j] = remap[fi]
+        used = set(self.f)
+        for i in set(merge) | {i for i in gone if i not in used}:
+            self.floors[i] = f"\x00retired {i}"
+        if self.last_kept is not None:
+            ts, fi = self.last_kept[0], self.last_kept[3]
+            if goes(fi, ts):
+                self.last_kept = None
+                self.force_gap = True
+            elif fi in remap:
+                self.last_kept = self.last_kept[:3] + (remap[fi],) + self.last_kept[4:]
+
     def reset(self):
         """Drop the points but keep the floor/scale tables.
 
@@ -348,6 +391,77 @@ class PositionHistory:
             return
         self.tracks.pop(ent, None)
         self._pending = [row for row in self._pending if row[1] != ent]
+
+    def rename_floor(self, old, new, before=None):
+        """A floor renamed (floor_edit): its points are the new name's from
+        now on, in memory and in the rows still queued for disk. Points a
+        floor deleted since left under the new name go (another floor's,
+        drawn on another picture at another scale), unless the rename only
+        changes case. before: when the layout took the new name; points
+        under it from then on are the renamed floor's own (see
+        _Track.retire_floors). Returns the trackers whose floor table
+        changed."""
+        key, new_key = _floor_key(old), _floor_key(new)
+        purge = key != new_key
+        touched = 0
+        for track in self.tracks.values():
+            leftover = [i for i, name in enumerate(track.floors) if purge and _floor_key(name) == new_key]
+            merge = {}
+            first = None
+            for i, name in enumerate(track.floors):
+                if i in leftover or _floor_key(name) != key:
+                    continue
+                if first is None:
+                    first = i
+                    track.floors[i] = new
+                else:
+                    merge[i] = first
+            gone = {i: first for i in leftover}
+            if gone or merge:
+                track.retire_floors(gone, merge, before)
+            touched += bool(gone or first is not None)
+        pending = []
+        cut = set()       # trackers whose rows just went: their next row is a dropout
+        for day, ent, line in self._pending:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                row = None
+            if isinstance(row, dict):
+                floor = _floor_key(row.get("f"))
+                if purge and floor == new_key and _older(row, before):
+                    cut.add(ent)
+                    continue
+                edited = False
+                if ent in cut:
+                    cut.discard(ent)
+                    edited = row.get("g") != GAP_DROPOUT
+                    row["g"] = GAP_DROPOUT
+                if floor == key:
+                    row["f"] = new
+                    edited = True
+                if edited:
+                    line = json.dumps(row, separators=(",", ":"))
+            pending.append((day, ent, line))
+        self._pending = pending
+        return touched
+
+    def mark_next_dropout(self, ents):
+        """The first row still queued of each tracker in `ents` is a dropout:
+        its rows on disk just before it went (rename_floor_segments)."""
+        ents = set(ents)
+        for k, (day, ent, line) in enumerate(self._pending):
+            if ent not in ents:
+                continue
+            ents.discard(ent)
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("g") != GAP_DROPOUT:
+                row["g"] = GAP_DROPOUT
+                self._pending[k] = (day, ent, json.dumps(row, separators=(",", ":")))
+
 
     def mark_all_gaps(self):
         for track in self.tracks.values():
@@ -708,6 +822,99 @@ def drop_entity(dirpath, ent):
         except OSError:
             pass
     return removed
+
+
+def _floor_key(value):
+    return value.strip().lower() if isinstance(value, str) else None
+
+
+def _older(row, before):
+    """A row recorded before `before` (every row, when None). Rows keep
+    their time to 0.01 s (_queue), and rounding never swaps two times: one
+    recorded just after `before` is never counted before it."""
+    if before is None:
+        return True
+    ts = _finite(row.get("t"))
+    return ts is None or ts < round(float(before), 2)
+
+
+def rename_floor_segments(dirpath, old, new, before=None, open_cuts=None):
+    """Rewrite every segment with floor `old` (any spelling) written as `new`,
+    dropping the rows a floor deleted since left under `new` before the
+    rename (`before`; unless the rename only changes case), and marking the
+    tracker's next row a dropout. open_cuts: a set, given the trackers whose
+    last rows on disk went (their next row is still queued). Returns (rows
+    changed or dropped, days that couldn't be rewritten). Like drop_entity: each file is written to a
+    sibling temp and os.replace()d, and a file with nothing to change is
+    left alone."""
+    key, new_key = _floor_key(old), _floor_key(new)
+    purge = key != new_key
+    cut = set()       # trackers whose rows just went: their next row is a dropout
+    changed = 0
+    failed = []
+    for day in list_day_keys(dirpath):
+        path = segment_path(dirpath, day)
+        tmp = path + ".tmp"
+        here = 0
+        cut_before = set(cut)     # a day left as it was changes no row's gap
+        try:
+            with open(path, encoding="utf-8", errors="replace") as src, \
+                    open(tmp, "w", encoding="utf-8") as dst:
+                for line in src:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        row = json.loads(stripped)
+                    except ValueError:
+                        continue          # torn line: dropping it is the repair
+                    if not isinstance(row, dict):
+                        dst.write(stripped + "\n")
+                        continue
+                    ent = row.get("e")
+                    if purge and _floor_key(row.get("f")) == new_key and _older(row, before):
+                        here += 1
+                        cut.add(ent)
+                        continue              # a deleted floor's row under the new name
+                    edited = False
+                    if ent in cut:
+                        cut.discard(ent)
+                        if row.get("g") != GAP_DROPOUT:
+                            row["g"] = GAP_DROPOUT
+                            edited = True
+                    if _floor_key(row.get("f")) == key:
+                        row["f"] = new
+                        edited = True
+                    if edited:
+                        stripped = json.dumps(row, separators=(",", ":"))
+                        here += 1
+                    dst.write(stripped + "\n")
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            failed.append(day)
+            cut = cut_before
+            continue
+        try:
+            if here:
+                os.replace(tmp, path)
+            else:
+                os.remove(tmp)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            if here:
+                failed.append(day)
+                cut = cut_before
+            continue
+        changed += here
+    if open_cuts is not None:
+        open_cuts.update(cut)
+    return changed, failed
 
 
 def clear_segments(dirpath):

@@ -47,6 +47,7 @@ _LOGGER = logging.getLogger(__name__)
 # Layout + calibration state now live in HA's Store (see storage.py). The
 # shared write lock lives there too so both modules serialize on one lock
 # without an import cycle.
+from . import floor_edit
 from .access import admin_only
 from .storage import (
     BPS_FILE_LOCK,
@@ -134,12 +135,13 @@ def _token_matches_address(token, address):
         return False
 
 
-async def save_calibration_state(hass) -> None:
+async def save_calibration_state(hass) -> bool:
     """Persist the latest solves and the sample window across restarts.
 
     The applied corrections live in bpsdata.txt and always survive; this file
     only keeps the panel's matrix and the rolling window warm so a reboot does
-    not blank the display and restart the window from zero.
+    not blank the display and restart the window from zero. False when it
+    couldn't be saved (logged here; a floor rename says so too).
     """
     cal = get_calibration_state(hass)
     payload = {
@@ -155,6 +157,8 @@ async def save_calibration_state(hass) -> None:
         await save_calib_state(hass, payload)
     except Exception as e:
         _LOGGER.warning("Could not persist calibration state: %s", e)
+        return False
+    return True
 
 
 async def async_restore_calibration_state(hass) -> None:
@@ -1202,6 +1206,12 @@ class BPSCalibrationAPI(HomeAssistantView):
                 # early cancel, or to inspect before the window ends).
                 floor_name = data.get("floor") or cal.get("floor")
                 result = await async_solve(hass, cal, floor_name)
+                # The floor renamed while it solved: kept under the new name.
+                renamed = (hass.data.get("bps_renamed_floors") or {}).get(floor_edit.norm(result["floor"]))
+                names = {floor_edit.norm(f.get("name")) for f in (get_bps_data(hass) or {}).get("floor") or []
+                         if isinstance(f, dict)}
+                if renamed and floor_edit.norm(result["floor"]) not in names and floor_edit.norm(renamed) in names:
+                    result["floor"] = renamed
                 cal["results"][result["floor"]] = result
                 cal["last_solved_at"] = result["solved_at"]
                 cal["error"] = None
