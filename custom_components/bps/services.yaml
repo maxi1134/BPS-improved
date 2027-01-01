@@ -46,6 +46,17 @@ start_survey:
       default: false
       selector:
         boolean:
+    ignore_dock_error:
+      name: Ignore the dock error
+      description: >-
+        Start even when the dock reports an error (its water tank, say), as
+        the "Ignore the dock error" box under Drive in the BPS panel does: a
+        survey only drives to spots and back, it never cleans. Errors on the
+        robot itself, and mops still drying, still refuse the run. Off when
+        left out (the Run by itself card's switch is for the schedule only).
+      default: false
+      selector:
+        boolean:
 stop_survey:
   name: Stop the robot survey
   description: >-

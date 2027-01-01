@@ -86,20 +86,35 @@ def test_a_long_window_starts_once_a_day_and_never_a_day_early():
 
 def test_the_schedules_settings_are_checked():
     base = survey._default_schedule()
-    assert base == {"enabled": False, "every_days": 7, "start": "10:00", "end": "16:00"}
-    ok = survey._schedule_from({"enabled": True, "every_days": 3, "start": "08:15", "end": "09:00"},
-                               base, strict=True)
-    assert ok == {"enabled": True, "every_days": 3, "start": "08:15", "end": "09:00"}
+    assert base == {"enabled": False, "every_days": 7, "start": "10:00", "end": "16:00",
+                    "ignore_dock_error": False}
+    ok = survey._schedule_from({"enabled": True, "every_days": 3, "start": "08:15", "end": "09:00",
+                                "ignore_dock_error": True}, base, strict=True)
+    assert ok == {"enabled": True, "every_days": 3, "start": "08:15", "end": "09:00",
+                  "ignore_dock_error": True}
+    # One change at a time keeps the rest.
+    assert survey._schedule_from({"ignore_dock_error": True}, ok, strict=True) == ok
+    assert survey._schedule_from({"ignore_dock_error": False}, ok, strict=True) == \
+        {**ok, "ignore_dock_error": False}
     for bad in ({"enabled": "yes"}, {"every_days": 0}, {"every_days": 31}, {"every_days": 2.5},
                 {"every_days": True}, {"start": "7:00"}, {"end": "24:00"}, {"start": 10},
-                {"start": "16:00"}):
-        with pytest.raises(survey.SurveyError):
+                {"start": "16:00"}, {"ignore_dock_error": "yes"}, {"ignore_dock_error": 1},
+                {"ignore_dock_error": None}):
+        with pytest.raises(survey.SurveyError) as err:
             survey._schedule_from(bad, base, strict=True)
+        if "ignore_dock_error" in bad:
+            assert "ignore_dock_error must be true or false" in str(err.value)
     # From the Store, a bad value keeps the default instead.
-    assert survey._schedule_from({"every_days": "x", "start": "16:00", "enabled": True}, base,
+    assert survey._schedule_from({"every_days": "x", "start": "16:00", "enabled": True,
+                                  "ignore_dock_error": "yes"}, base,
                                  strict=False) == {**base, "enabled": True}
     state = survey._normalize_state({"schedule": None, "schedule_last": "x"})
     assert state["schedule"] == base and state["schedule_last"] is None
+    # A 2.9.0 Store (no such key) doesn't ignore the dock error; a saved one is kept.
+    old = {"enabled": True, "every_days": 7, "start": "10:00", "end": "16:00"}
+    assert survey._normalize_state({"schedule": old})["schedule"] == {**old, "ignore_dock_error": False}
+    assert survey._normalize_state({"schedule": {**old, "ignore_dock_error": True}})["schedule"][
+        "ignore_dock_error"] is True
 
 
 # --------------------------------------------------------------------------- #
@@ -118,7 +133,14 @@ def test_the_panel_sets_the_schedule(tmp_path, monkeypatch):
         status, st = await env.post("schedule", every_days=2, start="09:00")
         assert status == 200 and st["schedule"]["every_days"] == 2 and st["schedule"]["start"] == "09:00"
         assert env.stored()["schedule"] == {"enabled": True, "every_days": 2, "start": "09:00",
-                                            "end": "16:00"}
+                                            "end": "16:00", "ignore_dock_error": False}
+        status, st = await env.post("schedule", ignore_dock_error=True)
+        assert status == 200 and st["schedule"]["ignore_dock_error"] is True
+        assert env.stored()["schedule"]["ignore_dock_error"] is True and st["schedule"]["every_days"] == 2
+        status, res = await env.post("schedule", ignore_dock_error="yes")
+        assert status == 400 and "ignore_dock_error must be true or false" in res["error"]
+        status, res = await env.post("schedule", ignore_dock_error=False, user=USER)
+        assert status == 400 and env.stored()["schedule"]["ignore_dock_error"] is True
         status, res = await env.post("schedule", end="09:00")
         assert status == 400 and "before Until" in res["error"]
         status, res = await env.post("schedule", start="17:00", end="12:00")
@@ -253,6 +275,8 @@ def test_the_actions_are_described(tmp_path):
     dwell = re.search(r"dwell:.*?min: (\d+)\s+max: (\d+)", text, re.S)
     assert (float(dwell.group(1)), float(dwell.group(2))) == (survey.DWELL_MIN_S, survey.DWELL_MAX_S)
     assert "max_spots:" in text and "new_plan:" in text and "default: true" in text
+    assert re.search(r"^    ignore_dock_error:\n      name: Ignore the dock error\n", text, re.M)
+    assert re.search(r"^    allow_night:\n", text, re.M)
 
 
 # --------------------------------------------------------------------------- #
@@ -643,12 +667,14 @@ def test_the_action_schemas_as_home_assistant_runs_them():
         sys.modules["voluptuous"] = stub
     start, stop = survey._service_schemas(real)
     assert start({}) == {}
-    assert start({"dwell": "120", "max_spots": 12, "new_plan": False, "allow_night": True}) == \
-        {"dwell": 120.0, "max_spots": 12.0, "new_plan": False, "allow_night": True}
+    assert start({"dwell": "120", "max_spots": 12, "new_plan": False, "allow_night": True,
+                  "ignore_dock_error": True}) == \
+        {"dwell": 120.0, "max_spots": 12.0, "new_plan": False, "allow_night": True,
+         "ignore_dock_error": True}
     assert start({"max_spots": 2.5})["max_spots"] == 2.5        # _number refuses it, in its words
     assert start({"max_spots": 10 ** 400})["max_spots"] == math.inf
     for bad in ({"dwell": "x"}, {"max_spots": True}, {"new_plan": "yes"}, {"allow_night": 1},
-                {"tracker": "x"}):
+                {"ignore_dock_error": "yes"}, {"ignore_dock_error": 1}, {"tracker": "x"}):
         with pytest.raises(real.Invalid):
             start(bad)
     assert stop({}) == {}
@@ -662,18 +688,19 @@ def test_the_schedule_card(tmp_path):
         pytest.skip("node not installed")
     js = (_fn("surveyNum") + _fn("surveyScheduleText") + _fn("surveyScheduleWindowBody")
           + _fn("surveyScheduleLeavesPair") + _fn("surveyScheduleShown") + _fn("renderSurveySchedule") + r"""
-const el = () => ({ value: "", disabled: false, checked: false, textContent: "", max: "" });
+const el = () => ({ value: "", disabled: false, checked: false, textContent: "", max: "", title: "" });
 const surveySchedOn = el(), surveySchedDays = el(), surveySchedStart = el(), surveySchedEnd = el(),
-      surveySchedStatus = el();
+      surveySchedStatus = el(), surveySchedIgnoreDock = el();
 const document = { activeElement: null };
 let surveyBusy = "", surveySchedPending = null;
 const surveyFmtTime = (t, d, tz) => `T${t}@${tz}`;
 const sc = { enabled: true, every_days: 7, start: "10:00", end: "16:00", look_min: 15, days_max: 30,
-             day: ["07:00", "22:00"], tz: "America/Toronto",
+             day: ["07:00", "22:00"], tz: "America/Toronto", ignore_dock_error: false,
              last: { at: 5, run: null, why: "Not starting: the robot isn't docked." } };
 const view = () => ({ on: surveySchedOn.checked, days: surveySchedDays.value, start: surveySchedStart.value,
   end: surveySchedEnd.value, dis: [surveySchedOn, surveySchedDays, surveySchedStart, surveySchedEnd].map(e => e.disabled),
-  text: surveySchedStatus.textContent, max: surveySchedDays.max });
+  text: surveySchedStatus.textContent, max: surveySchedDays.max,
+  dock: surveySchedIgnoreDock.checked, dockDis: surveySchedIgnoreDock.disabled, dockTitle: surveySchedIgnoreDock.title });
 const out = {};
 renderSurveySchedule({ is_admin: true, schedule: sc });
 out.admin = view();
@@ -688,7 +715,20 @@ out.busy = view();
 surveySchedPending = { start: "08:00", end: "12:00", enabled: false, every_days: 3 };   // still on their way
 renderSurveySchedule({ is_admin: true, schedule: sc });
 out.sending = view();
+surveySchedPending = { ignore_dock_error: true };   // the switch, on its way
+renderSurveySchedule({ is_admin: true, schedule: sc });
+out.dockSending = view();
+surveySchedPending = null;                          // the server's, once it's there
+renderSurveySchedule({ is_admin: true, schedule: Object.assign({}, sc, { ignore_dock_error: true }) });
+out.dockOn = view();
+surveySchedPending = { ignore_dock_error: false };  // turned off, on its way
+renderSurveySchedule({ is_admin: true, schedule: Object.assign({}, sc, { ignore_dock_error: true }) });
+out.dockOffSending = view();
 surveySchedPending = null;
+const before291 = Object.assign({}, sc);
+delete before291.ignore_dock_error;                 // a BPS not restarted since the update
+renderSurveySchedule({ is_admin: true, schedule: before291 });
+out.before291 = view();
 surveyBusy = "";
 renderSurveySchedule({ is_admin: false, schedule: sc });
 out.viewer = view();
@@ -708,6 +748,19 @@ console.log(JSON.stringify(out));
     admin = out["admin"]
     assert admin["on"] is True and admin["days"] == "7" and (admin["start"], admin["end"]) == ("10:00", "16:00")
     assert admin["dis"] == [False] * 4 and admin["max"] == "30"
+    assert admin["dock"] is False and admin["dockDis"] is False and admin["dockTitle"] == ""
+    assert "charged: it looks every 15 minutes." in admin["text"]
+    # The switch shows what's on its way, then the server's; the line says so.
+    for key in ("dockSending", "dockOn"):
+        assert out[key]["dock"] is True and out[key]["dockDis"] is False
+        assert "docked and charged, even with a dock error: it looks every 15 minutes." in out[key]["text"]
+    assert out["dockOffSending"]["dock"] is False and "dock error" not in out["dockOffSending"]["text"]
+    assert out["viewer"]["dockDis"] is True and out["old"]["dockDis"] is True
+    assert out["viewer"]["dock"] is False
+    # A BPS that doesn't know the switch yet: it's greyed out and says why,
+    # and the rest of the card works as before.
+    assert out["before291"]["dockDis"] is True and out["before291"]["dis"] == [False] * 4
+    assert out["before291"]["dockTitle"] == "Restart Home Assistant to use this"
     assert admin["text"].endswith("Last try T5@America/Toronto: Not starting: the robot isn't docked.")
     # Both ends of the window keep what's typed while either has focus.
     assert (out["typing"]["start"], out["typing"]["end"]) == ("11:3", "18:00") and out["typing"]["days"] == "7"
@@ -1037,7 +1090,7 @@ def test_the_schedule_cards_sends_go_in_turn_and_show_till_the_last(tmp_path):
           + _fn("surveyScheduleShown") + _fn("surveyScheduleSend") + _fn("renderSurveySchedule") + r"""
 const el = () => ({ value: "", disabled: false, checked: false, textContent: "", max: "" });
 const surveySchedOn = el(), surveySchedDays = el(), surveySchedStart = el(), surveySchedEnd = el(),
-      surveySchedStatus = el();
+      surveySchedStatus = el(), surveySchedIgnoreDock = el();
 const document = { activeElement: null };
 let surveyBusy = "plan";                    // another action out: no send of the card's is dropped
 let surveySchedChain = Promise.resolve(), surveySchedPending = null, surveySchedOut = [];
@@ -1324,7 +1377,7 @@ def test_a_refused_schedule_send_stops_showing_at_once(tmp_path):
           + _fn("renderSurveySchedule") + r"""
 const el = () => ({ value: "", disabled: false, checked: false, textContent: "", max: "" });
 const surveySchedOn = el(), surveySchedDays = el(), surveySchedStart = el(), surveySchedEnd = el(),
-      surveySchedStatus = el();
+      surveySchedStatus = el(), surveySchedIgnoreDock = el();
 const document = { activeElement: null };
 let surveySchedChain = Promise.resolve(), surveySchedPending = null, surveySchedOut = [];
 const surveyFmtTime = () => "";
@@ -3153,4 +3206,158 @@ def test_the_places_switched_off_and_earlier_stops_go_by_bps_floor_names(tmp_pat
         assert env.mgr.data["off_places"] == [{"floor": " F", "px": [30.0, 40.0]}, {"floor": "G", "px": [10.0, 20.0]}]
         assert (await env.post("forget_places"))[0] == 200
         assert env.mgr.data["off_places"] == [{"floor": "G", "px": [10.0, 20.0]}]
+    asyncio.run(main())
+
+
+# --------------------------------------------------------------------------- #
+# A dock error, for runs nobody watches
+# --------------------------------------------------------------------------- #
+def test_an_automation_may_ignore_the_dock_error_but_not_the_robots(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)
+        env.world.dock_error = "water_empty"          # mine, every day
+        env.world.publish_states()
+        # Not told to: refused, and the refusal says what an automation can do.
+        with pytest.raises(HomeAssistantError) as err:
+            await _service(env, "start_survey", max_spots=1, dwell=60)
+        why = str(err.value)
+        assert "the dock reports water_empty" in why and "give bps.start_survey ignore_dock_error" in why
+        assert '"Start despite a dock error" in the Run by itself card' in why and "tick" not in why
+        assert not env.mgr.active
+        # The panel's own Start still points at its own box, and says where it is.
+        status, res = await env.post("start", max_spots=1, dwell=60)
+        assert status == 400 and 'tick "Ignore the dock error" under Drive' in res["error"]
+        assert "Run by itself" not in res["error"]
+        # A bad value starts nothing.
+        with pytest.raises(HomeAssistantError) as err:
+            await _service(env, "start_survey", max_spots=1, dwell=60, ignore_dock_error="yes")
+        assert "ignore_dock_error must be true or false" in str(err.value) and not env.mgr.active
+        # An error on the robot itself still refuses, told to or not.
+        env.world.robot_error = "main_brush_jammed"
+        env.world.publish_states()
+        with pytest.raises(HomeAssistantError) as err:
+            await _service(env, "start_survey", max_spots=1, dwell=60, ignore_dock_error=True)
+        assert "the robot reports an error: main_brush_jammed" in str(err.value)
+        assert "the dock reports" not in str(err.value) and not env.mgr.active
+        env.world.robot_error = "none"
+        env.world.publish_states()
+        # Told to: it starts, and its log says what it let go.
+        await _service(env, "start_survey", max_spots=1, dwell=60, ignore_dock_error=True)
+        assert env.mgr.active
+        said = [e["msg"] for e in env.mgr.run["log"]]
+        assert ("heads-up: the dock reports water_empty, and this run started all the same "
+                "(the dock error is ignored)") in said
+        env.mgr.link.request_stop()
+        await env.mgr.task
+        # With nothing to let go, nothing is said, whatever else Check would note.
+        env.world.dock_error = "ok"
+        env.world.publish_states()
+        env.world.advance(5)
+        preflight = survey.core.survey_preflight
+
+        async def with_a_note(*args, **kwargs):
+            found, said = await preflight(*args, **kwargs)
+            return found, said + ["the cleaning sensor doesn't exist; can't check for an open cleaning job"]
+        monkeypatch.setattr(survey.core, "survey_preflight", with_a_note)
+        await _service(env, "start_survey", max_spots=1, dwell=60, ignore_dock_error=True)
+        assert not any("dock" in e["msg"] or "cleaning sensor" in e["msg"] for e in env.mgr.run["log"])
+        env.mgr.link.request_stop()
+        await env.mgr.task
+    asyncio.run(main())
+
+
+def test_the_schedule_ignores_the_dock_error_only_with_its_switch_on(tmp_path, monkeypatch):
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.world.advance(5)
+        now = datetime.datetime.combine(datetime.date.today() - datetime.timedelta(days=1), datetime.time(12, 0))
+        env.mgr.schedule_options["now"] = lambda: now
+        status, _ = await env.post("schedule", enabled=True, **_window_around(now))
+        assert status == 200
+        env.world.dock_error = "water_empty"
+        env.world.publish_states()
+        # Off (the default): refused look after look, and the card says how to let it.
+        for _ in range(2):
+            last = await env.mgr.schedule_tick()
+            assert last["run"] is None and not env.mgr.active
+            assert "the dock reports water_empty" in last["why"]
+            assert '"Start despite a dock error" in the Run by itself card' in last["why"]
+        # A dock error isn't the only reason: the switch lets that one go, not the robot's.
+        # The refusal that said to turn it on goes with it: the card stops saying so.
+        status, st = await env.post("schedule", ignore_dock_error=True)
+        assert status == 200 and st["schedule"]["ignore_dock_error"] is True
+        assert st["schedule"]["last"] is None
+        env.world.robot_error = "main_brush_jammed"
+        env.world.publish_states()
+        last = await env.mgr.schedule_tick()
+        assert last["run"] is None and "the robot reports an error: main_brush_jammed" in last["why"]
+        assert "the dock reports" not in last["why"]
+        env.world.robot_error = "none"
+        env.world.publish_states()
+        env.world.advance(5)
+        last = await env.mgr.schedule_tick()
+        assert last["why"] is None and last["run"] == env.mgr.run["id"] and env.mgr.active
+        assert any(e["msg"].startswith("heads-up: the dock reports water_empty") for e in env.mgr.run["log"])
+        env.mgr.link.request_stop()
+        await env.mgr.task
+    asyncio.run(main())
+
+
+def test_turning_the_switch_on_forgets_only_a_dock_refusal(tmp_path, monkeypatch):
+    # Only the refusal the switch answers goes: any other reason stays on the
+    # card, and so does a last start or a stopped start (both count as the
+    # turn's run), and turning the switch off forgets nothing.
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        cases = [
+            ({"at": 5.0, "run": None, "why": "Not starting: the robot isn't docked."}, False),
+            ({"at": 5.0, "run": "r1", "why": None}, False),
+            ({"at": 5.0, "run": "r1", "why": "Not starting: the dock reports x"}, False),   # hand-edited
+            ({"at": 5.0, "run": None, "stopped": True, "why": "Not starting: the dock reports x"}, False),
+            ({"at": 5.0, "run": None, "why": "Not starting: the dock reports water_empty (sort it out)"}, True),
+        ]
+        for last, forgotten in cases:
+            env.mgr.data["schedule"] = _sched()
+            env.mgr.data["schedule_last"] = dict(last)
+            assert (await env.post("schedule", ignore_dock_error=True))[0] == 200
+            assert env.mgr.data["schedule_last"] == (None if forgotten else last)
+        env.mgr.data["schedule_last"] = dict(cases[-1][0])
+        assert (await env.post("schedule", ignore_dock_error=False))[0] == 200
+        assert env.mgr.data["schedule_last"] == cases[-1][0]
+        # Already on, another edit: kept.
+        env.mgr.data["schedule"] = dict(_sched(), ignore_dock_error=True)
+        assert (await env.post("schedule", every_days=3))[0] == 200
+        assert env.mgr.data["schedule_last"] == cases[-1][0]
+    asyncio.run(main())
+
+
+def test_the_panel_wires_the_schedules_dock_switch():
+    html = (Path(bps.__file__).parent / "frontend" / "index.html").read_text(encoding="utf-8")
+    script = (Path(bps.__file__).parent / "frontend" / "script.js").read_text(encoding="utf-8")
+    assert re.search(r'<input type="checkbox" id="surveySchedIgnoreDock">\s*<span class="bps-slider"></span>\s*'
+                     r'<span>Start despite a dock error</span>', html)
+    assert "document.getElementById('surveySchedIgnoreDock')" in script
+    assert re.search(r'surveySchedIgnoreDock\.addEventListener\("change", \(\) => \{\s*surveyScheduleSend\('
+                     r'\{ action: "schedule", ignore_dock_error: surveySchedIgnoreDock\.checked \}\);', script)
+
+
+def test_the_schedules_switch_counts_as_a_schedule_edit(tmp_path, monkeypatch):
+    # Turning the switch while a look is starting is a schedule edit like any
+    # other: the start is called off rather than run on the old settings
+    # (test_a_schedule_change_while_it_starts_calls_its_start_off drives that).
+    async def main():
+        env = Env(tmp_path, monkeypatch)
+        await env.setup()
+        await env.ready()
+        env.mgr.data["schedule"] = _sched()
+        assert env.mgr._schedule_change({"ignore_dock_error": True})
+        assert not env.mgr._schedule_change({"ignore_dock_error": False})
+        assert not env.mgr._schedule_change({"ignore_dock_error": "yes"})   # refused: changes nothing
     asyncio.run(main())

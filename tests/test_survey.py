@@ -165,6 +165,7 @@ class World:
         self.pos = list(dock)
         self.speed, self.depart_s, self.battery = speed, depart_s, battery
         self.status = "charging"
+        self.robot_error, self.dock_error = "none", "ok"
         self.target = None
         self.sent_at = None
         self.commands = []              # (t, name, args)
@@ -234,8 +235,8 @@ class World:
         st = self.hass.states
         st.set(STATUS_EID, self.status_override or self.status)
         st.set("sensor.robo_battery", str(self.battery))
-        st.set("sensor.robo_vacuum_error", "none")
-        st.set("sensor.robo_dock_dock_error", "ok")
+        st.set("sensor.robo_vacuum_error", self.robot_error)
+        st.set("sensor.robo_dock_dock_error", self.dock_error)
         st.set("binary_sensor.robo_cleaning", "off")
         st.set("binary_sensor.robo_dock_mop_drying", "off")
         vac = self.vacuum_state or ("docked" if self.status == "charging" else "cleaning")

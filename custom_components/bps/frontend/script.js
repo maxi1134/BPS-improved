@@ -6610,6 +6610,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const surveyCalibCheckBtn = document.getElementById('surveyCalibCheck');
     const surveyCalibUndoBtn = document.getElementById('surveyCalibUndo');
     const surveySchedOn = document.getElementById('surveySchedOn');
+    const surveySchedIgnoreDock = document.getElementById('surveySchedIgnoreDock');
     const surveySchedDays = document.getElementById('surveySchedDays');
     const surveySchedStart = document.getElementById('surveySchedStart');
     const surveySchedEnd = document.getElementById('surveySchedEnd');
@@ -8141,7 +8142,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             ? `, not before ${day[0]} or after ${day[1]} as runs don't start at night` : "";
         let text = sc.enabled
             ? `Every ${sc.every_days} day${sc.every_days === 1 ? "" : "s"}, between ${sc.start} and ${sc.end}`
-              + ` (Home Assistant's time)${cut}, once the robot is docked and charged: it looks every ${sc.look_min} minutes.`
+              + ` (Home Assistant's time)${cut}, once the robot is docked and charged`
+              + `${sc.ignore_dock_error ? ", even with a dock error" : ""}: it looks every ${sc.look_min} minutes.`
             : "Off. Automations can still start a run with the bps.start_survey action.";
         const last = sc.last;
         if (last && surveyNum(last.at)) {
@@ -8229,6 +8231,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const shown = surveyScheduleShown(sc, surveySchedPending);
         const can = !!st.is_admin && !!sc;
         surveySchedOn.checked = !!(shown && shown.enabled);
+        surveySchedIgnoreDock.checked = !!(shown && shown.ignore_dock_error);
         // A field being typed in keeps what's typed until it's sent; From and
         // Until are sent as a pair, so both keep theirs while either has focus.
         const inPair = document.activeElement === surveySchedStart || document.activeElement === surveySchedEnd;
@@ -8238,6 +8241,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         put(surveySchedEnd, shown ? shown.end : "", inPair);
         if (sc && surveyNum(sc.days_max)) surveySchedDays.max = String(sc.days_max);
         [surveySchedOn, surveySchedDays, surveySchedStart, surveySchedEnd].forEach(el => { el.disabled = !can; });
+        // A BPS from before 2.9.1 still running (files updated, Home
+        // Assistant not restarted yet) doesn't know the switch: it would take
+        // the change and forget it, and the switch would flip back unexplained.
+        const knowsDock = !!sc && typeof sc.ignore_dock_error === "boolean";
+        surveySchedIgnoreDock.disabled = !(can && knowsDock);
+        surveySchedIgnoreDock.title = sc && !knowsDock ? "Restart Home Assistant to use this" : "";
         surveySchedStatus.textContent = surveyScheduleText(shown, surveyFmtTime);
     }
 
@@ -8672,6 +8681,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     surveyCalibCheckBtn.addEventListener("click", () => surveyAction({ action: "calibrate_check" }));
     surveySchedOn.addEventListener("change", () => {
         surveyScheduleSend({ action: "schedule", enabled: surveySchedOn.checked });
+    });
+    surveySchedIgnoreDock.addEventListener("change", () => {
+        surveyScheduleSend({ action: "schedule", ignore_dock_error: surveySchedIgnoreDock.checked });
     });
     surveySchedDays.addEventListener("change", () => {
         const days = Number(surveySchedDays.value);

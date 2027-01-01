@@ -1101,6 +1101,7 @@ until you turn it on:
 | Setting | Default | What it does |
 |---|---|---|
 | **Run on a schedule** | off | Turns it on |
+| **Start despite a dock error** | off | Starts even when the dock reports an error, every run until you turn it off (the box under Drive does it for one **Start survey**) |
 | **Every (days)** | 7 | Days since the last run started, 1 to 30 |
 | **From / Until** | 10:00 / 16:00 | The window of the day it may start in (Home Assistant's time) |
 
@@ -1110,11 +1111,14 @@ an hour of day at least.
 
 Inside the window it looks every 15 minutes, and starts once the robot is on
 its dock with enough charge and no error: every check **Start survey** makes.
-**Ignore the dock error** only counts for the panel's own Start, though: a run
-nobody watches never skips a dock error. If your dock nags about something
-harmless (mine says `water_empty`), sort it out first, or every look is
-refused. It starts once per window at most. When something says no (the robot
-is out cleaning, say), it tries again at the next look, and the card shows what
+A dock that nags about something a survey never needs (mine says
+`water_empty`: a survey only drives to spots and back, it never mops) refuses
+every look too, until you turn on **Start despite a dock error** in this card.
+An error on the robot itself always refuses, and so do mops still drying. The
+run log says which dock error it started with.
+
+It starts once per window at most. When something says no (the robot is out
+cleaning, say), it tries again at the next look, and the card shows what
 stopped it. It never starts while a run is on, and never right as Home
 Assistant starts.
 
@@ -1140,7 +1144,7 @@ for automations, schedule on or off:
 
 | Action | What it does |
 |---|---|
-| `bps.start_survey` | Starts a run like the schedule does. Optional: `dwell` (seconds at each spot), `max_spots`, `new_plan` (`false` drives the plan as it is), and `allow_night` (start at night too) |
+| `bps.start_survey` | Starts a run like the schedule does. Optional: `dwell` (seconds at each spot), `max_spots`, `new_plan` (`false` drives the plan as it is), `allow_night` (start at night too), and `ignore_dock_error` (start even when the dock reports an error; off when left out, as the card's switch is for the schedule only; the robot's own errors and drying mops still refuse) |
 | `bps.stop_survey` | Stops a run and sends the robot home |
 
 When a start is refused, the action fails and says why, so the automation's
