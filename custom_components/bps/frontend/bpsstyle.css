@@ -110,6 +110,11 @@ canvas {
    robot survey's start confirmation); single-line messages are unaffected. */
 .bps-modal-msg { font-size: 14px; line-height: 1.5; margin-bottom: 18px; white-space: pre-line; }
 .bps-modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+/* Why bpsPromptText can't take what's typed (a floor name already used, say). */
+.bps-modal-why { color: hsl(var(--destructive)); font-size: 13px; line-height: 1.4; margin: -10px 0 14px; }
+.bps-modal-why:empty { display: none; }
+/* Rename… / Change picture… under a saved floor's name (issue #134). */
+.bps-floor-edit { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 2px 0 10px; }
 /* Numeric input of bpsPromptNumber (receiver mount height). */
 .bps-modal-input {
     width: 100%;
@@ -163,6 +168,8 @@ canvas {
     display: flex;
     gap: 8px;
 }
+/* A new floor picture's Keep / Cancel: on the right, clear of a tool's Save / Cancel. */
+.bps-adjust-actions.bps-picture-actions { left: auto; right: 10px; }
 .bps-adjust-actions button {
     padding: 6px 12px;
     font-size: 12.5px;

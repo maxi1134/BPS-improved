@@ -36,6 +36,14 @@
                                     </select>
                                 </div>
                             </div>
+                            <div class="bps-floor-edit" id="floorEditRow" style="display: none">
+                                <button type="button" id="floorRename" class="bps-btn bps-btn-outline">Rename…</button>
+                                <button type="button" id="floorPicture" class="bps-btn bps-btn-outline">Change picture…</button>
+                                <span class="tooltip">❓
+                                    <span class="tooltip-text">Rename takes everything BPS keeps under the floor's name along: its picture, receivers, zones, calibration, robot survey and history. Change picture swaps the floor plan and leaves the receivers and zones where they are on it: a picture of the same plan at another size lines up as before, and you see it before you keep it.</span>
+                                </span>
+                                <input type="file" id="floorPictureFile" accept=".png,.jpg,.jpeg,.jfif,.jpe,.gif,.webp,.bmp,.svg,.avif" hidden>
+                            </div>
                             <div class="bps-field-row">
                                 <div class="bps-field">
                                     <label class="bps-label">Floor plan image</label>

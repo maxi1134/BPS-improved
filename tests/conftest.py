@@ -127,6 +127,7 @@ def _install_homeassistant_stubs():
     _module("homeassistant.helpers.storage", Store=_FakeStore)
     _module("aiohttp", web=types.SimpleNamespace(
         Response=_Response, json_response=_json_response, FileResponse=_FileResponse,
+        HTTPRequestEntityTooLarge=type("HTTPRequestEntityTooLarge", (Exception,), {}),
     ))
     _module("homeassistant")
     components = _module("homeassistant.components")

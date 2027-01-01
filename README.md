@@ -42,6 +42,7 @@ The setup panel
 - [Debugging tab](#debugging-tab) — a live view of how every receiver and beacon links to Bermuda, to untangle naming mismatches and quiet nodes.
 - [Only admins can change BPS](#only-admins-can-change-bps) — everyone can look at the map; only Home Assistant administrators can change it.
 - [Floor plans stay private](#floor-plans-stay-private) — map images need a Home Assistant login, instead of sitting in `www` for anyone to fetch.
+- [Rename a floor, or change its picture](#rename-a-floor-or-change-its-picture) — without deleting it and drawing it all again.
 
 Accuracy
 - [Receiver auto-calibration](#receiver-auto-calibration) — the probes calibrate each other, continuously.
@@ -278,6 +279,50 @@ One thing stops working on purpose: anything outside BPS that linked to `/local/
 Tracker icons stay in `config/www/bps_icons` for now. They're generic pictures, not a map of your home.
 
 This is a port of [Hogster/BPS#58](https://github.com/Hogster/BPS/pull/58) from upstream BPS.
+
+### Rename a floor, or change its picture
+
+I named my first floor "Home" back when it was the only one. Then a second floor came along, and there was no way to rename the first: the name is how BPS finds everything about a floor, so the only way out was deleting it and drawing it all again. Same story for a sharper floor plan picture. [CeuseFoneb asked for both in #134](https://github.com/maxi1134/BPS-improved/issues/134).
+
+Open a saved floor and there are two buttons under its name now.
+
+#### 1: Rename…
+
+Type the new name and hit **Rename**. BPS takes along everything it keeps under the old one:
+
+| What | Where it lives |
+|---|---|
+| The picture | `config/bps_maps/<name>.<ext>` |
+| Receivers, zones, sub-zones, scale | the layout |
+| Calibration (its solves, the corrections it applied) | the calibration state |
+| Robot survey (line-up, plan, runs, places switched off) | the survey's state |
+| Robot calibration (stops, Undo, the tag's trim) | its own state |
+| Position history | every day's file, rewritten |
+
+The new name can be 60 characters at most, with none of `/ \ : * ? " < > |`, no line break and no dot at either end, because it becomes the picture's file name. Changing only the case ("ground" to "Ground") works too.
+
+Two things outside BPS keep the old name, so update them yourself:
+
+- a map card's `floor:` option, or its `map_file:` / `image:` if you set one (the picture has the new name too)
+- automations that compare a tracker's `sensor.<tracker>_bps_floor` with the old name
+
+If the panel is open somewhere else too (a wall tablet, say), reload it there: it still has the old name, and BPS refuses its next **Save** rather than write the old name back. That holds across a restart, and while the rename runs, the map tab waits for it.
+
+BPS won't rename while a robot survey runs, a calibration run is sampling or robot calibration is checking, and it asks you to save (or drop) unsaved edits first. The name box is read-only for a saved floor now: typing there used to start an empty copy of the floor on the next edit.
+
+The rename started from upstream BPS 0.4.2 ([Hogster/BPS#64](https://github.com/Hogster/BPS/pull/64)), which moves the picture, the layout and the calibration; this fork keeps a lot more under a floor's name.
+
+#### 2: Change picture…
+
+Pick the new picture. BPS shows it under the floor's receivers and zones before anything changes, and **✓ Keep this picture** or **✕ Cancel** decides.
+
+Receivers and zones are kept in a frame 2000 px wide laid over the picture, so a picture of the same plan at another size (a sharper export, say) lines up as before. When the new one has another shape, the panel says so: the receivers and zones keep their place from its top-left corner, so check they still sit where they should. A plan that's cropped, extended or shifted needs its receivers and zones moved by hand.
+
+The old file goes, even under another extension (a .png replaced by a .jpg), and the floor keeps its name. A map card whose `map_file:` still names the old file finds the new one.
+
+Voila!
+
+The floor list also shows every kind of picture an upload takes now. A `.gif` or `.svg` floor plan used to save fine and then never show up in the list. When a floor has two pictures on disk (saved once as a `.jfif`, say, then again as a `.jpg`), the list shows the newest, and **Change picture…** clears out the other. So does **Delete Floor**.
 
 ## Polygon zones
 

@@ -127,6 +127,9 @@ let SelMapName = "", imgfilename = "", new_floor = true, zonePoints = [1];
 let selectedVertex = 1, draggingZone = true, editTarget = 1, stoptrackstat = false;
 let drawn = 0, sized = 0;
 const removeListeners = () => {}, buttonreset = () => {}, cancelAdjust = () => {};
+// Floor edit (issue #134): no new picture is on show in these tests.
+const cancelFloorPicture = () => {}, floorEditUpdate = () => {};
+let floorRenaming = false, floorPicturePreview = null, floorPictureSaving = false;
 const historyAfterFloorChange = () => {}, renderEntityTree = () => {};
 const checkCanvasImage = () => true;
 const drawElements = () => { drawn += 1; };
@@ -149,7 +152,7 @@ const finalcords = { floor: [{ name: "Attic" }, { name: "Basement" }] };
 const sameFloorName = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 mapSelector.options = [{ value: "Attic.png" }, { value: "Basement.png" }];
 let toasts = [], cleared = 0;
-const bpsToast = (t) => { toasts.push(t); }, getSavedMaps = () => {};
+const bpsToast = (t) => { toasts.push(t); }, getSavedMaps = async () => {};   // async, as the panel's
 ctx.clearRect = () => { cleared += 1; };
 """
 

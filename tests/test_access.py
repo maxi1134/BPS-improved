@@ -79,6 +79,8 @@ WRITE_ROUTES = {
     ("BPSTrackerTuneAPI", "post"),
     ("BPSHistoryAPI", "post"),
     ("BPSCalibrationAPI", "post"),
+    ("BPSRenameFloorAPI", "post"),
+    ("BPSFloorPictureAPI", "post"),
 }
 # Routes that only read, but are still for administrators: the placement
 # advice summarises everyone's week and costs the executor a moment per call.
@@ -419,7 +421,13 @@ CALL_SITE_DENIALS = {
         "summary.textContent = bpsDenied(res) ? BPS_DENIED_TEXT : 'Adjust failed.';",
     ],
     "/api/bps/save_text": [
-        "bpsToast(bpsDenied(response) ? BPS_DENIED_TEXT : 'Error saving data!');",
+        "bpsToast(bpsDenied(response) ? BPS_DENIED_TEXT : (why || 'Error saving data!'));",
+    ],
+    "/api/bps/rename_floor": [
+        'bpsToast(bpsDenied(res) ? BPS_DENIED_TEXT : (data.error || "Could not rename the floor."));',
+    ],
+    "/api/bps/floor_picture": [
+        'bpsToast(bpsDenied(res) ? BPS_DENIED_TEXT : (data.error || "Could not save the new picture."));',
     ],
 }
 SQUASHED = re.sub(r"\s+", " ", SCRIPT)
