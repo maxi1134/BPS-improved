@@ -112,7 +112,7 @@ _ROLE_KEYS = {
 _ROOM_FIELDS = ("x0", "y0", "x1", "y1", "name", "number")
 # survey_core's preflight speaks the CLI's flags; the panel has tick boxes.
 _PANEL_WORDING = (
-    ("(sort it out, or --ignore-dock-error)", '(sort it out, or tick "Ignore the dock error")'),
+    ("(sort it out, or --ignore-dock-error)", '(sort it out, or tick "Ignore the dock error" under Drive)'),
     ("--allow-night to run anyway", 'tick "Allow at night" to run anyway'),
     ("(--allow-night to go on)", '(tick "Allow at night" to go on)'),
     ("(or --allow-autocal)", ""),
@@ -239,9 +239,12 @@ def _height_note(tracker, tracker_heights):
 
 # The same refusals for a run nobody started from the panel (an automation,
 # the schedule): there's no tick box to point at. bps.start_survey takes
-# allow_night; nothing unattended skips a dock error.
+# allow_night and ignore_dock_error; the schedule has its own switch for the
+# dock error (it never starts at night).
 _UNATTENDED_WORDING = (
-    ("(sort it out, or --ignore-dock-error)", "(sort it out first)"),
+    ("(sort it out, or --ignore-dock-error)",
+     '(sort it out, or turn on "Start despite a dock error" in the Run by itself card for the '
+     "schedule, or give bps.start_survey ignore_dock_error)"),
     ("--allow-night to run anyway", "bps.start_survey with allow_night runs anyway"),
     ("(--allow-night to go on)", "(bps.start_survey with allow_night goes on)"),
     ("(or --allow-autocal)", ""),
@@ -1234,7 +1237,8 @@ _SCHEDULE_CHANGED = "Not starting: the schedule was changed while it was startin
 
 
 def _default_schedule():
-    return {"enabled": False, "every_days": 7, "start": "10:00", "end": "16:00"}
+    return {"enabled": False, "every_days": 7, "start": "10:00", "end": "16:00",
+            "ignore_dock_error": False}
 
 
 def _minutes(hhmm):
@@ -1252,11 +1256,12 @@ def _schedule_from(raw, base, strict):
     def bad(message):
         if strict:
             raise SurveyError(message)
-    if "enabled" in raw:
-        if isinstance(raw["enabled"], bool):
-            out["enabled"] = raw["enabled"]
-        else:
-            bad("enabled must be true or false")
+    for key in ("enabled", "ignore_dock_error"):
+        if key in raw:
+            if isinstance(raw[key], bool):
+                out[key] = raw[key]
+            else:
+                bad(f"{key} must be true or false")
     if "every_days" in raw:
         v = raw["every_days"]
         if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer() \
@@ -2237,12 +2242,17 @@ class SurveyManager:
         allow_night = body.get("allow_night", False)
         if not isinstance(allow_night, bool):
             raise SurveyError("allow_night must be true or false")
+        ignore_dock_error = body.get("ignore_dock_error", False)
+        if not isinstance(ignore_dock_error, bool):
+            raise SurveyError("ignore_dock_error must be true or false")
         start_body = {k: body[k] for k in ("dwell", "max_spots") if body.get(k) is not None}
         # Checked before anything changes: a bad value plans nothing.
         _number(start_body, "max_spots", None, 1, 1000, integer=True)
         _number(start_body, "dwell", core.SURVEY_DWELL_S, DWELL_MIN_S, DWELL_MAX_S)
         if allow_night:
             start_body["allow_night"] = True
+        if ignore_dock_error:
+            start_body["ignore_dock_error"] = True
         stops = self._stops
         async with self._lock:
             if self.active:
@@ -2353,7 +2363,17 @@ class SurveyManager:
 
     async def _act_schedule(self, body, context):
         """Turn the schedule on or off, or change its days or window."""
+        was = self.data["schedule"]
         self.data["schedule"] = _schedule_from(body, self.data["schedule"], strict=True)
+        last = self.data["schedule_last"]
+        # A dock-error refusal the switch was just turned on for: the card
+        # would go on telling the user to turn it on until the next look (the
+        # next day, outside the window). A refusal never counts as a start
+        # (_last_started), so it can go.
+        if (self.data["schedule"].get("ignore_dock_error") and not was.get("ignore_dock_error")
+                and isinstance(last, dict) and not last.get("run") and not last.get("stopped")
+                and "the dock reports" in str(last.get("why") or "")):
+            self.data["schedule_last"] = None
         await self._save()
 
     # ---- the schedule ----------------------------------------------------------
@@ -2388,8 +2408,11 @@ class SurveyManager:
         if not schedule_due(schedule, now, self._last_started()):
             return None
         stops, edits = self._stops, self._schedule_edits
+        # The card's "Start despite a dock error" switch: a dock that nags about
+        # something a go-to run never needs (its water tank, say).
+        body = {"ignore_dock_error": True} if schedule.get("ignore_dock_error") else {}
         try:
-            await self.async_start_unattended({}, None, STARTED_BY_SCHEDULE, schedule_edits=edits,
+            await self.async_start_unattended(body, None, STARTED_BY_SCHEDULE, schedule_edits=edits,
                                               schedule_was=dict(schedule))
         except SurveyError as e:
             last = {"at": now.timestamp(), "run": None, "why": str(e)}
@@ -2612,9 +2635,14 @@ class SurveyManager:
             minutes = core.survey_estimate_minutes(len(targets), dwell)
             notes.append(f"{len(targets)} spot(s), about {_duration(minutes)}, then back to the "
                          "dock. " + _limit_note(opts.max_minutes, len(targets), dwell))
+        # A dock error let through (the box under Drive, the schedule's
+        # switch, the action's ignore_dock_error): the run log says so, as
+        # nobody may have pressed Check to see it.
+        skipped = [n for n in said if ignore_dock_error and n.startswith("the dock reports ")]
         prepared = SimpleNamespace(link=link, opts=opts, targets=targets, snap=snap, reg=reg,
                                    plan=plan, tracker=tracker, vacuum=vacuum, entities=entities,
-                                   links=links, relinked=relinked, settings=settings)
+                                   links=links, relinked=relinked, settings=settings,
+                                   skipped_dock=skipped)
         return problems, warnings, notes, prepared
 
     async def _act_preflight(self, body, context):
@@ -2742,6 +2770,9 @@ class SurveyManager:
             prep.link.on_command = functools.partial(self._on_command, run)
             self._register_shutdown()
             recorder.start()
+            for note in getattr(prep, "skipped_dock", ()):
+                self._say(run, f"heads-up: {note}, and this run started all the same "
+                               "(the dock error is ignored)")
             left_out, misread = _split_links(prep.links)
             if left_out:
                 self._say(run, f"heads-up: BPS can't hear the tag through {len(left_out)} "
@@ -3208,6 +3239,7 @@ def _service_schemas(v=None):
         v.Optional("max_spots"): number,
         v.Optional("new_plan"): bool,
         v.Optional("allow_night"): bool,
+        v.Optional("ignore_dock_error"): bool,
     })
     return start, v.Schema({})
 
